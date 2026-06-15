@@ -1,5 +1,5 @@
 import type { ProjectInfo } from '../../services/project-scanner.js';
-import type { CliId } from '../../adapters/cli/types.js';
+import type { CliId, ResumableSession } from '../../adapters/cli/types.js';
 import { adoptTargetKey, adoptTargetLabel, type AdoptableSession } from '../../core/session-discovery.js';
 import type { ZellijAdoptableSession } from '../../core/zellij-adopt-discovery.js';
 import type { CodexAppThreadSummary } from '../../services/codex-app-threads.js';
@@ -967,12 +967,47 @@ export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: strin
       title: { tag: 'plain_text', content: t('card.repo.title', undefined, locale) },
     },
     elements: [
+      // Current working directory + 「直接开启会话」on the same row: the skip
+      // button means "use this directory as-is, don't pick a repo", so it pairs
+      // with the current-dir line rather than the switch dropdown below.
       {
-        tag: 'div',
-        text: {
-          tag: 'lark_md',
-          content: `${t('card.repo.current_active', undefined, locale)}**${escapeMd(currentPath ?? 'N/A')}**`,
-        },
+        tag: 'column_set',
+        // flow: columns sit side-by-side on desktop and reflow (button wraps
+        // below) on narrow mobile instead of squeezing the button until its
+        // label truncates. auto-width columns size to content, so the text and
+        // button hug each other (no wide desktop gap) and the button always
+        // shows its full label.
+        flex_mode: 'flow',
+        horizontal_spacing: 'default',
+        columns: [
+          {
+            tag: 'column',
+            width: 'auto',
+            vertical_align: 'center',
+            elements: [
+              {
+                tag: 'div',
+                text: {
+                  tag: 'lark_md',
+                  content: `${t('card.repo.current_active', undefined, locale)}**${escapeMd(currentPath ?? 'N/A')}**`,
+                },
+              },
+            ],
+          },
+          {
+            tag: 'column',
+            width: 'auto',
+            vertical_align: 'center',
+            elements: [
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: t('card.btn.skip_repo', undefined, locale) },
+                type: 'primary',
+                value: { action: 'skip_repo', root_id: rootMessageId ?? '' },
+              },
+            ],
+          },
+        ],
       },
       {
         tag: 'hr',
@@ -985,12 +1020,6 @@ export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: strin
             placeholder: { tag: 'plain_text', content: t('card.repo.placeholder_switch', undefined, locale) },
             options,
             value: { key: 'repo_switch', root_id: rootMessageId ?? '' },
-          },
-          {
-            tag: 'button',
-            text: { tag: 'plain_text', content: t('card.btn.skip_repo', undefined, locale) },
-            type: 'primary',
-            value: { action: 'skip_repo', root_id: rootMessageId ?? '' },
           },
         ],
       },
@@ -1005,6 +1034,57 @@ export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: strin
           },
         ],
       }] : []),
+      // Manual entry: type any existing local directory the scan didn't surface
+      // (mirrors `/repo <path>`). form_submit hands the input back under
+      // value.action='repo_manual_submit' with form_value.repo_manual_path.
+      {
+        tag: 'form',
+        name: 'repo_manual_form',
+        elements: [
+          // Input + 「使用此目录」on one row (column_set), mirroring the
+          // dropdown+button rhythm above. form_submit still collects
+          // form_value.repo_manual_path from the enclosing form.
+          {
+            tag: 'column_set',
+            // flex_mode 'none' keeps the weighted input filling the row while
+            // the auto-width button hugs its label — input stays usable on
+            // mobile (not squeezed by a flow reflow) and the button never
+            // truncates. (flow mode collapsed the input on narrow screens.)
+            flex_mode: 'none',
+            horizontal_spacing: 'default',
+            columns: [
+              {
+                tag: 'column',
+                width: 'weighted',
+                weight: 1,
+                vertical_align: 'center',
+                elements: [
+                  {
+                    tag: 'input',
+                    name: 'repo_manual_path',
+                    placeholder: { tag: 'plain_text', content: t('card.repo.manual_placeholder', undefined, locale) },
+                  },
+                ],
+              },
+              {
+                tag: 'column',
+                width: 'auto',
+                vertical_align: 'center',
+                elements: [
+                  {
+                    tag: 'button',
+                    name: 'repo_manual_submit',
+                    text: { tag: 'plain_text', content: t('card.btn.manual_repo', undefined, locale) },
+                    type: 'default',
+                    action_type: 'form_submit',
+                    value: { action: 'repo_manual_submit', root_id: rootMessageId ?? '' },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
       {
         tag: 'note',
         elements: [
@@ -1067,10 +1147,26 @@ export function buildGrantCard(o: GrantCardOpts, locale?: Locale): string {
   return JSON.stringify(card);
 }
 
-/** 授权成功后给被授权人的通知卡（@ 对方，独立消息）。支持一次 @ 多个被授权人；带额度时追加"（额度 N 条）"。 */
-export function buildGrantNotifyCard(kind: 'chat' | 'global', targetOpenId: string | string[], locale?: Locale, quota?: number): string {
-  const ids = Array.isArray(targetOpenId) ? targetOpenId : [targetOpenId];
-  const at = ids.map(id => `<at id=${id}></at>`).join(' ');
+/** 授权成功后给被授权人的通知卡（独立消息）。支持一次通知多个被授权人；带额度时追加"（额度 N 条）"。
+ *
+ *  **真人 grantee 用 `<at>` 点名，bot grantee 只用纯文本名字**：卡片里的 `<at id=botOpenId>` 会被
+ *  对方 bot 的 daemon 当成一次「被 @」消息，从而凭新授权/同伴 peer 关系在本群误拉起一个空会话
+ *  （申晗实测 bug：手动 /grant 后面没有 prompt，不该触发自动会话）。纯文本名字不产生 mention 事件，
+ *  既保留「谁被授权」的可读信息，又不会唤醒对方 bot。传 string/string[]（无 isBot 信息）时按真人
+ *  处理（@ 全部），保持旧调用方/单测兼容。 */
+export function buildGrantNotifyCard(
+  kind: 'chat' | 'global',
+  target: string | string[] | Array<{ openId: string; name?: string; isBot?: boolean }>,
+  locale?: Locale,
+  quota?: number,
+): string {
+  const entries = (Array.isArray(target) ? target : [target]).map(tt =>
+    typeof tt === 'string' ? { openId: tt, name: undefined as string | undefined, isBot: false } : tt);
+  const at = entries.map(e =>
+    e.isBot
+      ? (e.name && e.name.length > 0 ? e.name : e.openId)   // bot：纯文本名字，绝不 <at>（否则唤醒对方 bot）
+      : `<at id=${e.openId}></at>`,                          // 真人：@ 点名（真人被 @ 不会自动开会话）
+  ).join(' ');
   let content = t(kind === 'chat' ? 'card.grant.notify_chat' : 'card.grant.notify_global', { at }, locale);
   if (quota !== undefined && quota > 0) content += t('card.grant.notify_quota_suffix', { n: quota }, locale);
   const card = {
@@ -1634,6 +1730,7 @@ export function buildAdoptSelectCard(
   sessions: Array<AdoptableSession | ZellijAdoptableSession>,
   rootMessageId?: string,
   locale?: Locale,
+  resumable?: ResumableSession[],
 ): string {
   const unknownUptime = t('card.adopt.uptime_unknown', undefined, locale);
   const options = sessions.map((s) => {
@@ -1651,25 +1748,65 @@ export function buildAdoptSelectCard(
     };
   });
 
+  // Second filter: sessions resumable from disk (paseo-style import). Picking
+  // one re-spawns the CLI via `--resume <id>` in its recorded cwd — no live
+  // pane required.
+  const resumeOptions = (resumable ?? []).map((r) => {
+    const project = compactPlainText(r.cwd.split('/').pop() || r.cwd, 18);
+    const title = compactPlainText(r.title || r.cliSessionId.slice(0, 8), 40);
+    const when = formatThreadUpdatedAt(r.lastActivityAt || undefined, locale);
+    return {
+      text: { tag: 'plain_text' as const, content: `${title} · ${project} · ${when}` },
+      value: JSON.stringify({ cliSessionId: r.cliSessionId, cwd: r.cwd }),
+    };
+  });
+
+  const elements: any[] = [
+    {
+      tag: 'div',
+      text: { tag: 'lark_md', content: t('card.adopt.section_live', undefined, locale) },
+    },
+    {
+      tag: 'action',
+      actions: [
+        {
+          tag: 'select_static',
+          placeholder: { tag: 'plain_text', content: t('card.adopt.placeholder_select', undefined, locale) },
+          options,
+          value: { key: 'adopt_select', root_id: rootMessageId ?? '' },
+        },
+      ],
+    },
+  ];
+
+  if (resumeOptions.length > 0) {
+    elements.push(
+      { tag: 'hr' },
+      {
+        tag: 'div',
+        text: { tag: 'lark_md', content: t('card.adopt.section_resume', undefined, locale) },
+      },
+      {
+        tag: 'action',
+        actions: [
+          {
+            tag: 'select_static',
+            placeholder: { tag: 'plain_text', content: t('card.adopt.placeholder_resume', undefined, locale) },
+            options: resumeOptions,
+            value: { key: 'adopt_resume_select', root_id: rootMessageId ?? '' },
+          },
+        ],
+      },
+    );
+  }
+
   const card = {
     config: { wide_screen_mode: true },
     header: {
       template: 'blue',
       title: { tag: 'plain_text', content: t('card.adopt.title', undefined, locale) },
     },
-    elements: [
-      {
-        tag: 'action',
-        actions: [
-          {
-            tag: 'select_static',
-            placeholder: { tag: 'plain_text', content: t('card.adopt.placeholder_select', undefined, locale) },
-            options,
-            value: { key: 'adopt_select', root_id: rootMessageId ?? '' },
-          },
-        ],
-      },
-    ],
+    elements,
   };
   return JSON.stringify(card);
 }
