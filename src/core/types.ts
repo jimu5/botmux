@@ -67,6 +67,7 @@ export interface DaemonSession {
   pendingFollowUpInput?: { userPrompt: string; cliInput: string };
   pendingAttachments?: LarkAttachment[];
   pendingMentions?: LarkMention[];    // @mentions from initial message, used when building prompt after repo selection
+  pendingSubstituteTrigger?: import('../types.js').SubstituteTrigger;
   /** Sender (open_id + type + resolved name) of the initial message — stashed
    *  so the deferred spawn after repo-selection still injects a <sender> tag
    *  matching the original caller, not the user who clicked the card. */
@@ -87,6 +88,13 @@ export interface DaemonSession {
    *  command so a user can manually summon a live card in an otherwise-quiet
    *  session. In-memory only (resets on daemon restart). */
   streamingCardForced?: boolean;
+  /** Two-phase turn reactions (auto-on for card-off sessions, i.e. streaming
+   *  card disabled). The bot reacts 冲! on each user message the moment it's accepted for the session
+   *  (bound to the message, NOT a worker status edge — so type-ahead / busy-
+   *  batched messages each get their own reaction). Every pending ✋ here is
+   *  flipped to ✅ when the turn returns to idle. In-memory only (a daemon
+   *  restart mid-turn just leaves a stale ✋ — purely cosmetic). */
+  pendingAckReactions?: Array<{ messageId: string; reactionId?: string }>;
   /** Card body display mode. Default 'hidden'. When user clicks 显示输出, defaults to 'screenshot'. */
   displayMode?: DisplayMode;
   /** Latest uploaded screenshot image_key for the streaming card. */
@@ -99,14 +107,24 @@ export interface DaemonSession {
   lastCliInput?: string;
   replyThreadAliases?: { [rootMessageId: string]: { createdAt: string; lastUsedAt: string } };
   currentReplyTarget?: { rootMessageId: string; turnId: string; updatedAt: string };
-  pendingResponseCardId?: string; // placeholder card patched by the first botmux send when streaming cards are disabled
-  pendingResponseCardState?: 'open' | 'patched';
-  lastPatchedResponseCardId?: string;
   currentTurnTitle?: string;      // title for the current turn's streaming card
   cardPatchInFlight?: boolean;    // true while a card PATCH is in-flight
   pendingCardJson?: string;       // queued card JSON — flushed when in-flight PATCH completes (latest wins)
   pendingCardId?: string;         // card message_id captured at schedule time — prevents stale reads when streamCardId changes between schedule and flush
   frozenCards?: Map<string, FrozenCard>;  // nonce → FrozenCard (historical cards' cached state for toggle)
+  /** Wait Mode / HTTP Sync integration: pending Promise handlers for synchronous
+   *  webhook triggers waiting for a response in this session. Key is turnId. */
+  pendingWaitPromises?: Map<string, { resolve: (text: string) => void; reject?: (err: Error) => void }>;
+  /** Async webhook trigger state keyed by triggerId. `sessionId` polling reads
+   *  `latestAsyncTriggerId`; callers that need exact-match semantics can also
+   *  pass the triggerId returned by the initial async activation response. */
+  asyncTriggerResults?: Map<string, {
+    status: 'pending' | 'completed';
+    createdAt: number;
+    completedAt?: number;
+    content?: string;
+  }>;
+  latestAsyncTriggerId?: string;
   /** message_id of the TUI prompt interactive card (if active) */
   tuiPromptCardId?: string;
   /** Cached TUI prompt options — for dedup and for resolving after click */
@@ -122,14 +140,25 @@ export interface DaemonSession {
    *  rendered TUI menu detected by screen-analyzer) — this is deliberate,
    *  agent-initiated, and carries no rendered options. */
   agentAttention?: { kind: string; reason: string; at: number };
-  /** Last assistant uuid emitted via the adopt bridge final_output pipeline.
-   *  Used by the daemon to dedupe successive `final_output` IPCs (e.g. when
-   *  the worker re-drains the transcript after a noisy idle). */
+  /** 文档评论入口（/subscribe-lark-doc）：本会话「来自文档评论的轮」的回复落点
+   *  映射。key = turnId（= 触发评论的 reply_id/comment_id，随消息传给 worker 再
+   *  随 final_output 传回）；value = 该回哪个文档的哪条评论。deliverFinalOutput
+   *  命中后把正文发表为文档评论而非飞书卡片，并删除该项。仅内存（轮是瞬时的）。 */
+  docCommentTurns?: Map<string, { fileToken: string; fileType: string; commentId: string; replyToOpenId?: string; replyToName?: string }>;
+  /** Last scoped dedupe key emitted via the bridge final_output pipeline.
+   *  Format is `${sessionId}:${lastUuid || turnId}` so different sessions can
+   *  never suppress each other's final_output payloads. */
   lastBridgeEmittedUuid?: string;
-  /** Flag flipped to true once a `session.exited` dashboard event has been
-   *  published for this session. Both the dashboard-driven close path
-   *  (closeSession) and the worker-process exit handler may try to publish;
-   *  this guard prevents double-counting on the dashboard side. */
+  /** Native Hermes messages.session_id values bound by this worker after
+   *  seeing botmux-injected `<session_id>...` markers in Hermes state.db.
+   *  Hermes `/clear` can rebind to a new native session while a completed
+   *  turn from the previous source is still queued for emission, so the
+   *  daemon keeps every source announced by the current worker. */
+  hermesBridgeSourceSessionIds?: Set<string>;
+  /** Flag flipped once this process lifecycle has already been reflected on the
+   *  dashboard. A real close publishes `session.exited`; a deliberate suspend
+   *  publishes `status=dormant`. The later child-process exit must not emit a
+   *  second, contradictory close event. Reset when a new process is forked. */
   exitEventEmitted?: boolean;
   /** Present when this session was created via /adopt (shared observation mode).
    *  Either tmuxTarget (tmux) OR zellijSession+zellijPaneId (zellij) is set. */

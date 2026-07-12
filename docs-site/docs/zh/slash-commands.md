@@ -14,11 +14,12 @@
 | `/restart` | 重启 CLI 进程（保留 session 上下文） |
 | `/close` | 关闭会话并发送可恢复卡片（含 CLI 自身 resume 命令） |
 | `/card` | 手动召唤当前会话的流式卡片（关流式时也能召唤并恢复实时刷新；私密卡片模式下改发仅授权人可见的静态快照） |
+| `/insight` | owner 专用：在当前会话即时回一张「本会话洞察摘要」卡片（聚合指标 + 规则建议；动作 span 明细 / 逐轮对账 / 对话回放在 Dashboard「洞察」页看） |
 | `/t <prompt>` `/topic <prompt>` | 普通群内强制开新话题 |
 
 ## 🔀 透传给底层 CLI
 
-`/compact` `/model` `/clear` `/plugin` `/usage` `/context` `/cost` `/mcp` `/diff` `/code-review` `/security-review` `/review` `/btw` —— 字面送达底层 CLI，交给它的内置命令处理。
+`/compact` `/model` `/clear` `/plugin` `/usage` `/new` `/context` `/cost` `/mcp` `/diff` `/code-review` `/security-review` `/review` `/btw` —— 字面送达底层 CLI，交给它的内置命令处理。
 
 部分 CLI 还有 adapter 默认放行的命令：Claude Code / Codex 默认放行 `/goal`，因此新话题第一条发 `/goal ...` 也会先启动/选择仓库，再把 `/goal ...` 原样投给 CLI。
 
@@ -59,6 +60,11 @@
 | `/role delete` | 删除本群 Role |
 | `/role team set <Markdown>` | 设置**默认角色**（跨群默认人设；命令名沿用 `team`，= dashboard「Bot 配置 → 默认角色」） |
 | `/role cap set <一句话>` / `/role cap clear` | 设置/清除花名册里的能力标签 |
+| `/role profile list` | 列出本地 role profiles |
+| `/role profile show <profile> [--all]` | 查看当前 bot 的 profile entry，或本 daemon 已知的全部本地 entries |
+| `/role profile set <profile> <Markdown>` | 设置当前 bot 在 profile 里的 entry |
+| `/role profile save <profile>` | 把当前 bot 的生效 Role 保存到 profile |
+| `/role profile apply <profile> [--preview] [--force] [--quiet]` | 把当前 bot 的 profile entry 写成本群 Role |
 
 详见 [角色与团队](/roles)。
 
@@ -84,11 +90,33 @@
 
 ## 🆕 一键新建会话群
 
-`/group <群名>`（别名 `/g`）：自动新建飞书群、邀请你进群、转让群主，整个群作为一个独立 CLI 会话。`@botA @botB /g <群名>` 可把多个机器人一并拉进新群。详见 [一键建会话群](/group)。
+`/group <群名>`（别名 `/g`）：自动新建飞书群、邀请你进群、转让群主，整个群作为一个独立 CLI 会话。`@botA @botB /g <群名>` 可把多个机器人一并拉进新群。
+
+加上 `--role-profile <profile>` 可以在新群里自动 bootstrap 一套按 bot 区分的角色：
+
+```bash
+@botA @botB /g --role-profile collab-main War Room
+```
+
+详见 [一键建会话群](/group)。
+
+## 📄 飞书文档评论入口
+
+`/subscribe-lark-doc <文档链接>`：订阅一篇飞书文档，文档评论喂进本会话、机器人回复发回评论讨论串 · `/subscribe-lark-doc list` 查看已订阅 · `/subscribe-lark-doc off` 退订。详见 [飞书文档评论入口](/doc-comment)。
+
+## 🔧 Workflow（流程编排，实验性）
+
+| 命令 | 说明 |
+|------|------|
+| `/workflow <目标>`（= `/workflow new <目标>`） | 发起**即兴 workflow**：bot 拷问澄清需求 → 自动编排成 DAG → 你确认后并发跑完，风险节点执行期弹审批卡 |
+| `/template run <id> [key=value ...]` | 跑一个已存好的 workflow 模板（旧 `/workflow run` 已改名为此） |
+| `/template cancel <runId>` | 取消一个模板 run（旧 `/workflow cancel` 已改名为此） |
+
+详见 [Workflow](/workflow)。
 
 ## 👥 多机器人协作
 
-`@botA @botB /t <prompt>`（各自开新话题）· `@botA @botB /introduce`（互相登记 open_id）
+`@botA @botB /t <prompt>`（各自开新话题）· `botmux bots list`（查看当前群可协作 bot）· `@botA @botB /introduce`（旧版 / 外部 bot 兜底登记，一般不再需要）
 
 ## ⏰ 定时 & ❓帮助
 

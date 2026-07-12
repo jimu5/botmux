@@ -5,6 +5,9 @@
  */
 import { describe, it, expect, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { codexHome } from '../src/services/codex-paths.js';
 
 // ---------------------------------------------------------------------------
 // Mock external dependencies BEFORE importing adapters
@@ -24,23 +27,28 @@ import { createAidenAdapter } from '../src/adapters/cli/aiden.js';
 import { createCocoAdapter } from '../src/adapters/cli/coco.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { createCodexAppAdapter } from '../src/adapters/cli/codex-app.js';
+import { createCursorAdapter } from '../src/adapters/cli/cursor.js';
 import { createGeminiAdapter } from '../src/adapters/cli/gemini.js';
+import { createGeniusAdapter } from '../src/adapters/cli/genius.js';
 import { createOpenCodeAdapter } from '../src/adapters/cli/opencode.js';
 import { createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
 import { createMtrAdapter, mtrSessionIdForBotmuxSession } from '../src/adapters/cli/mtr.js';
+import { GOAL_ENV } from '../src/workflows/v3/contract.js';
 import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
 import { createMiraAdapter } from '../src/adapters/cli/mira.js';
+import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { createPiAdapter } from '../src/adapters/cli/pi.js';
 import { createCopilotAdapter } from '../src/adapters/cli/copilot.js';
 import { createOhMyPiAdapter } from '../src/adapters/cli/oh-my-pi.js';
-import type { CliAdapter, CliId } from '../src/adapters/cli/types.js';
+import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
+import type { CliAdapter, CliId, PtyHandle } from '../src/adapters/cli/types.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-const ALL_CLI_IDS: CliId[] = ['claude-code', 'seed', 'aiden', 'coco', 'codex', 'codex-app', 'gemini', 'opencode', 'antigravity', 'mtr', 'hermes', 'mira', 'traex', 'pi', 'copilot', 'oh-my-pi'];
+const ALL_CLI_IDS: CliId[] = ['claude-code', 'seed', 'aiden', 'coco', 'codex', 'codex-app', 'gemini', 'genius', 'opencode', 'antigravity', 'mtr', 'hermes', 'mira', 'mir', 'traex', 'pi', 'copilot', 'oh-my-pi', 'kimi'];
 
 // ---------------------------------------------------------------------------
 // 1. Factory: createCliAdapterSync
@@ -59,7 +67,7 @@ describe('createCliAdapterSync factory', () => {
 
   it.each(ALL_CLI_IDS)('adapter for "%s" has resolvedBin set', (id) => {
     const adapter = createCliAdapterSync(id, `/opt/${id}`);
-    if (id === 'codex-app' || id === 'mira') expect(adapter.resolvedBin).toBe(process.execPath);
+    if (id === 'codex-app' || id === 'mira' || id === 'mir') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -72,11 +80,12 @@ describe('createCliAdapterSync factory', () => {
 // ---------------------------------------------------------------------------
 
 describe('lazy binary resolution', () => {
-  // Adapters whose resolvedBin is the resolved CLI (codex-app/mira use
-  // process.execPath and never probe, so they're excluded).
-  const PROBING_IDS: CliId[] = ['claude-code', 'seed', 'aiden', 'coco', 'codex', 'cursor', 'gemini', 'opencode', 'antigravity', 'mtr', 'hermes', 'traex', 'copilot'];
+  // Direct CLI adapters resolve their actual executable lazily. Runner-backed
+  // adapters (codex-app/mira) intentionally use process.execPath and are covered
+  // by their own buildArgs tests below.
+  const DIRECT_CLI_IDS: CliId[] = ['claude-code', 'seed', 'aiden', 'coco', 'codex', 'cursor', 'gemini', 'genius', 'opencode', 'antigravity', 'mtr', 'hermes', 'traex', 'copilot', 'kimi'];
 
-  it.each(PROBING_IDS)('"%s": construction does not probe; first resolvedBin read does', async (id) => {
+  it.each(DIRECT_CLI_IDS)('"%s": construction does not probe; first resolvedBin read does', async (id) => {
     const { spawnSync } = await import('node:child_process');
     const probe = vi.mocked(spawnSync);
     probe.mockClear();
@@ -96,6 +105,19 @@ describe('lazy binary resolution', () => {
     void adapter.resolvedBin; // resolve + cache
     probe.mockClear();
     void adapter.resolvedBin; // cached → no probe
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('codex buildArgs reuses the lazily resolved CLI path', async () => {
+    const { spawnSync } = await import('node:child_process');
+    const probe = vi.mocked(spawnSync);
+    probe.mockClear();
+    const adapter = createCliAdapterSync('codex');
+    expect(probe).not.toHaveBeenCalled();
+    void adapter.resolvedBin;
+    expect(probe).toHaveBeenCalled();
+    probe.mockClear();
+    adapter.buildArgs({ sessionId: 's', resume: false });
     expect(probe).not.toHaveBeenCalled();
   });
 
@@ -129,6 +151,21 @@ describe('claude-code buildArgs', () => {
     expect(idx).toBeGreaterThanOrEqual(0);
     expect(args[idx + 1]).toContain('EnterPlanMode');
     expect(args[idx + 1]).toContain('ExitPlanMode');
+    expect(args[idx + 1]).not.toContain('AskUserQuestion');
+  });
+
+  it('disallows native AskUserQuestion in v3 goal-mode', () => {
+    const previous = process.env[GOAL_ENV.V3_MARKER];
+    process.env[GOAL_ENV.V3_MARKER] = '1';
+    try {
+      const args = adapter.buildArgs({ sessionId: 's', resume: false });
+      const idx = args.indexOf('--disallowed-tools');
+      expect(idx).toBeGreaterThanOrEqual(0);
+      expect(args[idx + 1].split(',')).toEqual(['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion']);
+    } finally {
+      if (previous === undefined) delete process.env[GOAL_ENV.V3_MARKER];
+      else process.env[GOAL_ENV.V3_MARKER] = previous;
+    }
   });
 
   it('passes inline --settings that skips the dangerous-mode prompt', () => {
@@ -252,7 +289,37 @@ describe('coco buildArgs', () => {
 describe('codex buildArgs', () => {
   const adapter = createCodexAdapter('/usr/bin/codex');
 
-  it('always returns fixed args regardless of session/resume', () => {
+  it('spawns the Codex binary directly', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-4', resume: false });
+    expect(adapter.resolvedBin).toBe('/usr/bin/codex');
+    expect(args[0]).toBe('--dangerously-bypass-approvals-and-sandbox');
+    expect(args).not.toContain('--codex-bin');
+  });
+
+  it('injects botmux session id through Codex shell environment policy', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-4', resume: false });
+    const idx = args.indexOf('-c');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe('shell_environment_policy.set.BOTMUX_SESSION_ID="sess-4"');
+  });
+
+  it('does not inject a stale turn id into Codex shell environment policy', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-4', resume: false });
+    expect(args.join('\n')).not.toContain('BOTMUX_TURN_ID');
+  });
+
+  it('keeps the whole ~/.codex real in the sandbox (SQLite needs fcntl locks the home overlay lacks)', () => {
+    expect(adapter.buildSpawnEnv).toBeUndefined();
+    // Not just auth.json: codex's state_*.sqlite / logs_*.sqlite live under
+    // ~/.codex and time out (~57s → exit 1) if the dir is on the overlayfs home,
+    // which doesn't support POSIX byte-range locks. Bind the whole dir real.
+    expect(adapter.authPaths).toEqual(['~/.codex']);
+    // skillsDir resolves under CODEX_HOME (default ~/.codex) so it tracks where
+    // Codex actually scans skills when CODEX_HOME is overridden.
+    expect(adapter.skillsDir).toBe(join(codexHome(), 'skills'));
+  });
+
+  it('passes fixed Codex args regardless of session/resume when no resume target is known', () => {
     const args1 = adapter.buildArgs({ sessionId: 'sess-4', resume: false });
     const args2 = adapter.buildArgs({ sessionId: 'sess-4', resume: true });
     expect(args1).toEqual(args2);
@@ -260,9 +327,10 @@ describe('codex buildArgs', () => {
     expect(args1).toContain('--no-alt-screen');
   });
 
-  it('does not include session id', () => {
-    const args = adapter.buildArgs({ sessionId: 'sess-4', resume: false });
-    expect(args).not.toContain('sess-4');
+  it('TOML-quotes session id values for Codex config override', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess with "quote"', resume: false });
+    const idx = args.indexOf('-c');
+    expect(args[idx + 1]).toBe('shell_environment_policy.set.BOTMUX_SESSION_ID="sess with \\"quote\\""');
   });
 
   it('passes the effective working directory as Codex agent root', () => {
@@ -270,6 +338,8 @@ describe('codex buildArgs', () => {
     expect(args).toEqual([
       '--dangerously-bypass-approvals-and-sandbox',
       '--no-alt-screen',
+      '-c',
+      'shell_environment_policy.set.BOTMUX_SESSION_ID="sess-4"',
       '-C',
       '/repo/root',
     ]);
@@ -277,7 +347,13 @@ describe('codex buildArgs', () => {
 
   it('omits approval/sandbox bypass flag when disableCliBypass is true', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-4', resume: false, workingDir: '/repo/root', disableCliBypass: true });
-    expect(args).toEqual(['--no-alt-screen', '-C', '/repo/root']);
+    expect(args).toEqual([
+      '--no-alt-screen',
+      '-c',
+      'shell_environment_policy.set.BOTMUX_SESSION_ID="sess-4"',
+      '-C',
+      '/repo/root',
+    ]);
   });
 
   it('passes configured model with --model', () => {
@@ -287,11 +363,12 @@ describe('codex buildArgs', () => {
     expect(args[idx + 1]).toBe('gpt-5-codex');
   });
 
-  it('installs built-in skills into the global ~/.codex/skills dir', () => {
+  it('installs built-in skills into Codex\'s CODEX_HOME/skills dir', () => {
     // Codex has no per-session skill injection (no --plugin-dir equivalent), so
-    // botmux installs into Codex's hard-coded global scan root. Pin it here so a
-    // future refactor can't silently drop the field and leave Codex skill-less.
-    expect(adapter.skillsDir).toBe('~/.codex/skills');
+    // botmux installs into Codex's global scan root, which lives under CODEX_HOME
+    // (default ~/.codex). Pin it here so a future refactor can't silently drop the
+    // field and leave Codex skill-less, while still respecting a custom CODEX_HOME.
+    expect(adapter.skillsDir).toBe(join(codexHome(), 'skills'));
     expect(adapter.pluginDir).toBeUndefined();
   });
 });
@@ -346,6 +423,62 @@ describe('mira buildArgs', () => {
   });
 });
 
+describe('mir buildArgs (runner model)', () => {
+  const adapter = createMirAdapter();
+
+  it('spawns the mir-runner via node with --session-id', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-mir', resume: false });
+    expect(adapter.resolvedBin).toBe(process.execPath);
+    expect(args[0]).toMatch(/mir-runner\.js$/);
+    expect(args).toContain('--session-id');
+    expect(args).toContain('sess-mir');
+  });
+
+  it('forwards bot identity + locale to the runner', () => {
+    const args = adapter.buildArgs({
+      sessionId: 's', resume: false, botName: 'Mir', botOpenId: 'ou_x', locale: 'zh',
+    });
+    expect(args).toContain('--bot-name');
+    expect(args).toContain('Mir');
+    expect(args).toContain('--bot-open-id');
+    expect(args).toContain('ou_x');
+    expect(args).toContain('--locale');
+    expect(args).toContain('zh');
+  });
+
+  it('ignores model (mircli model is a global file, not a flag)', () => {
+    const args = adapter.buildArgs({ sessionId: 's', resume: false, model: 'opus4.6' });
+    expect(args).not.toContain('--model');
+    expect(args).not.toContain('opus4.6');
+  });
+
+  it('passes a cliPathOverride to the runner via --mircli-bin (absolute kept as-is)', () => {
+    const overridden = createMirAdapter('/opt/mircli/bin/mircli');
+    const args = overridden.buildArgs({ sessionId: 's', resume: false });
+    const idx = args.indexOf('--mircli-bin');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe('/opt/mircli/bin/mircli');
+  });
+
+  it('omits --mircli-bin when no cliPathOverride is configured', () => {
+    const args = adapter.buildArgs({ sessionId: 's', resume: false });
+    expect(args).not.toContain('--mircli-bin');
+  });
+
+  it('has no portable copy-paste resume command (mircli owns the session store)', () => {
+    expect(adapter.buildResumeCommand?.({ sessionId: 'sess-mir', cliSessionId: 'conv-abc' })).toBeNull();
+  });
+
+  it('readyPattern matches the runner prompt indicator', () => {
+    expect(adapter.readyPattern?.test('› ')).toBe(true);
+  });
+
+  it('injectsSessionContext (runner injects its own context) + empty systemHints', () => {
+    expect(adapter.injectsSessionContext).toBe(true);
+    expect(adapter.systemHints).toEqual([]);
+  });
+});
+
 describe('copilot buildArgs', () => {
   const adapter = createCopilotAdapter('/usr/bin/copilot');
 
@@ -393,6 +526,87 @@ describe('copilot buildArgs', () => {
   });
 });
 
+describe('cursor buildArgs', () => {
+  const adapter = createCursorAdapter('/usr/bin/cursor-agent');
+
+  it('fresh session passes force/model flags without resume flags', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-cursor', resume: false, model: 'gpt-5' });
+    expect(args).toContain('--force');
+    expect(args).toContain('--model');
+    expect(args).toContain('gpt-5');
+    expect(args).not.toContain('--resume');
+    expect(args).not.toContain('--continue');
+  });
+
+  it('resume with persisted Cursor chatId passes --resume <chatId>', () => {
+    const chatId = 'c8c78608-0eef-4930-8007-c41ba71ba05d';
+    const args = adapter.buildArgs({
+      sessionId: 'sess-cursor',
+      resume: true,
+      resumeSessionId: chatId,
+    });
+    expect(args).toContain('--resume');
+    const idx = args.indexOf('--resume');
+    expect(args[idx + 1]).toBe(chatId);
+    expect(args).not.toContain('--continue');
+  });
+
+  it('resume without a persisted chatId falls back to --continue', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-cursor', resume: true });
+    expect(args).toContain('--continue');
+    expect(args).not.toContain('--resume');
+  });
+});
+
+describe('genius buildArgs', () => {
+  const adapter = createGeniusAdapter('/usr/bin/genius');
+
+  it('fresh session passes --session-id and bypasses routine approvals', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-genius', resume: false });
+    expect(args).toContain('--session-id');
+    expect(args).toContain('sess-genius');
+    expect(args).toContain('--dangerously-skip-permissions');
+    const settings = JSON.parse(args[args.indexOf('--settings') + 1]);
+    expect(settings.skipDangerousModePermissionPrompt).toBe(true);
+    expect(settings.permissions.defaultMode).toBe('bypassPermissions');
+    expect(args).not.toContain('--resume');
+  });
+
+  it('pre-authorizes botmux send when CLI bypass is disabled', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-genius', resume: false, disableCliBypass: true });
+    expect(args).toContain('--permission-mode');
+    expect(args[args.indexOf('--permission-mode') + 1]).toBe('default');
+    expect(args).toContain('--allowedTools');
+    expect(args[args.indexOf('--allowedTools') + 1]).toBe('Bash(botmux send:*)');
+    expect(args).not.toContain('--dangerously-skip-permissions');
+    expect(args).not.toContain('--allow-dangerously-skip-permissions');
+    expect(args).not.toContain('--settings');
+  });
+
+  it('resume session passes --resume', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-genius', resume: true, resumeSessionId: 'cli-genius' });
+    expect(args).toContain('--resume');
+    expect(args).toContain('cli-genius');
+    expect(args).not.toContain('--session-id');
+  });
+
+  it('exposes ~/.genius as a Claude-family transcript root for bridge fallback', () => {
+    expect(adapter.claudeDataDir).toBe(join(homedir(), '.genius'));
+    expect(adapter.claudeStateJsonPath).toBe(join(homedir(), '.genius', '.claude.json'));
+  });
+
+  it('supports type-ahead after the first prompt has booted', () => {
+    expect(adapter.supportsTypeAhead).toBe(true);
+  });
+
+  it('injects botmux guidance via append-system-prompt', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-genius', resume: false });
+    const idx = args.indexOf('--append-system-prompt');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toContain('botmux send');
+  });
+});
+
 describe('gemini buildArgs', () => {
   const adapter = createGeminiAdapter('/usr/bin/gemini');
 
@@ -434,6 +648,12 @@ describe('gemini buildArgs', () => {
 
 describe('opencode buildArgs', () => {
   const adapter = createOpenCodeAdapter('/usr/bin/opencode');
+
+  it('keeps the whole opencode data dir real in the sandbox (SQLite needs fcntl locks the home overlay lacks)', () => {
+    // Not just auth.json: opencode's global opencode.db (WAL) lives here and
+    // can't lock on the overlayfs home — same failure mode as codex.
+    expect(adapter.authPaths).toEqual(['~/.local/share/opencode']);
+  });
 
   it('returns empty args for basic case', () => {
     const args = adapter.buildArgs({ sessionId: 'sess-6', resume: false });
@@ -493,8 +713,8 @@ describe('oh-my-pi buildArgs', () => {
     expect(args).toContain('--approval-mode');
     expect(args[args.indexOf('--approval-mode') + 1]).toBe('yolo');
     expect(args).toContain('--no-title');
-    expect(args.at(-1)).toBe('hello omp');
-    expect(adapter.passesInitialPromptViaArgs).toBe(true);
+    expect(args).not.toContain('hello omp');
+    expect(adapter.passesInitialPromptViaArgs).toBe(false);
     expect(adapter.altScreen).toBe(true);
   });
 
@@ -525,6 +745,157 @@ describe('oh-my-pi buildArgs', () => {
     expect(args[idx + 1]).toBe('/repo/root');
   });
 
+  const ompPaste = (text: string) => `\x1b[200~${text}\x1b[201~`;
+
+  it('pastes tmux input below OMP placeholder thresholds and submits with Enter', async () => {
+    const events: string[] = [];
+    const pty = {
+      write(data: string) { events.push(`write:${JSON.stringify(data)}`); },
+      resize() {},
+      onData() {},
+      onExit() {},
+      kill() {},
+      pasteText(text: string) { events.push(`paste:${text}`); },
+      sendText(text: string) { events.push(`text:${text}`); },
+      sendSpecialKeys(...keys: string[]) { events.push(`keys:${keys.join(',')}`); },
+    } satisfies PtyHandle;
+
+    await adapter.writeInput(pty, 'review this');
+
+    expect(events).toEqual([`text:${ompPaste('review this')}`, 'keys:Enter']);
+  });
+
+  it('uses the same explicit bracketed-paste wire format on raw PTY', async () => {
+    const events: string[] = [];
+    const pty = {
+      write(data: string) { events.push(data); },
+      resize() {},
+      onData() {},
+      onExit() {},
+      kill() {},
+    } satisfies PtyHandle;
+
+    await adapter.writeInput(pty, 'review this');
+
+    expect(events).toEqual([ompPaste('review this'), '\r']);
+  });
+
+  it('chunks long and many-line input below both OMP placeholder thresholds', async () => {
+    const pasted: string[] = [];
+    const keys: string[] = [];
+    const pty = {
+      write() {},
+      resize() {},
+      onData() {},
+      onExit() {},
+      kill() {},
+      pasteText() { throw new Error('adapter must use one consistent explicit wire format'); },
+      sendText(text: string) { pasted.push(text); },
+      sendSpecialKeys(...sent: string[]) { keys.push(...sent); },
+    } satisfies PtyHandle;
+
+    const content = Array.from({ length: 25 }, (_, i) => `${i}: ${'x'.repeat(60)}`).join('\n');
+    await adapter.writeInput(pty, content);
+
+    const payloads = pasted.map(text => text.slice('\x1b[200~'.length, -'\x1b[201~'.length));
+    expect(payloads.join('')).toBe(content);
+    expect(payloads.length).toBeGreaterThan(2);
+    expect(payloads.every(text => text.length <= 512)).toBe(true);
+    expect(payloads.every(text => (text.match(/\n/g) ?? []).length <= 9)).toBe(true);
+    expect(keys).toEqual(['Enter']);
+  });
+
+  it('normalizes paste text so terminal control bytes cannot become OMP key events', async () => {
+    const events: string[] = [];
+    const pty = {
+      write() {},
+      resize() {},
+      onData() {},
+      onExit() {},
+      kill() {},
+      sendText(text: string) { events.push(text); },
+      sendSpecialKeys(...keys: string[]) { events.push(`keys:${keys.join(',')}`); },
+    } satisfies PtyHandle;
+
+    await adapter.writeInput(pty, 'a\tb\r\nc\x7fd\x1b[31mred\x1b[0m e\u0301');
+
+    expect(events).toEqual([ompPaste('a   b\ncdred é'), 'keys:Enter']);
+  });
+
+  it('clears the OMP composer when a later paste chunk is dropped', async () => {
+    const events: string[] = [];
+    let textCall = 0;
+    const pty = {
+      write(data: string) { events.push(`write:${data}`); },
+      resize() {},
+      onData() {},
+      onExit() {},
+      kill() {},
+      sendText(text: string) { events.push(`text:${text.length}`); return ++textCall !== 2; },
+      sendSpecialKeys(...keys: string[]) { events.push(`keys:${keys.join(',')}`); },
+    } satisfies PtyHandle;
+
+    await expect(adapter.writeInput(pty, 'x'.repeat(1200))).resolves.toEqual({ submitted: false });
+
+    expect(events).toEqual(['text:524', 'text:524', 'keys:C-c']);
+  });
+
+  it('clears the OMP composer when Enter retries are all dropped', async () => {
+    const events: string[] = [];
+    const pty = {
+      write(data: string) { events.push(`write:${data}`); },
+      resize() {},
+      onData() {},
+      onExit() {},
+      kill() {},
+      sendText(text: string) { events.push(`text:${text}`); },
+      sendSpecialKeys(...keys: string[]) {
+        events.push(`keys:${keys.join(',')}`);
+        return keys[0] === 'C-c';
+      },
+    } satisfies PtyHandle;
+
+    await expect(adapter.writeInput(pty, 'review this')).resolves.toEqual({ submitted: false });
+
+    expect(events).toEqual([
+      `text:${ompPaste('review this')}`,
+      'keys:Enter',
+      'keys:Enter',
+      'keys:Enter',
+      'keys:C-c',
+    ]);
+  });
+
+  it('blocks new text behind an uncleared partial composer and retries cleanup first', async () => {
+    const isolatedAdapter = createOhMyPiAdapter('/usr/bin/omp');
+    const events: string[] = [];
+    let cleanupAttempts = 0;
+    const pty = {
+      write() {},
+      resize() {},
+      onData() {},
+      onExit() {},
+      kill() {},
+      sendText(text: string) { events.push(`text:${text}`); return false; },
+      sendSpecialKeys(...keys: string[]) {
+        events.push(`keys:${keys.join(',')}`);
+        if (keys[0] === 'C-c') return ++cleanupAttempts > 1;
+        return true;
+      },
+    } satisfies PtyHandle;
+
+    await expect(isolatedAdapter.writeInput(pty, 'first')).resolves.toEqual({ submitted: false });
+    await expect(isolatedAdapter.writeInput(pty, 'second')).resolves.toEqual({ submitted: false });
+
+    expect(events).toEqual([
+      `text:${ompPaste('first')}`,
+      'keys:C-c',
+      'keys:C-c',
+      `text:${ompPaste('second')}`,
+      'keys:C-c',
+    ]);
+  });
+
   it('skillsDir points to ~/.omp/agent/skills', () => {
     expect(adapter.skillsDir).toBe('~/.omp/agent/skills');
   });
@@ -536,6 +907,10 @@ describe('oh-my-pi buildArgs', () => {
 
 describe('mtr buildArgs', () => {
   const adapter = createMtrAdapter('/usr/bin/mtr');
+
+  it('keeps the whole opencode data dir real in the sandbox (mtr.db needs fcntl locks the home overlay lacks)', () => {
+    expect(adapter.authPaths).toEqual(['~/.local/share/opencode']);
+  });
 
   it('fresh session passes deterministic --set-session and initial prompt', () => {
     const args = adapter.buildArgs({ sessionId: 'bm-session-1', resume: false, initialPrompt: 'hello mtr' });
@@ -591,6 +966,12 @@ describe('hermes buildArgs', () => {
     const args = adapter.buildArgs({ sessionId: 'bm-hermes-1', resume: false, initialPrompt: 'hello hermes' });
     expect(args).not.toContain('hello hermes');
     expect(adapter.passesInitialPromptViaArgs).toBeFalsy();
+  });
+
+  it('uses explicit ready signal gate without type-ahead', () => {
+    expect(adapter.injectsReadyHook).toBe(true);
+    expect(adapter.deferFirstPromptTimeoutUntilReady).toBe(true);
+    expect(adapter.supportsTypeAhead).toBeFalsy();
   });
 });
 
@@ -736,6 +1117,21 @@ describe('completionPattern', () => {
     expect(createHermesAdapter('/bin/hermes').completionPattern).toBeUndefined();
   });
 
+  it('hermes readyPattern matches the ❯ prompt symbol', () => {
+    // Hermes TUI's prompt_symbol is "❯" (see skin_engine.py: prompt_symbol).
+    // We match it so the IdleDetector can fire idle as soon as the input box
+    // appears, instead of waiting 2s quiescence + 3s spinner-guard. Mirrors
+    // claude-code.ts:840 which also uses /❯/. This regression test guards
+    // against someone "tidying" the field back to undefined.
+    const p = createHermesAdapter('/bin/hermes').readyPattern;
+    expect(p).toBeInstanceOf(RegExp);
+    expect(p!.test('…spinner ⟪⚔ ▲✢\n\n  ❯ ')).toBe(true);
+    // Must not false-positive on common decorative characters used elsewhere
+    // in the TUI.
+    expect(p!.test('┊ 🌐 preparing browser_navigate…')).toBe(false);
+    expect(p!.test('·')).toBe(false);
+  });
+
   it('pi has no completionPattern', () => {
     expect(createPiAdapter('/bin/pi').completionPattern).toBeUndefined();
   });
@@ -773,6 +1169,34 @@ describe('readyPattern', () => {
     expect(adapter.readyPattern!.test('›')).toBe(true);
     expect(adapter.readyPattern!.test('❯ Run /review on my current changes')).toBe(true);
     expect(adapter.readyPattern!.test('GPT-5.5 · Context 100% left')).toBe(true);
+    expect(adapter.readyPattern!.test('❯ 1. Continue into TRAE CLI')).toBe(false);
+  });
+
+  it('traex defers the first-prompt timeout until its readyPattern appears', () => {
+    // The whole "first message swallowed by the trust/advisory screen" fix hinges
+    // on this opt-in being present, so pin it (the worker reads it === true).
+    const adapter = createTraexAdapter('/bin/traex');
+    expect(adapter.deferFirstPromptTimeoutUntilReady).toBe(true);
+    expect(adapter.supportsTypeAhead).toBe(true);
+  });
+
+  it('hermes defers the first-prompt timeout without type-ahead', () => {
+    // Hermes cold-start initialization may outlive the 15s soft timeout; defer
+    // that timeout to avoid flushing the first Lark message before the composer
+    // exists. Unlike Codex/CoCo/Claude/TraeX, Hermes can drop input typed before
+    // the first real prompt, so keep type-ahead disabled.
+    const adapter = createHermesAdapter('/bin/hermes');
+    expect(adapter.deferFirstPromptTimeoutUntilReady).toBe(true);
+    expect(adapter.supportsTypeAhead).toBeUndefined();
+  });
+
+  it('genius matches current and legacy prompt indicators', () => {
+    const adapter = createGeniusAdapter('/bin/genius');
+    expect(adapter.readyPattern).toBeDefined();
+    expect(adapter.readyPattern!.test('›')).toBe(true);
+    expect(adapter.readyPattern!.test('\n› ')).toBe(true);
+    expect(adapter.readyPattern!.test('\n❯ ')).toBe(true);
+    expect(adapter.readyPattern!.test('⏵⏵ accept edits on')).toBe(true);
   });
 
   it('codex-app matches runner prompt indicator', () => {
@@ -807,8 +1231,17 @@ describe('readyPattern', () => {
     expect(createMtrAdapter('/bin/mtr').readyPattern).toBeUndefined();
   });
 
-  it('hermes has no readyPattern', () => {
-    expect(createHermesAdapter('/bin/hermes').readyPattern).toBeUndefined();
+  it('hermes readyPattern is set (Hermes TUI exposes ❯ as the prompt symbol)', () => {
+    // Previously undefined — that forced every Hermes turn to wait the full
+    // 2s quiescence + 3s spinner-guard cycle before botmux could deliver the
+    // next user message, which compounded across parallel sessions to 2-3
+    // minute delays. Setting readyPattern to /❯/ brings Hermes in line with
+    // claude-code/codex-app and recovers the same prompt-detection path they
+    // already use. The "matches ❯" assertion lives in the dedicated test
+    // below; this one is a coarse regression guard so the field cannot be
+    // silently cleared back to undefined.
+    const p = createHermesAdapter('/bin/hermes').readyPattern;
+    expect(p).toBeInstanceOf(RegExp);
   });
 
   it('pi has no readyPattern', () => {
@@ -999,9 +1432,10 @@ describe('buildResumeCommand', () => {
     expect(a.buildResumeCommand).toBeUndefined();
   });
 
-  it('opencode does not implement buildResumeCommand', () => {
+  it('opencode emits `opencode -s <cliSessionId>` when known', () => {
     const a = createOpenCodeAdapter('/bin/opencode');
-    expect(a.buildResumeCommand).toBeUndefined();
+    expect(a.buildResumeCommand?.({ sessionId: 'bm-oc', cliSessionId: 'ses_0123abcDEF' }))
+      .toBe('opencode -s ses_0123abcDEF');
   });
 
   it('mtr emits `mtr --session <native-session-id>`', () => {
@@ -1044,4 +1478,71 @@ describe('buildResumeCommand', () => {
     expect(a.buildResumeCommand?.({ sessionId: 'bm-cp' })).toBeNull();
   });
 
+  it('kimi emits `kimi --resume <cliSessionId>` when known, null otherwise', () => {
+    const a = createKimiAdapter('/usr/bin/kimi');
+    expect(a.buildResumeCommand?.({ sessionId: 'bm-kimi', cliSessionId: 'kimi-sess-1' }))
+      .toBe('kimi --resume kimi-sess-1');
+    expect(a.buildResumeCommand?.({ sessionId: 'bm-kimi' })).toBeNull();
+  });
+
+});
+
+describe('kimi buildArgs', () => {
+  const adapter = createKimiAdapter('/usr/bin/kimi');
+
+  it('new session passes --yolo by default', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-1', resume: false });
+    expect(args).toContain('--yolo');
+    expect(args).not.toContain('--resume');
+  });
+
+  it('passes --model when configured', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-1', resume: false, model: 'kimi-k2.5' });
+    const idx = args.indexOf('--model');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe('kimi-k2.5');
+  });
+
+  it('omits --yolo when disableCliBypass is true', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-1', resume: false, disableCliBypass: true });
+    expect(args).not.toContain('--yolo');
+  });
+
+  it('ignores initialPrompt (not passed via args)', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-1', resume: false, initialPrompt: 'hello' });
+    expect(args).not.toContain('hello');
+    expect(adapter.passesInitialPromptViaArgs).toBeFalsy();
+  });
+
+  it('resumes latest session when no resumeSessionId is available', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-1', resume: true });
+    expect(args).toContain('--continue');
+    expect(args).not.toContain('--resume');
+  });
+
+  it('resumes the provided cli session id when available', () => {
+    const args = adapter.buildArgs({ sessionId: 'sess-1', resume: true, resumeSessionId: 'kimi-session-123' });
+    expect(args).toContain('--resume');
+    expect(args[args.indexOf('--resume') + 1]).toBe('kimi-session-123');
+    expect(args).not.toContain('--continue');
+  });
+
+  it('surfaces curated model choices for setup', () => {
+    expect(adapter.modelChoices).toContain('kimi-k2.5');
+  });
+});
+
+describe('traex/coco sandbox authPaths', () => {
+  it('traex keeps the whole ~/.trae/cli real in the sandbox (codex-based, same SQLite lock hazard)', () => {
+    // traex keeps codex-style state_*.sqlite / logs_*.sqlite + rollout sessions
+    // under ~/.trae/cli; the daemon bridge reads them at the REAL path, and the
+    // overlayfs home lacks the fcntl locks SQLite needs (see codex.ts).
+    const adapter = createTraexAdapter('/bin/traex');
+    expect(adapter.authPaths).toEqual(['~/.trae/cli']);
+  });
+
+  it('coco keeps ~/.trae/cli (shared trae state/SQLite) AND ~/.cache/coco (transcripts the bridge reads) real', () => {
+    const adapter = createCocoAdapter('/bin/coco');
+    expect(adapter.authPaths).toEqual(['~/.trae/cli', '~/.cache/coco']);
+  });
 });

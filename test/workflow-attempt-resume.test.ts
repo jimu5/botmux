@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import {
   AttemptResumeManager,
+  RESUME_USES_SESSION_ID,
   type AttemptResumeBot,
 } from '../src/workflows/attempt-resume.js';
 import {
@@ -99,6 +100,12 @@ function seedAttempt(tmp: string, opts: { cliSessionId?: string | null; cliId?: 
   return { runId, activityId, attemptId };
 }
 
+describe('RESUME_USES_SESSION_ID', () => {
+  it('treats mir as session-id-resumable (mir runner continues via --session-id)', () => {
+    expect(RESUME_USES_SESSION_ID.has('mir')).toBe(true);
+  });
+});
+
 describe('AttemptResumeManager', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -152,6 +159,45 @@ describe('AttemptResumeManager', () => {
         cliSessionId: 'native-cli-session',
         webPort: 4567,
         writeToken: 'write-token',
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('passes sandbox policy to the dashboard resume worker init', async () => {
+    const tmp = join(tmpdir(), `wf-resume-${Date.now()}-${Math.random()}`);
+    const ids = seedAttempt(tmp);
+    const { factory, handles } = makeFactory((h) => {
+      h.emit({ type: 'ready', port: 4567, token: 'write-token' });
+    });
+    try {
+      const manager = new AttemptResumeManager({
+        runsDir: tmp,
+        externalHost: 'dash.local',
+        workerPath: '/worker.js',
+        factory,
+        resolveBot: () => ({
+          ...bot,
+          sandbox: true,
+          sandboxHidePaths: ['~/.ssh'],
+          sandboxReadonlyPaths: ['/srv/readonly'],
+          sandboxNetwork: false,
+        }),
+      });
+
+      const result = await manager.start(ids);
+
+      expect(result.ok).toBe(true);
+      const init = handles[0]?.sent.find(
+        (msg): msg is Record<string, unknown> =>
+          typeof msg === 'object' && msg !== null && (msg as any).type === 'init',
+      );
+      expect(init).toMatchObject({
+        sandbox: true,
+        sandboxHidePaths: ['~/.ssh'],
+        sandboxReadonlyPaths: ['/srv/readonly'],
+        sandboxNetwork: false,
       });
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -222,6 +268,28 @@ describe('AttemptResumeManager', () => {
 
   it('rejects CLIs without precise resume support', async () => {
     const tmp = join(tmpdir(), `wf-resume-${Date.now()}-${Math.random()}`);
+    const ids = seedAttempt(tmp, { cliSessionId: null, cliId: 'gemini' });
+    const { factory, spawns } = makeFactory();
+    try {
+      const manager = new AttemptResumeManager({
+        runsDir: tmp,
+        externalHost: 'dash.local',
+        workerPath: '/worker.js',
+        factory,
+        resolveBot: () => ({ ...bot, cliId: 'gemini' }),
+      });
+
+      const result = await manager.start(ids);
+
+      expect(result).toMatchObject({ ok: false, error: 'resume_unsupported_cli' });
+      expect(spawns).toHaveLength(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('opencode requires a captured native cliSessionId (no <session_id> block in workflow prompts)', async () => {
+    const tmp = join(tmpdir(), `wf-resume-${Date.now()}-${Math.random()}`);
     const ids = seedAttempt(tmp, { cliSessionId: null, cliId: 'opencode' });
     const { factory, spawns } = makeFactory();
     try {
@@ -235,7 +303,7 @@ describe('AttemptResumeManager', () => {
 
       const result = await manager.start(ids);
 
-      expect(result).toMatchObject({ ok: false, error: 'resume_unsupported_cli' });
+      expect(result).toMatchObject({ ok: false, error: 'missing_cli_session_id' });
       expect(spawns).toHaveLength(0);
     } finally {
       rmSync(tmp, { recursive: true, force: true });

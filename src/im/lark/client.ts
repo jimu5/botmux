@@ -1,8 +1,8 @@
 import { readFileSync, writeFileSync, createWriteStream, mkdirSync, existsSync } from 'node:fs';
 import { dirname, extname, basename, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { Client, LoggerLevel } from '@larksuiteoapi/node-sdk';
-import { getBotClient, getAllBots, getBot } from '../../bot-registry.js';
+import { Client } from '@larksuiteoapi/node-sdk';
+import { getBotClient, getAllBots, getBot, formatLarkError } from '../../bot-registry.js';
 import { loadBotConfigs } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { emitHookEvent } from '../../services/hook-runner.js';
@@ -35,14 +35,34 @@ export async function larkGet(c: any, url: string, params: LarkRequestParams = {
   return c.request({ method: 'GET', url, params });
 }
 
-// Cached lightweight Lark clients for all configured bots (for isInChat checks)
+// Cached lightweight Lark clients for all configured bots (for isInChat checks).
+//
+// These clients exist solely for the is_in_chat probe below, where failures are
+// EXPECTED for configured bots that can't be checked against this chat
+// (other-tenant bot → 232010, app missing im:chat scopes → 99991672). The SDK's
+// generic request() dumps the full AxiosError through its logger before
+// rethrowing, so with the default console logger every probe miss splashed a
+// ~100-line stack/config blob into `botmux bots list` stdout / daemon logs.
+// Silencing via loggerLevel is impossible — the SDK's LoggerProxy does
+// `params.loggerLevel || LoggerLevel.info` and `LoggerLevel.fatal` is 0/falsy —
+// so route the SDK's own logging to a condensed debug line instead. The probe's
+// catch below stays the primary reporter (also one debug line per miss).
+const fmtProbe = (msg: any[]) => msg.map((m) => formatLarkError(m) ?? (typeof m === 'string' ? m : String(m))).join(' ');
+const probeLarkLogger = {
+  fatal: (...msg: any[]) => logger.debug(`[lark:isInChat] ${fmtProbe(msg)}`),
+  error: (...msg: any[]) => logger.debug(`[lark:isInChat] ${fmtProbe(msg)}`),
+  warn:  (...msg: any[]) => logger.debug(`[lark:isInChat] ${fmtProbe(msg)}`),
+  info:  (..._msg: any[]) => { /* 'client ready' × every configured bot — noise */ },
+  debug: (..._msg: any[]) => { /* dropped */ },
+  trace: (..._msg: any[]) => { /* dropped */ },
+};
 let allBotClients: Array<{ appId: string; cliId: string; client: InstanceType<typeof Client> }> | null = null;
 function getAllBotClients() {
   if (!allBotClients) {
     allBotClients = loadBotConfigs().map((cfg) => ({
       appId: cfg.larkAppId,
       cliId: cfg.cliId,
-      client: new Client({ appId: cfg.larkAppId, appSecret: cfg.larkAppSecret, domain: sdkDomain(normalizeBrand(cfg.brand)), loggerLevel: LoggerLevel.error }),
+      client: new Client({ appId: cfg.larkAppId, appSecret: cfg.larkAppSecret, domain: sdkDomain(normalizeBrand(cfg.brand)), logger: probeLarkLogger }),
     }));
   }
   return allBotClients;
@@ -79,6 +99,11 @@ function getLarkErrorCode(err: any): number | undefined {
 }
 
 const LARK_CODE_MESSAGE_WITHDRAWN = 230011;
+// Capability cache for the undocumented `/members/bots` endpoint. It prevents
+// repeated hits while the tenant/gateway cannot serve the API, but per-request
+// business errors (bad chat id, permission denial) must not poison other chats.
+const LIST_BOTS_API_FAILURE_TTL_MS = 3 * 60 * 1000;
+const listBotsApiFailures = new Map<string, { reason: string; expiresAt: number }>();
 
 /**
  * Send a message to a chat.
@@ -645,6 +670,24 @@ export async function getMessageDetail(
   return res.data;
 }
 
+export async function getMessageChatId(larkAppId: string, messageId: string): Promise<string | null> {
+  try {
+    const detail = await getMessageDetail(larkAppId, messageId, { userCardContent: false });
+    const candidates = [
+      detail?.items?.[0]?.chat_id,
+      detail?.chat_id,
+      detail?.message?.chat_id,
+    ];
+    for (const v of candidates) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return null;
+  } catch (err) {
+    logger.debug(`[message] failed to resolve chat_id for ${messageId.substring(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    return null;
+  }
+}
+
 export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file', savePath: string): Promise<void> {
   const dir = dirname(savePath);
   if (!existsSync(dir)) {
@@ -794,8 +837,8 @@ export async function resolveAllowedUsersWithMap(
   const unionIds: string[] = [];
   for (const v of raw) {
     if (v.startsWith('ou_')) {
-      openIds.push(v);
       map.set(v, v);
+      openIds.push(v);
     } else if (v.startsWith('on_')) {
       // union_id (跨应用稳定)：运行时权限/私信/卡片全是 open_id 原生的，
       // 启动时用本 app 凭证把 on_ 翻成本 app 的 ou_，下游一律照旧用 open_id。
@@ -804,60 +847,87 @@ export async function resolveAllowedUsersWithMap(
       emails.push(v);
     }
   }
-  if (emails.length === 0 && unionIds.length === 0) return { resolved: openIds, map };
 
-  const c = getBotClient(larkAppId);
+  if (emails.length > 0 || unionIds.length > 0 || openIds.length > 0) {
+    const c = getBotClient(larkAppId);
 
-  // union_id → 本 app open_id（单条查询；失败则丢弃该条，与 email 解析失败同口径）。
-  for (const uid of unionIds) {
-    try {
-      const res = await (c as any).contact.v3.user.get({
-        path: { user_id: uid },
-        params: { user_id_type: 'union_id' },
-      });
-      const oid = res?.data?.user?.open_id as string | undefined;
-      if (res.code === 0 && oid) {
-        openIds.push(oid);
-        map.set(uid, oid);
-        logger.info(`Resolved ${uid} → ${oid}`);
-      } else {
-        logger.warn(`Failed to resolve union_id ${uid} to open_id: ${res?.msg} (code: ${res?.code})`);
+    // Literal open_id is app-scoped. Keep it as-is for compatibility, but
+    // diagnose the common misconfiguration where a different app's ou_ is copied
+    // into this bot's allowedUsers and owner checks silently lock everyone out.
+    for (const oid of openIds) {
+      try {
+        const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(oid)}`, { user_id_type: 'open_id' });
+        if (res?.code === 99992361) {
+          logger.warn(`allowedUsers open_id ${oid} belongs to another app for ${larkAppId}; use email or union_id (on_) instead.`);
+        } else if (res?.code && res.code !== 0) {
+          logger.debug(`verify allowedUsers open_id ${oid} non-zero code: ${res.code} ${res.msg ?? ''}`);
+        }
+      } catch (err: any) {
+        logger.debug(`verify allowedUsers open_id ${oid} failed: ${err?.message ?? err}`);
       }
-    } catch (err: any) {
-      logger.warn(`resolve union_id ${uid} failed: ${err?.message ?? err}`);
+    }
+
+    // union_id → 本 app open_id（单条查询；失败则丢弃该条，与 email 解析失败同口径）。
+    for (const uid of unionIds) {
+      try {
+        const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(uid)}`, { user_id_type: 'union_id' });
+        const oid = res?.data?.user?.open_id as string | undefined;
+        if (res.code === 0 && oid) {
+          map.set(uid, oid);
+          logger.info(`Resolved ${uid} → ${oid}`);
+        } else {
+          logger.warn(`Failed to resolve union_id ${uid} to open_id: ${res?.msg} (code: ${res?.code})`);
+        }
+      } catch (err: any) {
+        logger.warn(`resolve union_id ${uid} failed: ${err?.message ?? err}`);
+      }
+    }
+
+    if (emails.length > 0) {
+      try {
+        const res = await (c as any).contact.v3.user.batchGetId({
+          params: { user_id_type: 'open_id' },
+          data: { emails, include_resigned: false },
+        });
+        if (res.code !== 0) {
+          logger.warn(`Failed to resolve emails to open_ids: ${res.msg} (code: ${res.code})`);
+        } else {
+          const userList: any[] = res.data?.user_list ?? [];
+          // 先按 normalized(email) → user_id 建查找表，再对原始请求的 raw email 逐个回填 map，
+          // 保证 map 的 key 与 allowedUsers 里的字面值完全一致（防 API 大小写/规范化错配）。
+          const byNorm = new Map<string, string>();
+          for (const item of userList) {
+            if (item.user_id && item.email) byNorm.set(String(item.email).toLowerCase(), item.user_id);
+            else if (!item.user_id) logger.warn(`Could not resolve email: ${item.email}`);
+          }
+          for (const rawEmail of emails) {
+            const uid = byNorm.get(rawEmail.toLowerCase());
+            if (uid) {
+              map.set(rawEmail, uid);
+              logger.info(`Resolved ${rawEmail} → ${uid}`);
+            }
+          }
+        }
+      } catch (err: any) {
+        logger.warn(`resolveAllowedUsers failed: ${err.message}`);
+      }
     }
   }
 
-  if (emails.length === 0) return { resolved: openIds, map };
-  try {
-    const res = await (c as any).contact.v3.user.batchGetId({
-      params: { user_id_type: 'open_id' },
-      data: { emails, include_resigned: false },
-    });
-    if (res.code !== 0) {
-      logger.warn(`Failed to resolve emails to open_ids: ${res.msg} (code: ${res.code})`);
-      return { resolved: openIds, map };
+  // 解析不改变顺序：按 allowedUsers 的「原始配置顺序」回填 open_id，使
+  // 「owner = 第一个 ou_」忠实反映配置里的排位（union/邮箱条目不再被甩到 ou_ 之后）。
+  // 不可解析的条目丢弃；同一 open_id 去重并保留首次出现位置（同一人可能同时以
+  // union/邮箱和字面 ou_ 两种形式登记）。
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  for (const v of raw) {
+    const oid = map.get(v);
+    if (oid && !seen.has(oid)) {
+      seen.add(oid);
+      resolved.push(oid);
     }
-    const userList: any[] = res.data?.user_list ?? [];
-    // 先按 normalized(email) → user_id 建查找表，再对原始请求的 raw email 逐个回填 map，
-    // 保证 map 的 key 与 allowedUsers 里的字面值完全一致（防 API 大小写/规范化错配）。
-    const byNorm = new Map<string, string>();
-    for (const item of userList) {
-      if (item.user_id && item.email) byNorm.set(String(item.email).toLowerCase(), item.user_id);
-      else if (!item.user_id) logger.warn(`Could not resolve email: ${item.email}`);
-    }
-    for (const rawEmail of emails) {
-      const uid = byNorm.get(rawEmail.toLowerCase());
-      if (uid) {
-        openIds.push(uid);
-        map.set(rawEmail, uid);
-        logger.info(`Resolved ${rawEmail} → ${uid}`);
-      }
-    }
-  } catch (err: any) {
-    logger.warn(`resolveAllowedUsers failed: ${err.message}`);
   }
-  return { resolved: openIds, map };
+  return { resolved, map };
 }
 
 /**
@@ -869,10 +939,7 @@ export async function resolveUserUnionId(larkAppId: string, openId: string): Pro
   if (!openId) return {};
   try {
     const c = getBotClient(larkAppId);
-    const res = await (c as any).contact.v3.user.get({
-      path: { user_id: openId },
-      params: { user_id_type: 'open_id' },
-    });
+    const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(openId)}`, { user_id_type: 'open_id' });
     if (res.code === 0 && res.data?.user) {
       return { unionId: res.data.user.union_id ?? undefined, name: res.data.user.name ?? undefined };
     }
@@ -923,16 +990,21 @@ async function resolveThreadId(c: any, rootMessageId: string): Promise<string | 
  *  Callers can still ask for more via pageSize — we just paginate harder. */
 const LARK_MESSAGE_LIST_MAX_PAGE = 50;
 
+function wantsUnlimitedMessages(pageSize: number): boolean {
+  return pageSize <= 0 || !Number.isFinite(pageSize);
+}
+
 /** List thread messages using container_id_type="thread" (fast path). */
 async function listByThread(c: any, threadId: string, pageSize: number): Promise<any[]> {
   const allMessages: any[] = [];
   let pageToken: string | undefined;
+  const unlimited = wantsUnlimitedMessages(pageSize);
 
   do {
     const res = await larkGet(c, '/open-apis/im/v1/messages', {
       container_id_type: 'thread',
       container_id: threadId,
-      page_size: Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
+      page_size: unlimited ? LARK_MESSAGE_LIST_MAX_PAGE : Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
       sort_type: 'ByCreateTimeAsc',
       ...(pageToken ? { page_token: pageToken } : {}),
     });
@@ -946,10 +1018,10 @@ async function listByThread(c: any, threadId: string, pageSize: number): Promise
     }
 
     pageToken = res.data?.page_token;
-    if (allMessages.length >= pageSize) break;
+    if (!unlimited && allMessages.length >= pageSize) break;
   } while (pageToken);
 
-  return allMessages.slice(0, pageSize);
+  return unlimited ? allMessages : allMessages.slice(0, pageSize);
 }
 
 /** List chat-container messages, most-recent first but returned chronologically
@@ -964,12 +1036,13 @@ export async function listChatMessages(
   const c = getBotClient(larkAppId);
   const allMessages: any[] = [];
   let pageToken: string | undefined;
+  const unlimited = wantsUnlimitedMessages(pageSize);
 
   do {
     const res = await larkGet(c, '/open-apis/im/v1/messages', {
       container_id_type: 'chat',
       container_id: chatId,
-      page_size: Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
+      page_size: unlimited ? LARK_MESSAGE_LIST_MAX_PAGE : Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
       sort_type: 'ByCreateTimeDesc',
       ...(pageToken ? { page_token: pageToken } : {}),
     });
@@ -983,11 +1056,61 @@ export async function listChatMessages(
     }
 
     pageToken = res.data?.page_token;
-    if (allMessages.length >= pageSize) break;
+    if (!unlimited && allMessages.length >= pageSize) break;
   } while (pageToken);
 
   // Cap to pageSize newest, then reverse to chronological for the caller.
-  return allMessages.slice(0, pageSize).reverse();
+  return (unlimited ? allMessages : allMessages.slice(0, pageSize)).reverse();
+}
+
+export interface ChatMessageScanOptions {
+  /** Lark page size per request. Clamped to the API max of 50. */
+  pageSize?: number;
+  /**
+   * Called while scanning newest -> oldest. Returning true stops after the
+   * current message has been included in the returned chronological list.
+   */
+  stopAfter?: (message: any, seenCount: number) => boolean;
+}
+
+/** Scan chat-container messages newest -> oldest until the caller's stop
+ * condition is met, then return the scanned window chronologically. */
+export async function listChatMessagesUntil(
+  larkAppId: string,
+  chatId: string,
+  options: ChatMessageScanOptions = {},
+): Promise<any[]> {
+  const c = getBotClient(larkAppId);
+  const allMessages: any[] = [];
+  let pageToken: string | undefined;
+  const rawPageSize = Number.isFinite(options.pageSize) ? Math.floor(options.pageSize as number) : LARK_MESSAGE_LIST_MAX_PAGE;
+  const pageSize = Math.min(Math.max(rawPageSize, 1), LARK_MESSAGE_LIST_MAX_PAGE);
+
+  do {
+    const res = await larkGet(c, '/open-apis/im/v1/messages', {
+      container_id_type: 'chat',
+      container_id: chatId,
+      page_size: pageSize,
+      sort_type: 'ByCreateTimeDesc',
+      ...(pageToken ? { page_token: pageToken } : {}),
+    });
+
+    if (res.code !== 0) {
+      throw new Error(`Failed to list chat messages: ${res.msg} (code: ${res.code})`);
+    }
+
+    const items = res.data?.items ?? [];
+    for (const item of items) {
+      allMessages.push(item);
+      if (options.stopAfter?.(item, allMessages.length)) {
+        return allMessages.reverse();
+      }
+    }
+
+    pageToken = res.data?.page_token;
+  } while (pageToken);
+
+  return allMessages.reverse();
 }
 
 export interface AmbientChatMessageOptions {
@@ -1049,12 +1172,13 @@ export async function listAmbientChatMessages(
 async function listByChatFilter(c: any, chatId: string, rootMessageId: string, pageSize: number): Promise<any[]> {
   const allMessages: any[] = [];
   let pageToken: string | undefined;
+  const unlimited = wantsUnlimitedMessages(pageSize);
 
   do {
     const res = await larkGet(c, '/open-apis/im/v1/messages', {
       container_id_type: 'chat',
       container_id: chatId,
-      page_size: Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
+      page_size: unlimited ? LARK_MESSAGE_LIST_MAX_PAGE : Math.min(pageSize, LARK_MESSAGE_LIST_MAX_PAGE),
       sort_type: 'ByCreateTimeDesc',
       ...(pageToken ? { page_token: pageToken } : {}),
     });
@@ -1072,11 +1196,11 @@ async function listByChatFilter(c: any, chatId: string, rootMessageId: string, p
     }
 
     pageToken = res.data?.page_token;
-    if (allMessages.length >= pageSize) break;
+    if (!unlimited && allMessages.length >= pageSize) break;
   } while (pageToken);
 
   allMessages.sort((a, b) => (a.create_time ?? '').localeCompare(b.create_time ?? ''));
-  return allMessages;
+  return unlimited ? allMessages : allMessages.slice(0, pageSize);
 }
 
 /**
@@ -1116,6 +1240,103 @@ export type ChatBotMember = {
   mentionable: boolean;
   mentionSource: 'cross-ref' | 'self' | 'observed' | 'fallback';
 };
+
+type ChatBotListApiItem = { botId: string; botName: string };
+type ChatBotListApiResult =
+  | { ok: true; items: ChatBotListApiItem[] }
+  | { ok: false; reason: string; cacheable: boolean };
+
+function promiseWithTimeout<T>(p: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return p;
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+  });
+  return Promise.race([p, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+async function listChatBotsViaMembersBots(
+  larkAppId: string,
+  chatId: string,
+  timeoutMs: number,
+): Promise<ChatBotListApiResult> {
+  try {
+    const c = getBotClient(larkAppId);
+    const res = await promiseWithTimeout(
+      larkGet(c, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/bots`),
+      timeoutMs,
+      'list chat bot members',
+    );
+    if (res?.code !== 0) return { ok: false, reason: `code=${res?.code ?? 'unknown'} msg=${res?.msg ?? ''}`, cacheable: false };
+    const rawItems = res?.data?.items;
+    if (!Array.isArray(rawItems)) return { ok: false, reason: 'invalid_items', cacheable: true };
+    const items = rawItems
+      .map((it: any) => ({
+        botId: String(it?.bot_id ?? '').trim(),
+        botName: String(it?.bot_name ?? '').trim(),
+      }))
+      .filter((it: ChatBotListApiItem) => it.botId && it.botName);
+    return { ok: true, items };
+  } catch (err: any) {
+    return { ok: false, reason: err?.message ?? String(err), cacheable: true };
+  }
+}
+
+// `/members/bots` returns the observer-scoped mention handle (`bot_id`) and
+// display name only. Bind botmux identity only when a configured bot has already
+// been proven to be in this chat and the name match is unique, OR the item's
+// observer-scoped `bot_id` equals a configured row's already-reliable open_id —
+// notably the observer's own bot, whose `/members/bots` `bot_id` IS its self-view
+// open_id. The open_id key guards against display-name drift between
+// `/members/bots` and bots-info.json (e.g. self leaking into <available_bots> as
+// a mentionable peer when its name no longer matches).
+function buildChatBotsFromMembersBotsApi(
+  items: ChatBotListApiItem[],
+  currentLarkAppId: string,
+  configured: ChatBotMember[],
+  crossRef: Map<string, string>,
+  norm: (s: string) => string,
+): ChatBotMember[] {
+  const configuredByName = new Map<string, ChatBotMember[]>();
+  const configuredByOpenId = new Map<string, ChatBotMember>();
+  for (const row of configured) {
+    const key = norm(row.displayName);
+    const arr = configuredByName.get(key);
+    if (arr) arr.push(row);
+    else configuredByName.set(key, [row]);
+    if (row.openId) configuredByOpenId.set(row.openId, row);
+  }
+
+  const out: ChatBotMember[] = [];
+  const seenOpenIds = new Set<string>();
+  for (const item of items) {
+    if (seenOpenIds.has(item.botId)) continue;
+    const key = norm(item.botName);
+    const matches = configuredByName.get(key) ?? [];
+    const bound = (matches.length === 1 ? matches[0] : undefined) ?? configuredByOpenId.get(item.botId);
+    const crossHit = crossRef.get(key);
+    const isSelf = bound?.larkAppId === currentLarkAppId;
+    const mentionSource: ChatBotMember['mentionSource'] = crossHit === item.botId
+      ? 'cross-ref'
+      : (isSelf ? 'self' : 'observed');
+
+    out.push({
+      larkAppId: bound?.larkAppId ?? '',
+      openId: item.botId,
+      name: bound?.name ?? item.botName,
+      displayName: item.botName,
+      source: bound ? 'configured' : 'introduce',
+      capability: bound?.capability,
+      hasTeamRole: bound?.hasTeamRole ?? false,
+      mentionable: true,
+      mentionSource,
+    });
+    seenOpenIds.add(item.botId);
+  }
+  return out;
+}
 
 export async function listChatBotMembers(larkAppId: string, chatId: string): Promise<ChatBotMember[]> {
   // Single name-key normalizer used for EVERY cross-source name match below
@@ -1182,12 +1403,33 @@ export async function listChatBotMembers(larkAppId: string, chatId: string): Pro
           };
         }
       } catch (err) {
-        logger.debug(`isInChat check failed for ${appId}: ${err}`);
+        logger.debug(`isInChat check failed for ${appId}: ${formatLarkError(err) ?? err}`);
       }
       return null;
     }),
   );
   const configured: ChatBotMember[] = configuredResults.filter((r): r is ChatBotMember => r !== null);
+
+  const discovery = config.chatBotDiscovery;
+  if (discovery?.listBotsApiEnabled) {
+    const failureKey = larkAppId;
+    const cachedFailure = listBotsApiFailures.get(failureKey);
+    const now = Date.now();
+    if (cachedFailure && cachedFailure.expiresAt > now) {
+      logger.debug(`members/bots disabled by recent failure for ${larkAppId}: ${cachedFailure.reason}`);
+    } else {
+      if (cachedFailure) listBotsApiFailures.delete(failureKey);
+      const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery.listBotsApiTimeoutMs);
+      if (apiResult.ok) {
+        listBotsApiFailures.delete(failureKey);
+        return buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm);
+      }
+      if (apiResult.cacheable) {
+        listBotsApiFailures.set(failureKey, { reason: apiResult.reason, expiresAt: now + LIST_BOTS_API_FAILURE_TTL_MS });
+      }
+      logger.warn(`members/bots failed for ${larkAppId} in ${chatId}; falling back to legacy bot discovery: ${apiResult.reason}`);
+    }
+  }
 
   // Merge observed entries (from /introduce), scoped to the caller's observer
   // app so open_ids match how THIS daemon should @-mention them (open_id is

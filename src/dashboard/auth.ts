@@ -89,6 +89,27 @@ export function generateToken(): string {
 }
 
 /**
+ * Load a dashboard HMAC secret from disk. Empty / whitespace-only files are
+ * treated as missing so callers never sign requests with an empty key.
+ */
+export function loadDashboardSecret(secretPath: string): string | null {
+  if (!existsSync(secretPath)) return null;
+  const secret = readFileSync(secretPath, 'utf8').trim();
+  return secret.length > 0 ? secret : null;
+}
+
+/** Load the dashboard HMAC secret, creating a fresh 0600 secret when absent. */
+export function loadOrCreateDashboardSecret(secretPath: string): string {
+  const existing = loadDashboardSecret(secretPath);
+  if (existing) return existing;
+  const secret = randomBytes(32).toString('base64url');
+  mkdirSync(dirname(secretPath), { recursive: true });
+  atomicWriteFileSync(secretPath, secret, { mode: 0o600 });
+  chmodSync(secretPath, 0o600);
+  return secret;
+}
+
+/**
  * Load the persisted active dashboard token from `tokenPath`, or `null` when
  * the file is absent / empty / unreadable.
  *
@@ -142,7 +163,7 @@ export function buildSetCookie(token: string): string {
  *                          none was presented.
  *
  * Public surfaces today (codex review v0.1.2 → canary.3):
- *   - `GET /` and `GET /assets/*`              — static SPA shell
+ *   - `GET/HEAD /`, `/assets/*`, root icons    — static SPA shell
  *   - `GET /api/workflows/*`                   — workflow read-only API,
  *                                                EXCEPT `…/terminal-log/raw`
  *                                                which serves full PTY byte
@@ -204,9 +225,23 @@ export function decideDashboardAuth(opts: {
     method === 'GET' &&
     pathname.startsWith('/api/workflows/') &&
     !isRawTerminalLog;
-  const isStaticShell =
+  // v3 read-only API is link-shareable like the v0.2 one, EXCEPT the per-node
+  // raw PTY stream (`…/pty-log`) which — same rationale as terminal-log/raw —
+  // can leak secrets that scrolled the terminal, so it stays behind cookie auth.
+  const isV3ReadOnly =
     method === 'GET' &&
-    (pathname === '/' || pathname.startsWith('/assets/') || pathname.startsWith('/game/'));
+    pathname.startsWith('/api/v3/') &&
+    !pathname.endsWith('/pty-log');
+  const isStaticShell =
+    (method === 'GET' || method === 'HEAD') &&
+    (
+      pathname === '/' ||
+      pathname === '/favicon.ico' ||
+      pathname === '/favicon.png' ||
+      pathname === '/apple-touch-icon.png' ||
+      pathname.startsWith('/assets/') ||
+      pathname.startsWith('/game/')
+    );
 
   // Public read-only mode opens ONLY the allow-listed "watch work" reads
   // (PUBLIC_READ_PATHS) — fail-closed: a path not on the list stays token-gated
@@ -218,7 +253,7 @@ export function decideDashboardAuth(opts: {
 
   const authed = !!presentedToken && presentedToken === activeToken;
 
-  if (!authed && !isWorkflowReadOnly && !isStaticShell && !isPublicRead) {
+  if (!authed && !isWorkflowReadOnly && !isV3ReadOnly && !isStaticShell && !isPublicRead) {
     return { kind: 'deny401' };
   }
 

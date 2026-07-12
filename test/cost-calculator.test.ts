@@ -39,14 +39,45 @@ vi.mock('../src/services/codex-transcript.js', () => ({
   findCodexSessionIdByBotmuxSessionId: vi.fn(() => undefined),
 }));
 
+vi.mock('../src/services/traex-transcript.js', () => ({
+  findTraexRolloutBySessionId: vi.fn(() => undefined),
+}));
+
 vi.mock('../src/services/aiden-checkpoints.js', () => ({
   findAidenLatestCheckpointBySessionId: vi.fn(() => undefined),
   findAidenLatestCheckpointByBotmuxSessionId: vi.fn(() => undefined),
 }));
 
+vi.mock('../src/services/jsonl-cursor.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/services/jsonl-cursor.js')>();
+  return {
+    ...original,
+    scanJsonlFromOffset: vi.fn((path: string, fromOffset: number, opts?: { onLine?: (line: string, lineStart: number) => void }) => {
+      const text = String(vi.mocked(readFileSync)(path, 'utf-8')).slice(Math.max(0, fromOffset));
+      let cursor = Math.max(0, fromOffset);
+      const lines = text.split('\n');
+      const pendingTail = lines.pop() ?? '';
+      for (const line of lines) {
+        opts?.onLine?.(line, cursor);
+        cursor += Buffer.byteLength(line, 'utf8') + 1;
+      }
+      return { newOffset: cursor, pendingTail };
+    }),
+  };
+});
+
+// Seed/Relay data root resolution goes through the adapter (binary realpath →
+// <pkg>/.claude-runtime). Mock it to a deterministic package-local root so the
+// path assertion below proves we no longer read from ~/.claude-runtime.
+const FORK_DATA_DIR = '/fake/pkg/.claude-runtime';
+vi.mock('../src/adapters/cli/registry.js', () => ({
+  createCliAdapterSync: vi.fn(() => ({ claudeDataDir: FORK_DATA_DIR })),
+}));
+
 import { existsSync, readFileSync } from 'node:fs';
 import { findAidenLatestCheckpointByBotmuxSessionId, findAidenLatestCheckpointBySessionId } from '../src/services/aiden-checkpoints.js';
 import { findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId } from '../src/services/codex-transcript.js';
+import { findTraexRolloutBySessionId } from '../src/services/traex-transcript.js';
 import {
   getSessionJsonlPath,
   getSessionCost,
@@ -95,6 +126,8 @@ beforeEach(() => {
   vi.mocked(findCodexRolloutBySessionId).mockReturnValue(undefined);
   vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReset();
   vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue(undefined);
+  vi.mocked(findTraexRolloutBySessionId).mockReset();
+  vi.mocked(findTraexRolloutBySessionId).mockReturnValue(undefined);
   vi.mocked(findAidenLatestCheckpointBySessionId).mockReset();
   vi.mocked(findAidenLatestCheckpointBySessionId).mockReturnValue(undefined);
   vi.mocked(findAidenLatestCheckpointByBotmuxSessionId).mockReset();
@@ -387,6 +420,37 @@ describe('getSessionTokenUsage', () => {
     })).toBeNull();
   });
 
+  it('resolves relay usage under the adapter\'s package-local .claude-runtime (not ~/.claude-runtime)', () => {
+    delete process.env.CLAUDE_CONFIG_DIR;
+    setupJsonl(assistantLine({ input: 100, output: 50, model: 'ark/relay-code' }));
+
+    const usage = getSessionTokenUsage({ cliId: 'relay', sessionId: 's1', cwd: '/tmp' });
+
+    expect(usage).toMatchObject({ inputTokens: 100, outputTokens: 50, turns: 1 });
+    // The jsonl path must sit under the adapter-derived package root, never the
+    // old ~/.claude-runtime fallback that the daemon's unset env produced.
+    const readPaths = vi.mocked(readFileSync).mock.calls.map((c) => String(c[0]));
+    expect(readPaths.some((p) => p.startsWith(`${FORK_DATA_DIR}/projects/`))).toBe(true);
+    expect(readPaths.every((p) => !p.startsWith('/home/testuser/.claude-runtime/'))).toBe(true);
+  });
+
+  it('ignores the daemon CLAUDE_CONFIG_DIR for seed/relay, matching the worker (adapter-forced dataDir)', () => {
+    // worker.ts spawns seed/relay with spawnEnv={CLAUDE_CONFIG_DIR: <adapter dataDir>},
+    // overriding any inherited env — so the transcript is ALWAYS under the package
+    // .claude-runtime. The calculator must read that same root, not the daemon's env,
+    // else usage reads diverge from where the CLI actually wrote.
+    process.env.CLAUDE_CONFIG_DIR = '/explicit/config-dir';
+    setupJsonl(assistantLine({ input: 10, output: 5 }));
+    try {
+      getSessionTokenUsage({ cliId: 'seed', sessionId: 's1', cwd: '/tmp', fresh: true });
+      const readPaths = vi.mocked(readFileSync).mock.calls.map((c) => String(c[0]));
+      expect(readPaths.some((p) => p.startsWith(`${FORK_DATA_DIR}/projects/`))).toBe(true);
+      expect(readPaths.every((p) => !p.startsWith('/explicit/config-dir/'))).toBe(true);
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    }
+  });
+
   it('reports Codex token_count totals without double-counting cached input', () => {
     vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue('codex-sid');
     vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/home/testuser/.codex/sessions/rollout-codex-sid.jsonl');
@@ -425,7 +489,7 @@ describe('getSessionTokenUsage', () => {
     })).toEqual({
       in: 150,
       out: 30,
-      inputTokens: 150,
+      inputTokens: 90,
       outputTokens: 30,
       cacheReadTokens: 60,
       cacheCreateTokens: 0,
@@ -434,6 +498,76 @@ describe('getSessionTokenUsage', () => {
     });
     expect(findCodexSessionIdByBotmuxSessionId).toHaveBeenCalledWith('botmux-sid');
     expect(findCodexRolloutBySessionId).toHaveBeenCalledWith('codex-sid');
+  });
+
+  it('reports TraeX rollouts via the codex fold, capturing the turn_context model', () => {
+    vi.mocked(findTraexRolloutBySessionId).mockReturnValue('/home/testuser/.trae/cli/sessions/2026/06/30/rollout-traex-sid.jsonl');
+    // Real TRAE rollout shapes: codex-format turn_context carries the model;
+    // token_count carries cumulative totals. Under the old 'generic' fold the
+    // model was never read and records shipped with model "".
+    setupJsonl([
+      JSON.stringify({
+        type: 'turn_context',
+        payload: { turn_id: 't-1', model: 'openrouter-1', model_provider: 'trae' },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: {
+              input_tokens: 52634,
+              cached_input_tokens: 12000,
+              output_tokens: 307,
+            },
+          },
+        },
+      }),
+    ].join('\n'));
+
+    expect(getSessionTokenUsage({
+      cliId: 'traex',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'traex-sid',
+    })).toEqual({
+      in: 52634,
+      out: 307,
+      inputTokens: 40634,
+      outputTokens: 307,
+      cacheReadTokens: 12000,
+      cacheCreateTokens: 0,
+      turns: 0,
+      model: 'openrouter-1',
+    });
+    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('traex-sid');
+  });
+
+  it('clamps Codex cache buckets to raw input before deriving uncached input', () => {
+    vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue('codex-sid');
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/home/testuser/.codex/sessions/rollout-codex-sid.jsonl');
+    setupJsonl(JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: {
+            input_tokens: 50,
+            cached_input_tokens: 45,
+            cache_creation_input_tokens: 20,
+            output_tokens: 7,
+          },
+        },
+      },
+    }));
+
+    const usage = getSessionTokenUsage({ cliId: 'codex', sessionId: 'botmux-sid' });
+    expect(usage).toMatchObject({
+      in: 50,
+      inputTokens: 0,
+      cacheReadTokens: 45,
+      cacheCreateTokens: 5,
+    });
+    expect(usage!.inputTokens + usage!.cacheReadTokens + usage!.cacheCreateTokens).toBe(usage!.in);
   });
 
   it('reports CoCo nested response_meta usage without counting agent_end duplicates', () => {
@@ -488,7 +622,7 @@ describe('getSessionTokenUsage', () => {
     });
   });
 
-  it('reports Aiden checkpoint usage_metadata without double-counting cache read', () => {
+  it('partitions Aiden raw input into bounded uncached/cache buckets while preserving dashboard in', () => {
     vi.mocked(findAidenLatestCheckpointBySessionId).mockReturnValue('/home/testuser/.aiden/checkpoints/ws/aiden-sid/latest-checkpoint.json');
     setupJsonl(JSON.stringify({
       checkpoint: {
@@ -505,7 +639,7 @@ describe('getSessionTokenUsage', () => {
                 input_tokens: 100,
                 output_tokens: 20,
                 total_tokens: 120,
-                input_token_details: { cache_read: 40 },
+                input_token_details: { cache_read: 40, cache_creation: 70 },
               },
             },
             {
@@ -514,7 +648,7 @@ describe('getSessionTokenUsage', () => {
                 input_tokens: 150,
                 output_tokens: 30,
                 total_tokens: 180,
-                input_token_details: { cache_read: 60 },
+                input_token_details: { cache_read: 60, cache_creation: 20 },
               },
             },
           ],
@@ -528,10 +662,10 @@ describe('getSessionTokenUsage', () => {
     })).toEqual({
       in: 250,
       out: 50,
-      inputTokens: 250,
+      inputTokens: 70,
       outputTokens: 50,
       cacheReadTokens: 100,
-      cacheCreateTokens: 0,
+      cacheCreateTokens: 80,
       turns: 2,
       model: 'aiden-model',
     });
@@ -603,7 +737,7 @@ describe('getSessionTokenUsage', () => {
     expect(getSessionTokenUsage({ cliId: 'codex', sessionId: 'botmux-sid' })).toEqual({
       in: 150,
       out: 30,
-      inputTokens: 150,
+      inputTokens: 90,
       outputTokens: 30,
       cacheReadTokens: 60,
       cacheCreateTokens: 0,

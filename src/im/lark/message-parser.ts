@@ -27,10 +27,132 @@ interface RawEventData {
     mentions?: Array<{
       key: string;       // e.g. "@_user_1"
       name: string;      // display name
-      id?: { open_id?: string; user_id?: string; union_id?: string };
+      // Two shapes exist in the wild. The WS event (im.message.receive_v1)
+      // delivers an OBJECT: { open_id, union_id, user_id }. The REST API
+      // (im.message.get / list) delivers a bare STRING ("ou_xxx") plus a
+      // sibling `id_type`. Always read the open_id via mentionOpenId() so both
+      // forms are handled — see its doc-comment for why this matters.
+      id?: { open_id?: string; user_id?: string; union_id?: string; app_id?: string } | string;
+      id_type?: string;  // present only in the REST string form, e.g. "open_id" / "app_id"
       tenant_key?: string;
     }>;
   };
+}
+
+/**
+ * Extract a mention's open_id, tolerating BOTH Lark shapes for `mention.id`:
+ *
+ *   - WebSocket event (im.message.receive_v1): `id` is an OBJECT
+ *       { open_id, union_id, user_id }            ← what botmux has always seen
+ *   - Message REST API (im.message.get / list):  `id` is a bare STRING "ou_xxx"
+ *       with a sibling `id_type` ("open_id" | "union_id" | "user_id")
+ *
+ * The two diverged in production: the API already ships the flat-string form
+ * while the event still ships the object form. If Lark ever converges the event
+ * onto the string form, every `m.id.open_id` read across botmux would silently
+ * become `undefined` and @-detection (isBotMentioned) would fail closed with no
+ * log. Reading through this helper keeps every caller robust regardless of
+ * which shape arrives.
+ *
+ * For the string form we return the value only when it actually IS an open_id
+ * (id_type === 'open_id', or absent — mentions are open_id-keyed by default). A
+ * string carrying a non-open_id id_type (union_id / user_id, which Lark may
+ * return when the app lacks the open_id scope) yields `undefined` rather than
+ * being mis-compared against a botOpenId.
+ */
+export function mentionOpenId(m: { id?: { open_id?: string; app_id?: string } | string | null; id_type?: string } | null | undefined): string | undefined {
+  const id = m?.id;
+  if (id == null) return undefined;
+  if (typeof id === 'object') return id.open_id || undefined;
+  if (typeof id === 'string') {
+    if (m?.id_type && m.id_type !== 'open_id') return undefined;
+    return id || undefined;
+  }
+  return undefined;
+}
+
+export interface MentionIdentity {
+  key?: string;
+  name?: string;
+  openId?: string;
+  userId?: string;
+  unionId?: string;
+  appId?: string;
+  idType?: string;
+}
+
+/** Extract all stable ids Lark provides for @mentions, across WS and REST shapes. */
+export function mentionIdentity(m: {
+  key?: string;
+  name?: string;
+  id?: { open_id?: string; user_id?: string; union_id?: string; app_id?: string } | string | null;
+  id_type?: string;
+} | null | undefined): MentionIdentity {
+  const id = m?.id;
+  const out: MentionIdentity = {
+    key: m?.key,
+    name: m?.name,
+    idType: m?.id_type,
+  };
+  if (id && typeof id === 'object') {
+    out.openId = id.open_id || undefined;
+    out.userId = id.user_id || undefined;
+    out.unionId = id.union_id || undefined;
+    out.appId = id.app_id || undefined;
+    return out;
+  }
+  if (typeof id === 'string' && id) {
+    if (!m?.id_type || m.id_type === 'open_id') out.openId = id;
+    else if (m.id_type === 'user_id') out.userId = id;
+    else if (m.id_type === 'union_id') out.unionId = id;
+    else if (m.id_type === 'app_id') out.appId = id;
+  }
+  return out;
+}
+
+export function extractMentionIdentities(message: {
+  mentions?: Array<{
+    key?: string;
+    name?: string;
+    id?: { open_id?: string; user_id?: string; union_id?: string; app_id?: string } | string | null;
+    id_type?: string;
+  }>;
+  content?: string;
+} | null | undefined): MentionIdentity[] {
+  const out = (message?.mentions ?? []).map(mentionIdentity);
+  try {
+    const content = JSON.parse(message?.content ?? '{}');
+    const inner = content.zh_cn ?? content.en_us ?? content;
+    if (Array.isArray(inner?.content)) {
+      for (const paragraph of inner.content) {
+        if (!Array.isArray(paragraph)) continue;
+        for (const node of paragraph) {
+          if (node?.tag !== 'at') continue;
+          // In post/rich-text content Lark carries the mentionee's OPEN_ID in the
+          // at-node's `user_id` field (cf. isBotMentioned, which compares
+          // node.user_id against botOpenId), NOT a tenant user_id. Map it to
+          // openId only — mislabeling it as userId would both miss a userId-only
+          // target and pollute the userId leg with an open_id value.
+          out.push({
+            name: node.user_name,
+            openId: node.user_id,
+          });
+        }
+      }
+    }
+  } catch { /* ignore non-JSON content */ }
+  return out;
+}
+
+export function mentionUnionId(m: { id?: { union_id?: string } | string | null; id_type?: string } | null | undefined): string | undefined {
+  const id = m?.id;
+  if (id == null) return undefined;
+  if (typeof id === 'object') return id.union_id || undefined;
+  if (typeof id === 'string') {
+    if (m?.id_type !== 'union_id') return undefined;
+    return id || undefined;
+  }
+  return undefined;
 }
 
 /**
@@ -271,7 +393,10 @@ export function parseEventMessage(data: RawEventData): { parsed: LarkMessage; re
       ? message.mentions.map(m => ({
           key: m.key,
           name: m.name,
-          openId: m.id?.open_id,
+          openId: mentionOpenId(m),
+          userId: mentionIdentity(m).userId,
+          unionId: mentionUnionId(m),
+          idType: m.id_type,
         }))
       : undefined;
 
@@ -506,7 +631,7 @@ function isBotmuxFooterLine(line: string): boolean {
  * This is similar to post message body.  We also handle the original card JSON
  * (header/config/elements with tag objects) for locally-cached cards.
  */
-function extractCardContent(rawContent: string, numberer?: ImgNumberer): string {
+export function extractCardContent(rawContent: string, numberer?: ImgNumberer): string {
   try {
     const card = JSON.parse(rawContent);
 

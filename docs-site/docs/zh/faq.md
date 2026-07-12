@@ -28,13 +28,26 @@
 - **飞书侧 App Token 调 API 被拒**：话题里发 `/login` → 点授权链接 → 把浏览器跳转的 callback URL（`http://127.0.0.1:9768/callback?...`，页面打不开是正常的）复制回话题。
 - **模型网关侧 403**：跟飞书授权无关，多为环境变量 / 网关 token 问题，常见根因是 bash 用户把变量写在 `.bash_profile` 没被 `bash -i` 读到（见 [常见踩坑](/pitfalls)）。
 
+**macOS 补充：claude 的登录 token 有 keychain / 文件「双存储」，两者分裂是 macOS 下 claude 报 `Please run /login` 的主要原因。**
+
+- **keychain**（钥匙串条目 `Claude Code-credentials`）：**GUI 里跑 claude** 和 **botmux 默认（非隔离）配置**都走这里；
+- **文件**（`~/.claude/.credentials.json`）：**SSH 里跑 `/login` 只能写到这里**。
+
+坑点：**只要 keychain 条目存在，claude 就只读 keychain 里的 token、不会去读文件**——哪怕文件里才是刚更新的新 token。于是会出现「SSH `/login` 明明成功了（只写进了文件），GUI / 非隔离 bot 却仍读 keychain 里的旧 token、报 `Please run /login`」。再叠加 claude 刷新时 refresh token 会轮换，谁先刷就把对方的 token 作废，导致集体掉登录。
+
+**推荐做法（统一收敛到「文件」单一源）：**
+
+1. **禁止在 GUI 下使用 claude code**——GUI 会往 keychain 写 / 刷 token，凭空制造第二个源；
+2. **统一通过 SSH 跑 `/login` 更新 token**，让 SSH 和 botmux 都以文件作为登录 token 的来源；
+3. keychain 里若已残留旧条目，删掉它、收敛到单一文件源。
+
 ## 支持 Lark 国际版（larksuite.com）吗？
 
 支持。飞书 (feishu.cn) 和 Lark 国际版 (larksuite.com) 都能用：扫码建应用时**自动识别**租户类型（国内 / 国际）并记住，手动粘 AppID/Secret 时会让你选一次。每个机器人按所属版本独立连对应域名，同一台机器可同时跑飞书和 Lark 机器人，登录凭证按应用隔离、互不干扰。
 
 ## 多个机器人怎么互相协作？
 
-先 `@botA @botB /introduce` 互相登记 open_id；之后用 `botmux send --mention <对方 open_id>` 显式触发对方。不 `--mention` 对方 bot 不会被触发。
+先用 `botmux bots list` 或消息里的 `<available_bots>` 找到目标 bot 的 `openId`，再用 `botmux send --mention <对方 openId>` 显式触发对方。不 `--mention` 对方 bot 不会被触发。`/introduce` 现在只是旧版 / 外部 bot 兜底：目标缺失或 `mentionable=false` 时再手动登记一次。
 
 ## daemon 重启会丢上下文吗？
 
@@ -61,6 +74,23 @@
 ## 能用 ccr / 自定义网关 / 各种 wrapper 启动 CLI 吗？
 
 能。任何"原生 CLI + wrapper / 网关"的组合，写一个把 `"$@"` 透传的 wrapper 脚本，在 `botmux setup` 编辑机器人时把 `cliPathOverride` 配成该脚本路径即可。
+
+## 会话怎么都起不来 / 首条消息报 `zsh: parse error near '\n'`？
+
+多半是你的登录 shell（`$SHELL`，常见 bash）的启动文件里有"切到另一个 shell"的逻辑——最典型是 `~/.bashrc` 里：
+
+```bash
+if [ -t 1 ]; then exec zsh; fi   # chsh 不生效时常见的 hack
+```
+
+botmux 在 tmux 里用 `<$SHELL> -i -c '… 启动 CLI'` 拉起会话，`-i` 会 source 这个启动文件，于是 `exec zsh` 把 shell 顶替掉，真正启动 CLI 的那条命令没机会执行——pane 停在一个空 shell，首条消息被打进去就报 `zsh: parse error`。
+
+v2.95.0 起 botmux 会检测这种"会话没真正起来"的情况并发一张诊断卡，不再把消息打进空 shell。修复二选一：
+
+- **配 `launchShell`（推荐）**：给该 bot 指定直接用目标 shell 启动，绕开会跳转的启动文件。`/config launchShell zsh`，或 dashboard「机器人默认设置 → 启动 Shell」，或 `bots.json` 加 `"launchShell": "zsh"`。注意 PATH / nvm 等要放进所选 shell 的启动文件（如 `.zshrc`）。
+- **改启动文件**：给跳转加守卫，只在手动开终端时切：`[ -z "$BASH_EXECUTION_STRING" ] && [ -t 1 ] && exec zsh`（PATH / nvm 等导出放在它之前）。
+
+改完 `botmux restart`，重发一条消息即可。仅 `tmux` / `zellij` 后端涉及；`pty` 后端直接启动 CLI，不受影响。
 
 ## 把机器人拉进新群能看之前的聊天记录吗？
 

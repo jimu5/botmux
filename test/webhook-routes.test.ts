@@ -158,6 +158,64 @@ describe('webhook route verification helpers', () => {
 });
 
 describe('webhook token mode', () => {
+  it('records one auditable, credential-redacted entry for successful and rejected calls', async () => {
+    await startWebhookServer();
+    const connector = await seedTokenConnector();
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    upsertConnector({
+      ...connector,
+      loggingPolicy: { storePayload: true, storeHeaders: true, retentionDays: 14 },
+    });
+
+    const ok = await fetch(`${baseUrl}/webhook/conn_token/tok_plain_value?token=query-secret&chatId=oc_query`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer header-secret',
+        'x-api-key': 'api-secret',
+      },
+      body: JSON.stringify({ alert: 'disk-full', password: 'body-secret', nested: { accessToken: 'nested-secret' } }),
+    });
+    expect(ok.status).toBe(200);
+    const rejected = await fetch(`${baseUrl}/webhook/conn_token/wrong-token`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ alert: 'still-recorded' }),
+    });
+    expect(rejected.status).toBe(401);
+
+    const { listTriggerLogs } = await import('../src/services/trigger-log-store.js');
+    const logs = listTriggerLogs({ limit: 10 }, dataDir);
+    expect(logs).toHaveLength(2);
+    expect(logs[0]).toMatchObject({
+      connectorId: 'conn_token',
+      status: 'error',
+      errorCode: 'invalid_signature',
+      request: {
+        method: 'POST',
+        path: '/webhook/conn_token/[REDACTED]',
+        payload: { alert: 'still-recorded' },
+      },
+      response: { httpStatus: 401 },
+    });
+    expect(logs[1]).toMatchObject({
+      connectorId: 'conn_token',
+      status: 'ok',
+      request: {
+        path: '/webhook/conn_token/[REDACTED]',
+        query: { token: '[REDACTED]', chatId: 'oc_query' },
+        headers: { authorization: '[REDACTED]', 'x-api-key': '[REDACTED]' },
+        payload: { alert: 'disk-full', password: '[REDACTED]', nested: { accessToken: '[REDACTED]' } },
+        payloadStored: true,
+      },
+      target: { kind: 'turn', mode: 'fixed', botId: 'app1', chatId: 'oc_fixed' },
+      response: { httpStatus: 200 },
+    });
+    expect(JSON.stringify(logs)).not.toContain('tok_plain_value');
+    expect(JSON.stringify(logs)).not.toContain('query-secret');
+    expect(JSON.stringify(logs)).not.toContain('body-secret');
+  });
+
   it('accepts the token embedded in the path and dispatches', async () => {
     await startWebhookServer();
     await seedTokenConnector();
@@ -196,6 +254,38 @@ describe('webhook token mode', () => {
       body: '{}',
     });
     expect(h.status).toBe(200);
+  });
+
+  it('forwards rootMessageId from query, header, and payload', async () => {
+    const captured: any[] = [];
+    const proxyToDaemon = vi.fn(async (_appId: string, _path: string, init: RequestInit) => {
+      captured.push(JSON.parse(String(init.body)));
+      return { status: 200, text: async () => JSON.stringify({ ok: true, action: 'queued', target: { kind: 'turn', chatId: 'oc_fixed' } }) };
+    }) as any;
+    await startWebhookServer({ proxyToDaemon });
+    await seedTokenConnector();
+
+    const query = await fetch(`${baseUrl}/webhook/conn_token/tok_plain_value?rootMessageId=om_query`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    expect(query.status).toBe(200);
+    const header = await fetch(`${baseUrl}/webhook/conn_token/tok_plain_value`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-botmux-root-message-id': 'om_header' },
+      body: '{}',
+    });
+    expect(header.status).toBe(200);
+    const payload = await fetch(`${baseUrl}/webhook/conn_token/tok_plain_value`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ target: { rootMessageId: 'om_payload' } }),
+    });
+    expect(payload.status).toBe(200);
+
+    expect(captured.map(x => x.target.rootMessageId)).toEqual(['om_query', 'om_header', 'om_payload']);
+    expect(captured.every(x => x.target.chatId === 'oc_fixed')).toBe(true);
   });
 
   it('rejects when no token is presented at all', async () => {
@@ -240,6 +330,87 @@ describe('webhook token mode', () => {
     expect(captured).toHaveLength(1);
     expect(captured[0].instruction).toBe('Summarize and notify oncall.');
     expect(captured[0].envelope.instruction).toBeUndefined();
+  });
+
+  it('wait mode does not require a dynamic chatId and forwards wait options', async () => {
+    const captured: any[] = [];
+    const proxyToDaemon = vi.fn(async (_appId: string, _path: string, init: RequestInit) => {
+      captured.push(JSON.parse(String(init.body)));
+      return { status: 200, text: async () => JSON.stringify({ ok: true, triggerId: 'trg_wait', action: 'completed', output: { content: 'answer' } }) };
+    }) as any;
+    await startWebhookServer({ proxyToDaemon });
+    const { createWebhookSecret } = await import('../src/services/webhook-key.js');
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    const secret = createWebhookSecret('tok_plain_value');
+    upsertConnector({
+      id: 'conn_wait_dynamic',
+      name: 'Wait Dynamic',
+      enabled: true,
+      verify: { type: 'token', secretRef: secret.ref, signatureHeader: 'x-botmux-signature', timestampHeader: 'x-botmux-timestamp', nonceHeader: 'x-botmux-nonce', toleranceSeconds: 300 },
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      promptEnvelope: { sourceName: 'wait', headerAllowlist: [], includeRawText: false, maxBodyBytes: 1024 },
+      loggingPolicy: { storePayload: false, storeHeaders: false, retentionDays: 14 },
+      lifecycleExtractors: null,
+      createdAt: '2026-06-06T00:00:00.000Z',
+      updatedAt: '2026-06-06T00:00:00.000Z',
+    });
+
+    const res = await fetch(`${baseUrl}/webhook/conn_wait_dynamic/tok_plain_value?wait=1&timeoutMs=120000`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ hello: 'world' }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, action: 'completed', output: { content: 'answer' } });
+    expect(captured).toHaveLength(1);
+    expect(captured[0].target).toEqual({ kind: 'turn', botId: 'app1' });
+    expect(captured[0].options).toEqual({ waitForFinalOutput: true, timeoutMs: 120000 });
+  });
+
+  it('wait mode forwards sessionId so callers can continue a headless session', async () => {
+    const captured: any[] = [];
+    const proxyToDaemon = vi.fn(async (_appId: string, _path: string, init: RequestInit) => {
+      captured.push(JSON.parse(String(init.body)));
+      return {
+        status: 200,
+        text: async () => JSON.stringify({
+          ok: true,
+          triggerId: 'trg_wait_2',
+          action: 'completed',
+          target: { kind: 'turn', sessionId: 'sess_headless' },
+          output: { content: 'answer' },
+        }),
+      };
+    }) as any;
+    await startWebhookServer({ proxyToDaemon });
+    const { createWebhookSecret } = await import('../src/services/webhook-key.js');
+    const { upsertConnector } = await import('../src/services/connector-store.js');
+    const secret = createWebhookSecret('tok_plain_value');
+    upsertConnector({
+      id: 'conn_wait_session',
+      name: 'Wait Session',
+      enabled: true,
+      verify: { type: 'token', secretRef: secret.ref, signatureHeader: 'x-botmux-signature', timestampHeader: 'x-botmux-timestamp', nonceHeader: 'x-botmux-nonce', toleranceSeconds: 300 },
+      target: { mode: 'dynamic', kind: 'turn', botId: 'app1' },
+      promptEnvelope: { sourceName: 'wait', headerAllowlist: [], includeRawText: false, maxBodyBytes: 1024 },
+      loggingPolicy: { storePayload: false, storeHeaders: false, retentionDays: 14 },
+      lifecycleExtractors: null,
+      createdAt: '2026-06-06T00:00:00.000Z',
+      updatedAt: '2026-06-06T00:00:00.000Z',
+    });
+
+    const res = await fetch(`${baseUrl}/webhook/conn_wait_session/tok_plain_value?wait=1&sessionId=sess_headless`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: '{"hello":"world"}',
+    });
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ ok: true, action: 'completed', output: { content: 'answer' } });
+    expect(captured).toHaveLength(1);
+    expect(captured[0].target).toEqual({ kind: 'turn', botId: 'app1', sessionId: 'sess_headless' });
+    expect(captured[0].options).toEqual({ waitForFinalOutput: true });
   });
 });
 

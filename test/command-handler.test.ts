@@ -24,6 +24,7 @@ vi.mock('node:fs', async (importOriginal) => {
     ...actual,
     existsSync: vi.fn(() => true),
     statSync: vi.fn(() => ({ isDirectory: () => true })),
+    mkdirSync: vi.fn(),
     readFileSync: vi.fn((p: any, ...rest: any[]) => {
       if (typeof p === 'string' && p.includes('bots-info.json')) return JSON.stringify(BOTS_INFO);
       return (actual.readFileSync as any)(p, ...rest);
@@ -46,6 +47,7 @@ vi.mock('../src/config.js', () => ({
 
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: vi.fn(() => ({})),
+  isRemoteAccessEnabled: vi.fn(() => false),
   // repoPickerScanOptions is the shared helper command-handler depends on;
   // default to legacy (include worktrees), overridden per-test.
   repoPickerScanOptions: vi.fn(() => ({ includeWorktrees: true })),
@@ -53,8 +55,10 @@ vi.mock('../src/global-config.js', () => ({
 
 // Mock role/profile stores so /role routing tests assert on calls (no real FS).
 vi.mock('../src/core/role-resolver.js', () => ({
+  MAX_ROLE_BYTES: 32 * 1024,
   writeRoleFile: vi.fn(),
   deleteRoleFile: vi.fn(() => true),
+  resolveRoleFile: vi.fn(() => null),
   resolveRole: vi.fn(() => ({ content: null, source: 'none' })),
   resolveTeamRoleFile: vi.fn(() => null),
   writeTeamRoleFile: vi.fn(),
@@ -64,6 +68,16 @@ vi.mock('../src/services/bot-profile-store.js', () => ({
   getBotCapability: vi.fn(() => null),
   setBotCapability: vi.fn(),
   clearBotCapability: vi.fn(() => true),
+}));
+vi.mock('../src/services/role-profile-store.js', () => ({
+  deleteRoleProfileEntry: vi.fn(() => true),
+  deleteRoleProfileIfEmpty: vi.fn(() => true),
+  isValidRoleProfileId: vi.fn((id: string) => /^[A-Za-z0-9._-]{1,64}$/.test(id)),
+  listRoleProfileEntries: vi.fn(() => []),
+  listRoleProfiles: vi.fn(() => []),
+  MAX_ROLE_PROFILE_ENTRY_BYTES: 4096,
+  readRoleProfileEntry: vi.fn(() => null),
+  writeRoleProfileEntry: vi.fn(),
 }));
 
 vi.mock('../src/bot-registry.js', () => ({
@@ -77,6 +91,14 @@ vi.mock('../src/bot-registry.js', () => ({
       workingDirs: ['~/projects'],
     },
   })),
+  readBotSkillPolicy: vi.fn((raw: unknown) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const r = raw as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    if (Array.isArray(r.include)) out.include = r.include.filter((item) => typeof item === 'string' && item.startsWith('skill:'));
+    return Object.keys(out).length ? out : undefined;
+  }),
+  getLoadedConfigPath: vi.fn(() => process.env.BOTS_CONFIG),
   // Production runs ONE daemon per bot, so getAllBots() sees only this process's
   // own bot. Default to the Claude process; the split-brain test overrides this
   // to prove the /group election does NOT depend on getAllBots().
@@ -137,6 +159,13 @@ vi.mock('../src/services/git-worktree.js', () => ({
   createRepoWorktree: vi.fn(),
 }));
 
+vi.mock('../src/services/worktree-slug-ai.js', () => ({
+  worktreeSlugFromContextAI: vi.fn(async (title?: string, firstPrompt?: string) => {
+    const text = title?.trim() || firstPrompt?.trim();
+    return text?.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  }),
+}));
+
 vi.mock('../src/im/lark/card-builder.js', () => ({
   buildRepoSelectCard: vi.fn(() => '{"card":"json"}'),
   buildAdoptSelectCard: vi.fn(() => '{"card":"adopt-select"}'),
@@ -194,6 +223,8 @@ vi.mock('../src/services/group-creator.js', () => ({
     notifyMessageId: 'om_notify',
     notifyError: null,
     oncallBindings: [],
+    roleProfileBootstrapMessageId: null,
+    roleProfileBootstrapError: null,
   })),
 }));
 
@@ -250,6 +281,7 @@ vi.mock('../src/core/session-manager.js', () => ({
   }),
   // Dynamically imported by the /repo pending-launch path (bare /repo + repo selection).
   buildNewTopicPrompt: vi.fn((prompt: string) => `WRAPPED:${prompt}`),
+  ensureSessionWhiteboard: vi.fn((ds: any) => { ds.session.whiteboardId = 'wb_test'; }),
   getAvailableBots: vi.fn(async () => []),
 }));
 
@@ -343,8 +375,13 @@ vi.mock('../src/services/card-mode-store.js', () => ({
 
 import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, resolvePassthroughCommands, handleCommand, handleCardCommand, handleTermLinkCommand, parseSlashCommandInvocation, parseForceTopicInvocation } from '../src/core/command-handler.js';
 import { setCardMode } from '../src/services/card-mode-store.js';
-import { writeTeamRoleFile, deleteTeamRoleFile, resolveRole } from '../src/core/role-resolver.js';
+import { writeRoleFile, deleteRoleFile, writeTeamRoleFile, deleteTeamRoleFile, resolveRole, resolveRoleFile } from '../src/core/role-resolver.js';
 import { setBotCapability, clearBotCapability } from '../src/services/bot-profile-store.js';
+import {
+  listRoleProfiles,
+  readRoleProfileEntry,
+  writeRoleProfileEntry,
+} from '../src/services/role-profile-store.js';
 import type { CommandHandlerDeps } from '../src/core/command-handler.js';
 import { sessionKey } from '../src/core/types.js';
 import { setTerminalProxyPort } from '../src/core/terminal-url.js';
@@ -353,17 +390,20 @@ import type { LarkMessage, Session } from '../src/types.js';
 import { killWorker, forkWorker, getCurrentCliVersion, deliverEphemeralOrReply, deliverWritableTerminalCardTo } from '../src/core/worker-pool.js';
 import { getOwnerOpenId } from '../src/bot-registry.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
-import { getSessionWorkingDir, buildNewTopicPrompt, getAvailableBots } from '../src/core/session-manager.js';
+import { getSessionWorkingDir, buildNewTopicPrompt, ensureSessionWhiteboard, getAvailableBots } from '../src/core/session-manager.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as scheduleStore from '../src/services/schedule-store.js';
 import * as scheduler from '../src/core/scheduler.js';
 import { deleteMessage, sendMessage, listChatBotMembers } from '../src/im/lark/client.js';
-import { buildSlashListCard } from '../src/im/lark/card-builder.js';
+import { buildSlashListCard, buildSessionClosedCard } from '../src/im/lark/card-builder.js';
 import { createGroupWithBots } from '../src/services/group-creator.js';
 import { getAllBots, getBot } from '../src/bot-registry.js';
 import { generateAuthUrl, getTokenStatus } from '../src/utils/user-token.js';
 import { bindOncall } from '../src/services/oncall-store.js';
-import { existsSync, statSync, readFileSync } from 'node:fs';
+import { existsSync, statSync, readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { codexHome } from '../src/services/codex-paths.js';
 import { scanMultipleProjects } from '../src/services/project-scanner.js';
 import { repoPickerScanOptions } from '../src/global-config.js';
 import { createRepoWorktree } from '../src/services/git-worktree.js';
@@ -476,7 +516,7 @@ function mockCodexAppBot(): void {
 
 describe('DAEMON_COMMANDS set', () => {
   it('should contain all expected commands', () => {
-    const expected = ['/close', '/restart', '/status', '/help', '/cd', '/repo', '/schedule', '/role', '/botconfig', '/pair', '/login', '/adopt', '/detach', '/disconnect', '/oncall', '/group', '/g', '/relay', '/card', '/term', '/list-slash-command', '/slash', '/land'];
+    const expected = ['/close', '/restart', '/status', '/help', '/cd', '/repo', '/schedule', '/role', '/botconfig', '/skills', '/pair', '/login', '/adopt', '/detach', '/disconnect', '/oncall', '/group', '/g', '/relay', '/card', '/term', '/list-slash-command', '/slash', '/land', '/subscribe-lark-doc', '/insight', '/dashboard', '/vc-auth'];
     for (const cmd of expected) {
       expect(DAEMON_COMMANDS.has(cmd), `Expected DAEMON_COMMANDS to contain ${cmd}`).toBe(true);
     }
@@ -497,8 +537,10 @@ describe('DAEMON_COMMANDS set', () => {
   });
 
   it('should have the correct size', () => {
-    // 23 = 21 original + /land (sandbox-landing) + /term (operable-terminal slash).
-    expect(DAEMON_COMMANDS.size).toBe(23);
+    // 28 = 21 original + /land (sandbox-landing) + /term (operable-terminal slash)
+    //      + /subscribe-lark-doc (Feishu doc comment entry) + /skills + /insight
+    //      + /dashboard (card control-panel command group) + /vc-auth (VC instruction source auth).
+    expect(DAEMON_COMMANDS.size).toBe(28);
   });
 
   it('contains the /list-slash-command lister and its /slash alias', () => {
@@ -524,7 +566,7 @@ describe('/list-slash-command discovery', () => {
 
     expect(discoverSlashCommandsForAdapter).toHaveBeenCalledWith(
       '/home/testuser/projects',
-      expect.objectContaining({ id: 'codex', skillsDir: '~/.codex/skills' }),
+      expect.objectContaining({ id: 'codex', skillsDir: join(codexHome(), 'skills') }),
     );
     expect(buildSlashListCard).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -534,6 +576,26 @@ describe('/list-slash-command discovery', () => {
       }),
       expect.anything(),
     );
+  });
+
+  it('shows only effective custom passthrough commands (drops daemon-shadow + junk, normalizes)', async () => {
+    // 手写 bots.json 可能留下 `/status`（遮蔽 daemon 命令，parser 出于兼容会保留但
+    // 路由会丢弃）、非法项、大小写不一；展示侧须与 resolvePassthroughCommands 同口径。
+    vi.mocked(getBot).mockImplementation(((id: string = 'app-1') => {
+      const b = defaultGetBot(id);
+      (b.config as any).customPassthroughCommands = ['/status', '/b@d', '/GOAL', '/export', '/goal'];
+      return b;
+    }) as any);
+    try {
+      const deps = makeDeps(makeDaemonSession());
+      await handleCommand('/slash', ROOT_ID, makeLarkMessage('/slash'), deps, LARK_APP_ID);
+      expect(buildSlashListCard).toHaveBeenCalledWith(
+        expect.objectContaining({ custom: ['/goal', '/export'] }),
+        expect.anything(),
+      );
+    } finally {
+      vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+    }
   });
 
   it('keeps Claude-family filesystem discovery enabled', async () => {
@@ -560,6 +622,7 @@ describe('SESSIONLESS_DAEMON_COMMANDS set', () => {
   it('contains /group and its /g alias', () => {
     expect(SESSIONLESS_DAEMON_COMMANDS.has('/group')).toBe(true);
     expect(SESSIONLESS_DAEMON_COMMANDS.has('/g')).toBe(true);
+    expect(SESSIONLESS_DAEMON_COMMANDS.has('/skills')).toBe(true);
   });
 
   it('is a subset of DAEMON_COMMANDS (they are still daemon-handled)', () => {
@@ -575,6 +638,106 @@ describe('SESSIONLESS_DAEMON_COMMANDS set', () => {
     expect(SESSIONLESS_DAEMON_COMMANDS.has('/cd')).toBe(false);
     expect(SESSIONLESS_DAEMON_COMMANDS.has('/close')).toBe(false);
     expect(SESSIONLESS_DAEMON_COMMANDS.has('/card')).toBe(false);
+  });
+});
+
+describe('/botconfig skills JSON text command', () => {
+  it('persists skills as a parsed policy object, not a raw JSON string', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-botconfig-skills-'));
+    const configPath = join(dir, 'bots.json');
+    process.env.BOTS_CONFIG = configPath;
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'app-1',
+      larkAppSecret: 'secret-1',
+      cliId: 'codex',
+      allowedUsers: ['ou_sender'],
+    }]));
+    const bot = {
+      botName: 'Codex',
+      config: {
+        larkAppId: 'app-1',
+        larkAppSecret: 'secret-1',
+        cliId: 'codex' as const,
+        allowedUsers: ['ou_sender'],
+        workingDir: '~/projects',
+        workingDirs: ['~/projects'],
+      },
+      resolvedAllowedUsers: ['ou_sender'],
+    };
+    vi.mocked(getBot).mockReturnValue(bot as any);
+
+    try {
+      await handleCommand(
+        '/botconfig',
+        ROOT_ID,
+        makeLarkMessage('/botconfig set skills {"include":["skill:deploy-runbook"],"delivery":"prompt","projectSkills":"all"}', { senderId: 'ou_sender' }),
+        makeDeps(),
+        'app-1',
+      );
+
+      const stored = JSON.parse(readFileSync(configPath, 'utf-8'))[0];
+      expect(stored.skills).toEqual({ include: ['skill:deploy-runbook'] });
+      expect(typeof stored.skills).toBe('object');
+      expect(bot.config.skills).toEqual({ include: ['skill:deploy-runbook'] });
+    } finally {
+      delete process.env.BOTS_CONFIG;
+      rmSync(dir, { recursive: true, force: true });
+      vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+    }
+  });
+});
+
+describe('/botconfig string field goes through coerceConfigValue (maxLen)', () => {
+  it('rejects an over-long displayName and persists a valid one', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-botconfig-displayname-'));
+    const configPath = join(dir, 'bots.json');
+    process.env.BOTS_CONFIG = configPath;
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'app-1',
+      larkAppSecret: 'secret-1',
+      cliId: 'codex',
+      allowedUsers: ['ou_sender'],
+    }]));
+    const bot = {
+      botName: 'Codex',
+      config: {
+        larkAppId: 'app-1',
+        larkAppSecret: 'secret-1',
+        cliId: 'codex' as const,
+        allowedUsers: ['ou_sender'],
+        workingDir: '~/projects',
+        workingDirs: ['~/projects'],
+      },
+      resolvedAllowedUsers: ['ou_sender'],
+    };
+    vi.mocked(getBot).mockReturnValue(bot as any);
+
+    try {
+      // 65 chars > spec maxLen 64 → the IM text entry point must reject too.
+      await handleCommand(
+        '/botconfig',
+        ROOT_ID,
+        makeLarkMessage(`/botconfig set displayName ${'x'.repeat(65)}`, { senderId: 'ou_sender' }),
+        makeDeps(),
+        'app-1',
+      );
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].displayName).toBeUndefined();
+      expect((bot.config as any).displayName).toBeUndefined();
+
+      await handleCommand(
+        '/botconfig',
+        ROOT_ID,
+        makeLarkMessage('/botconfig set displayName 小助手', { senderId: 'ou_sender' }),
+        makeDeps(),
+        'app-1',
+      );
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].displayName).toBe('小助手');
+      expect((bot.config as any).displayName).toBe('小助手');
+    } finally {
+      delete process.env.BOTS_CONFIG;
+      rmSync(dir, { recursive: true, force: true });
+      vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+    }
   });
 });
 
@@ -741,6 +904,33 @@ describe('handleCommand', () => {
       expect(cardJson).toContain('"action":"resume"');
     });
 
+    it('keeps ttadk non-interactive flags in the closed-card resume command', async () => {
+      // A ttadk × Claude bot: the manual resume command on the closed card must
+      // carry `-m <model> --skip-check`, else copy-pasting it hits ttadk's model
+      // picker. Verifies the /close construction passes { ttadkModel: bot.model }
+      // (not just the decorateResumeForWrapper helper in isolation).
+      vi.mocked(getBot).mockImplementation(((id: string = 'app-1') => ({
+        botName: 'Claude',
+        config: {
+          larkAppId: id,
+          larkAppSecret: 'secret-1',
+          cliId: 'claude-code' as const,
+          wrapperCli: 'ttadk claude',
+          model: 'glm-5.1',
+          workingDir: '~/projects',
+          workingDirs: ['~/projects'],
+        },
+      })) as any);
+      const ds = makeDaemonSession();
+      const deps = makeDeps(ds);
+
+      await handleCommand('/close', ROOT_ID, makeLarkMessage('/close'), deps, LARK_APP_ID);
+
+      // 6th positional arg to buildSessionClosedCard is the cliResumeCommand.
+      const resumeArg = vi.mocked(buildSessionClosedCard).mock.calls[0]?.[5];
+      expect(resumeArg).toBe('ttadk claude -m glm-5.1 --skip-check --resume sess-001');
+    });
+
     it('should reply with no-session message when session does not exist', async () => {
       const deps = makeDeps(); // no session
 
@@ -896,16 +1086,49 @@ describe('handleCommand', () => {
       expect(replyContent).toContain('Claude'); // CLI display name
     });
 
-    it('renders the passthrough list straight from PASSTHROUGH_COMMANDS (no drift)', async () => {
+    it('renders the current bot effective passthrough list', async () => {
+      vi.mocked(getBot).mockImplementation(((id: string = 'app-1') => {
+        const b = defaultGetBot(id);
+        (b.config as any).customPassthroughCommands = ['/status', '/b@d', '/GOAL', '/export', '/goal'];
+        return b;
+      }) as any);
+      try {
+        const ds = makeDaemonSession();
+        const deps = makeDeps(ds);
+
+        await handleCommand('/help', ROOT_ID, makeLarkMessage('/help'), deps, LARK_APP_ID);
+
+        const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+        const passthroughLine = replyContent.split('\n').find(line => line.startsWith('/compact ')) ?? '';
+        expect(passthroughLine).toBe([...resolvePassthroughCommands(LARK_APP_ID)].join(' '));
+        expect(passthroughLine).toContain('/goal');
+        expect(passthroughLine).toContain('/export');
+        expect(passthroughLine).not.toContain('/status');
+      } finally {
+        vi.mocked(getBot).mockImplementation(defaultGetBot as any);
+      }
+    });
+
+    it('lists every fixed Feishu-executable slash command', async () => {
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
 
       await handleCommand('/help', ROOT_ID, makeLarkMessage('/help'), deps, LARK_APP_ID);
 
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
-      // /help renders [...PASSTHROUGH_COMMANDS].join(' '); guard against anyone
-      // re-hardcoding a stale list that drifts from the set.
-      expect(replyContent).toContain([...PASSTHROUGH_COMMANDS].join(' '));
+      const fixedFeishuCommands = [
+        ...DAEMON_COMMANDS,
+        '/grant',
+        '/revoke',
+        '/introduce',
+        '/reply-mode',
+        '/workflow',
+        '/t',
+        '/topic',
+      ];
+      for (const cmd of fixedFeishuCommands) {
+        expect(replyContent, `Expected /help to mention ${cmd}`).toContain(cmd);
+      }
     });
 
     it('should return help text when no session exists', async () => {
@@ -943,16 +1166,33 @@ describe('handleCommand', () => {
       expect(replyContent).toContain('没有活跃的会话');
     });
 
-    it('should reply directory not found when path does not exist', async () => {
+    it('should auto-create the directory and switch when path does not exist', async () => {
       vi.mocked(existsSync).mockReturnValue(false);
 
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
 
-      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /nonexistent/path'), deps, LARK_APP_ID);
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /brand-new/path'), deps, LARK_APP_ID);
 
+      expect(mkdirSync).toHaveBeenCalledWith('/brand-new/path', { recursive: true });
+      expect(killWorker).toHaveBeenCalledWith(ds);
+      expect(ds.workingDir).toBe('/brand-new/path');
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
-      expect(replyContent).toContain('目录不存在');
+      expect(replyContent).toContain('已自动创建并切换');
+    });
+
+    it('should reject /cd when auto-create fails', async () => {
+      vi.mocked(existsSync).mockReturnValue(false);
+      vi.mocked(mkdirSync).mockImplementationOnce(() => { throw new Error('EACCES: permission denied'); });
+
+      const ds = makeDaemonSession();
+      const deps = makeDeps(ds);
+
+      await handleCommand('/cd', ROOT_ID, makeLarkMessage('/cd /brand-new/denied'), deps, LARK_APP_ID);
+
+      expect(killWorker).not.toHaveBeenCalled();
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain('无法创建目录');
     });
 
     it('should switch working directory and kill worker when path is valid', async () => {
@@ -1206,12 +1446,29 @@ describe('handleCommand', () => {
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo wt 1'), deps, LARK_APP_ID);
 
-      expect(createRepoWorktree).toHaveBeenCalledWith('/home/testuser/project-a', { branch: undefined });
+      expect(createRepoWorktree).toHaveBeenCalledWith('/home/testuser/project-a', {
+        branch: undefined,
+        slug: 'test-session',
+      });
       expect(ds.workingDir).toBe('/home/testuser/project-a-wt-1');
       expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
       expect(ds.worktreeCreating).toBe(false);
       const replies = vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join();
       expect(replies).toContain('worktree 已创建');
+    });
+
+    it('keeps an explicit branch instead of auto semantic naming', async () => {
+      const ds = makeDaemonSession({ pendingRepo: false });
+      const deps = makeDeps(ds);
+      deps.lastRepoScan.set(CHAT_ID, SCAN as any);
+      vi.mocked(createRepoWorktree).mockResolvedValue({ ...CREATION, branch: 'feat/manual' });
+
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo wt 1 feat/manual'), deps, LARK_APP_ID);
+
+      expect(createRepoWorktree).toHaveBeenCalledWith('/home/testuser/project-a', {
+        branch: 'feat/manual',
+        slug: undefined,
+      });
     });
 
     it('holds the in-flight lock through the created-notice reply (post-git window)', async () => {
@@ -1364,7 +1621,9 @@ describe('handleCommand', () => {
 
       // The buffered message is wrapped (mock → `WRAPPED:<prompt>`) and forked.
       expect(buildNewTopicPrompt).toHaveBeenCalled();
+      expect(ensureSessionWhiteboard).toHaveBeenCalledWith(ds);
       expect((buildNewTopicPrompt as ReturnType<typeof vi.fn>).mock.calls[0][0]).toBe('帮我看看这个 bug');
+      expect((buildNewTopicPrompt as ReturnType<typeof vi.fn>).mock.calls[0][11]).toMatchObject({ whiteboardId: 'wb_test' });
       expect(forkWorker).toHaveBeenCalledWith(ds, 'WRAPPED:帮我看看这个 bug');
       expect(ds.pendingRepo).toBe(false);
     });
@@ -1403,8 +1662,10 @@ describe('handleCommand', () => {
       // Wrapped via buildNewTopicPrompt (mock → `WRAPPED:<pendingPrompt>`),
       // follow-ups passed through as the 8th arg.
       expect(buildNewTopicPrompt).toHaveBeenCalled();
+      expect(ensureSessionWhiteboard).toHaveBeenCalledWith(ds);
       expect((buildNewTopicPrompt as ReturnType<typeof vi.fn>).mock.calls[0][7])
         .toEqual(['对了顺手看下 CI', '别忘了更新 changelog']);
+      expect((buildNewTopicPrompt as ReturnType<typeof vi.fn>).mock.calls[0][11]).toMatchObject({ whiteboardId: 'wb_test' });
       expect(ds.pendingFollowUpInput).toEqual({
         userPrompt: '对了顺手看下 CI\n\n别忘了更新 changelog',
         cliInput: 'WRAPPED:',
@@ -1797,7 +2058,7 @@ describe('handleCommand', () => {
       expect(replyContent).toContain('已绑定 oncall');
     });
 
-    it('should reject /oncall bind on a non-existent path', async () => {
+    it('should auto-create a non-existent path on /oncall bind and note it', async () => {
       vi.mocked(existsSync).mockReturnValue(false);
       const ds = makeDaemonSession();
       const deps = makeDeps(ds);
@@ -1805,14 +2066,34 @@ describe('handleCommand', () => {
       await handleCommand(
         '/oncall',
         ROOT_ID,
-        makeLarkMessage('/oncall bind /nonexistent/path'),
+        makeLarkMessage('/oncall bind /brand-new/oncall-dir'),
+        deps,
+        LARK_APP_ID,
+      );
+
+      expect(mkdirSync).toHaveBeenCalledWith('/brand-new/oncall-dir', { recursive: true });
+      expect(bindOncall).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, '/brand-new/oncall-dir');
+      const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+      expect(replyContent).toContain('已自动创建');
+    });
+
+    it('should reject /oncall bind when auto-create fails', async () => {
+      vi.mocked(existsSync).mockReturnValue(false);
+      vi.mocked(mkdirSync).mockImplementationOnce(() => { throw new Error('EACCES: permission denied'); });
+      const ds = makeDaemonSession();
+      const deps = makeDeps(ds);
+
+      await handleCommand(
+        '/oncall',
+        ROOT_ID,
+        makeLarkMessage('/oncall bind /brand-new/denied'),
         deps,
         LARK_APP_ID,
       );
 
       expect(bindOncall).not.toHaveBeenCalled();
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
-      expect(replyContent).toContain('目录不存在');
+      expect(replyContent).toContain('无法创建目录');
     });
 
     it('should reject /oncall bind path that exists but is not a directory', async () => {
@@ -1888,6 +2169,18 @@ describe('handleCommand', () => {
       const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(reply).toContain('My Project');
       expect(reply).toContain('oc_new_group');
+    });
+
+    it('passes /group --role-profile through and strips it from the group name', async () => {
+      const ds = makeDaemonSession();
+      const deps = makeDeps(ds);
+
+      await handleCommand('/g', ROOT_ID, makeLarkMessage('/g --role-profile collab-main My Project'), deps, LARK_APP_ID);
+
+      expect(mockedCreate).toHaveBeenCalledTimes(1);
+      const opts = mockedCreate.mock.calls[0][0];
+      expect(opts.name).toBe('My Project');
+      expect(opts.roleProfileId).toBe('collab-main');
     });
 
     it('does NOT auto-post a repo-select card after creating the group', async () => {
@@ -2846,6 +3139,75 @@ describe('/role subcommand routing', () => {
     expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
     const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
     expect(reply).toContain('TEAMROLE_MARKER');
+  });
+
+  it('routes "/role profile list" through role-profile-store and marks this bot status', async () => {
+    vi.mocked(listRoleProfiles).mockReturnValue([{ profileId: 'collab-main', entryCount: 2, updatedAt: null }]);
+    vi.mocked(readRoleProfileEntry).mockReturnValue('profile role');
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile list'), deps, LARK_APP_ID);
+    expect(listRoleProfiles).toHaveBeenCalledWith('/fake/data');
+    expect(readRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID);
+    const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+    expect(reply).toContain('collab-main');
+    expect(reply).toContain('已配置');
+  });
+
+  it('routes "/role profile save <profile>" from the effective role', async () => {
+    vi.mocked(resolveRole).mockReturnValue({ content: 'EFFECTIVE_ROLE', source: 'chat' });
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile save collab-main'), deps, LARK_APP_ID);
+    expect(resolveRole).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(writeRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID, 'EFFECTIVE_ROLE');
+  });
+
+  it('routes "/role profile apply <profile>" to write this chat role when empty', async () => {
+    vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
+    vi.mocked(resolveRoleFile).mockReturnValue(null);
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
+    expect(readRoleProfileEntry).toHaveBeenCalledWith('/fake/data', 'collab-main', LARK_APP_ID);
+    expect(resolveRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'PROFILE_ROLE');
+  });
+
+  it('refuses "/role profile apply <profile>" when chat role exists without --force', async () => {
+    vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
+    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
+    expect(writeRoleFile).not.toHaveBeenCalled();
+    const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+    expect(reply).toContain('--force');
+  });
+
+  it('allows "/role profile apply <profile> --force" to overwrite chat role', async () => {
+    vi.mocked(readRoleProfileEntry).mockReturnValue('PROFILE_ROLE');
+    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main --force'), deps, LARK_APP_ID);
+    expect(writeRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID, 'PROFILE_ROLE');
+  });
+
+  it('treats an empty role profile entry as clearing this chat role when forced', async () => {
+    vi.mocked(readRoleProfileEntry).mockReturnValue('');
+    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main --force'), deps, LARK_APP_ID);
+    expect(deleteRoleFile).toHaveBeenCalledWith(LARK_APP_ID, CHAT_ID);
+    expect(writeRoleFile).not.toHaveBeenCalled();
+  });
+
+  it('refuses an empty entry with a clear-specific message (not overwrite) when no --force', async () => {
+    vi.mocked(readRoleProfileEntry).mockReturnValue('');
+    vi.mocked(resolveRoleFile).mockReturnValue('EXISTING_CHAT_ROLE');
+    const deps = makeDeps(makeDaemonSession());
+    await handleCommand('/role', ROOT_ID, makeLarkMessage('/role profile apply collab-main'), deps, LARK_APP_ID);
+    expect(deleteRoleFile).not.toHaveBeenCalled();
+    expect(writeRoleFile).not.toHaveBeenCalled();
+    const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
+    expect(reply).toContain('--force');
+    expect(reply).toContain('清除'); // clear-intent wording, not the overwrite ('覆盖') message
   });
 });
 

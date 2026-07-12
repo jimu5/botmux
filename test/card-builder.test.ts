@@ -17,6 +17,7 @@ import {
   buildSessionClosedCard,
   buildRelayPickerCard,
   buildPrivateSnapshotCard,
+  buildConfigCard,
   getCliDisplayName,
 } from '../src/im/lark/card-builder.js';
 import type { RelayPickerEntry } from '../src/im/lark/card-builder.js';
@@ -32,6 +33,11 @@ let cardTestHome: string;
 beforeEach(() => {
   cardTestHome = mkdtempSync(join(tmpdir(), 'botmux-card-builder-'));
   vi.stubEnv('HOME', cardTestHome);
+  // The local-CLI button is currently hard-hidden (HIDE_OPEN_LOCAL_CLI_BUTTON),
+  // so its assertions no longer depend on localTerminalCapable(). Keep pinning a
+  // GUI-looking env anyway so the button-present assertions stay deterministic
+  // once the button is re-enabled.
+  vi.stubEnv('DISPLAY', ':0');
   mkdirSync(dirname(globalConfigPath()), { recursive: true });
 });
 afterEach(() => {
@@ -54,6 +60,12 @@ function buttonTexts(actions: any[]): string[] {
   return actions
     .filter((a: any) => a.tag === 'button')
     .map((a: any) => a.text.content);
+}
+
+function allActions(card: any): any[] {
+  return card.elements
+    .filter((e: any) => e.tag === 'action')
+    .flatMap((e: any) => e.actions ?? []);
 }
 
 function expectSidebarUrl(actual: string, targetUrl: string): void {
@@ -122,6 +134,45 @@ describe('getCliDisplayName', () => {
   });
 });
 
+describe('buildConfigCard', () => {
+  it('renders silentTurnReactions as a card-behaviour toggle', () => {
+    const card = parse(buildConfigCard({
+      larkAppId: 'app_cfg',
+      botName: 'Config Bot',
+      cliId: 'codex',
+      cliOptions: [{ id: 'codex', label: 'Codex' }],
+      model: null,
+      modelChoices: [],
+      lang: null,
+      p2pMode: null,
+      brandLabel: null,
+      defaultWorkingDir: null,
+      autoStartPrompt: null,
+      customPassthroughCommands: null,
+      startupCommands: null,
+      teamRole: null,
+      quota: null,
+      admins: 1,
+      booleans: [
+        { key: 'disableStreamingCard', on: false },
+        { key: 'silentTurnReactions', on: true },
+        { key: 'writableTerminalLinkInCard', on: false },
+        { key: 'privateCard', on: false },
+        { key: 'autoStartOnGroupJoin', on: false },
+        { key: 'autoStartOnNewTopic', on: false },
+        { key: 'disableCliBypass', on: false },
+        { key: 'restrictGrantCommands', on: false },
+      ],
+    }, 'en'));
+
+    const toggle = allActions(card).find((a: any) => a.value?.field === 'silentTurnReactions');
+    expect(toggle).toBeTruthy();
+    expect(toggle.value.action).toBe('config_toggle');
+    expect(toggle.type).toBe('primary');
+    expect(toggle.text.content).toContain('Disable status reactions');
+  });
+});
+
 // ─── buildSessionCard ─────────────────────────────────────────────────────
 
 describe('buildSessionCard', () => {
@@ -170,7 +221,7 @@ describe('buildSessionCard', () => {
       const actions = findActions(card);
       const terminalBtn = actions[0];
       expect(terminalBtn.type).toBe('primary');
-      expect(terminalBtn.text.content).toContain('打开终端');
+      expect(terminalBtn.text.content).toContain('打开 Web 终端');
       expectDirectUrl(terminalBtn.multi_url.url, URL);
       expectDirectUrl(terminalBtn.multi_url.pc_url, URL);
       expect(terminalBtn.multi_url.android_url).toBe(URL);
@@ -198,6 +249,19 @@ describe('buildSessionCard', () => {
       expect(linkBtn.value.session_id).toBe(SID);
     });
 
+    // 「💻 打开 <CLI>」本机直开按钮当前经 card-builder 的 HIDE_OPEN_LOCAL_CLI_BUTTON
+    // 硬隐藏（打磨好前不放出来——会破坏飞书对话连续性），在所有平台、所有 CLI 都不再渲染。
+    // 重新启用时把这条改回「按钮存在 + 标签『打开 Codex』、codex-app 去掉 App 后缀」，
+    // 并恢复 headless-host 隐藏用例（localTerminalCapable() 的单元覆盖仍在
+    // local-terminal-opener.test.ts）。
+    it('hides the local-CLI open button on every host while HIDE_OPEN_LOCAL_CLI_BUTTON is set', () => {
+      for (const cli of ['codex', 'codex-app', undefined] as const) {
+        const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, cli));
+        const actions = findActions(card);
+        expect(actions.some((a: any) => a.value?.action === 'open_local_terminal')).toBe(false);
+      }
+    });
+
     it('should NOT include restart button', () => {
       const card = parse(buildSessionCard(SID, ROOT, URL, TITLE));
       const actions = findActions(card);
@@ -216,6 +280,7 @@ describe('buildSessionCard', () => {
       expect(closeBtn.value.session_id).toBe(SID);
     });
 
+    // local-terminal 按钮已隐藏（见上），故为 3：terminal + get_write_link + close
     it('should have exactly 3 buttons (terminal, get_write_link, close)', () => {
       const card = parse(buildSessionCard(SID, ROOT, URL, TITLE));
       const actions = findActions(card);
@@ -226,10 +291,10 @@ describe('buildSessionCard', () => {
   // ── DM card (showManageButtons = true) ─────────────────────────────────
 
   describe('DM card (showManageButtons=true)', () => {
-    it('should label terminal button as "打开可操作终端"', () => {
+    it('should label terminal button as "打开可操作 Web 终端"', () => {
       const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, undefined, true));
       const actions = findActions(card);
-      expect(actions[0].text.content).toContain('打开可操作终端');
+      expect(actions[0].text.content).toContain('打开可操作 Web 终端');
     });
 
     it('should include restart button with CLI display name', () => {
@@ -256,6 +321,7 @@ describe('buildSessionCard', () => {
       expect(closeBtn).toBeDefined();
     });
 
+    // local-terminal 按钮已隐藏（见上），故为 3：terminal + restart + close
     it('should have exactly 3 buttons (terminal, restart, close)', () => {
       const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, undefined, true));
       const actions = findActions(card);
@@ -551,6 +617,7 @@ describe('buildStreamingCard', () => {
       expect(closeBtn.type).toBe('danger');
     });
 
+    // local-terminal 按钮已隐藏（见上），故为 4：toggle + terminal + get_write_link + close
     it('should have exactly 4 buttons (toggle, terminal, get_write_link, close)', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
       const actions = findActions(card);
@@ -747,15 +814,58 @@ describe('buildRepoSelectCard', () => {
   // ── Element structure ─────────────────────────────────────────────────
 
   describe('element structure', () => {
-    it('should have 6 top-level elements: dir+skip column_set, hr, switch action, worktree action, manual form, note', () => {
+    it('single mode (default): 6 elements — dir+skip, switch, worktree row, manual form, note', () => {
       const card = parse(buildRepoSelectCard(projects));
       expect(card.elements).toHaveLength(6);
       expect(card.elements[0].tag).toBe('column_set'); // 当前工作目录 + 直接开启会话
       expect(card.elements[1].tag).toBe('hr');
       expect(card.elements[2].tag).toBe('action');     // 选择仓库并切换 dropdown
-      expect(card.elements[3].tag).toBe('action');     // worktree dropdown
+      expect(card.elements[3].tag).toBe('column_set'); // worktree dropdown + 🔀 多仓库 toggle (one row)
       expect(card.elements[4].tag).toBe('form');       // manual entry
       expect(card.elements[5].tag).toBe('note');
+    });
+
+    it('single mode: worktree dropdown weight-fills + toggle button auto-right in ONE column_set (mirrors manual row, no wrap)', () => {
+      const card = parse(buildRepoSelectCard(projects, undefined, 'om_root'));
+      const row = card.elements[3];
+      expect(row.tag).toBe('column_set');
+      expect(row.flex_mode).toBe('none');                       // forces one line on mobile too
+      expect(row.columns[0].width).toBe('weighted');            // dropdown fills, like the manual input
+      const sel = row.columns[0].elements[0];
+      expect(sel.tag).toBe('select_static');
+      expect(sel.value.key).toBe('repo_worktree');
+      const btnCol = row.columns[row.columns.length - 1];
+      expect(btnCol.width).toBe('auto');                        // button hugs the right edge, aligns with 使用此目录
+      const toggle = btnCol.elements[0];
+      expect(toggle.tag).toBe('button');
+      expect(toggle.value.action).toBe('worktree_toggle_mode');
+      expect(toggle.value.root_id).toBe('om_root');
+    });
+
+    it('multi mode: worktree row becomes the inline multi-select form + a 🔀 单仓库 toggle row', () => {
+      const card = parse(buildRepoSelectCard(projects, undefined, 'om_root', undefined, true));
+      const form = card.elements.find((e: any) => e.tag === 'form' && e.name === 'repo_worktree_submit_form');
+      expect(form).toBeDefined();
+      const sel = deepFind({ elements: [form] }, 'multi_select_static').find((s: any) => s.name === 'repo_worktree_paths');
+      expect(sel?.required).toBe(true);
+      const branch = deepFind({ elements: [form] }, 'input').find((i: any) => i.name === 'repo_worktree_branch');
+      expect(branch).toBeDefined();
+      const submit = deepFind({ elements: [form] }, 'button').find((b: any) => b.name === 'repo_worktree_submit');
+      expect(submit.value.action).toBe('repo_worktree_submit');
+      // No single-select dropdown in multi mode
+      expect(deepFind(card, 'select_static').find((s: any) => s.value?.key === 'repo_worktree')).toBeUndefined();
+      // a right-aligned toggle row to switch back to single
+      const toggleBtn = deepFind(card, 'button').find((b: any) => b.value?.action === 'worktree_toggle_mode');
+      expect(toggleBtn).toBeDefined();
+    });
+
+    it('mode toggle is omitted with only one main repo (batching one repo is pointless)', () => {
+      const single: ProjectInfo[] = [
+        { name: 'alpha', path: '/home/user/alpha', type: 'repo', branch: 'main' },
+        { name: 'beta', path: '/home/user/beta', type: 'worktree', branch: 'feat-x' },
+      ];
+      const card = parse(buildRepoSelectCard(single));
+      expect(deepFind(card, 'button').find((b: any) => b.value?.action === 'worktree_toggle_mode')).toBeUndefined();
     });
 
     it('manual-entry form carries an input + form_submit button (same row via column_set)', () => {
@@ -784,31 +894,33 @@ describe('buildRepoSelectCard', () => {
 
   // ── Worktree-open dropdown ─────────────────────────────────────────────
 
-  describe('worktree-open dropdown', () => {
+  describe('worktree-open dropdown (single mode)', () => {
+    // Single mode (default): the worktree control is an INSTANT single-select
+    // (pick a repo → fires immediately, no submit). Multi mode is reached via the
+    // persisted 「切换多仓库选择器」toggle (covered above).
     function worktreeSelect(card: any): any {
-      const actionEls = card.elements.filter((e: any) => e.tag === 'action');
-      for (const el of actionEls) {
-        const sel = el.actions.find((a: any) => a.value?.key === 'repo_worktree');
-        if (sel) return sel;
-      }
-      return undefined;
+      return deepFind(card, 'select_static').find((sel: any) => sel.value?.key === 'repo_worktree');
     }
 
     it('should list only main repos (no existing worktrees)', () => {
       const card = parse(buildRepoSelectCard(projects));
       const sel = worktreeSelect(card);
-      expect(sel.options).toHaveLength(2);
+      expect(sel.tag).toBe('select_static');
+      expect(sel.value.key).toBe('repo_worktree');
       const labels = sel.options.map((o: any) => o.text.content);
+      expect(labels).toHaveLength(2);
       expect(labels.join()).toContain('alpha');
       expect(labels.join()).toContain('gamma');
       expect(labels.join()).not.toContain('beta');
     });
 
-    it('should carry the repo path as the option value and root_id in value', () => {
+    it('fires instantly: carries the repo path as the option value and root_id (no submit button)', () => {
       const card = parse(buildRepoSelectCard(projects, undefined, 'om_root'));
       const sel = worktreeSelect(card);
       expect(sel.options[0].value).toBe('/home/user/alpha');
       expect(sel.value.root_id).toBe('om_root');
+      // No worktree form / submit button in single mode.
+      expect(card.elements.find((e: any) => e.tag === 'form' && e.name === 'repo_worktree_submit_form')).toBeUndefined();
     });
 
     it('should be omitted when no main repos exist', () => {
@@ -1162,10 +1274,11 @@ describe('buildPrivateSnapshotCard', () => {
       .flatMap((e: any) => e.actions ?? []);
   }
 
-  it('exposes exactly open-terminal (link), get_write_link, close — no patch-driven controls', () => {
+  it('exposes open-terminal link, get_write_link, close — no local-terminal (hidden), no patch-driven controls', () => {
     const card = build({ screen: 'hello' });
     const btns = allButtons(card);
     const actions = btns.map((b: any) => b.value?.action).filter(Boolean);
+    // open_local_terminal 按钮已隐藏（HIDE_OPEN_LOCAL_CLI_BUTTON），不再出现
     expect(actions.sort()).toEqual(['close', 'get_write_link']);
     // open-terminal is a URL button (no callback action)
     const link = btns.find((b: any) => b.multi_url);

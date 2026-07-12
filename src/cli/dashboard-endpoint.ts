@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { cliAuthBind, signCliAuth } from '../dashboard/auth.js';
+import { cliAuthBind, loadDashboardSecret, signCliAuth } from '../dashboard/auth.js';
 
 /**
  * Loopback HMAC client for the dashboard process's `/__cli/*` endpoints, used by
@@ -17,26 +17,30 @@ import { cliAuthBind, signCliAuth } from '../dashboard/auth.js';
  *    misleading `Rotation failed: no-active-token` when the real problem is that
  *    `.dashboard-port` points at the wrong service.
  *
- * 2. **`.dashboard-port` can go stale.** The dashboard and the daemon IPC server
- *    both `listenWithProbe` upward from adjacent base ports (7891 vs 7892) with
- *    heavily overlapping probe ranges, so across restarts the recorded dashboard
- *    port can end up owned by an IPC server. When the recorded port answers as
- *    the *wrong service*, we rediscover the real dashboard by HMAC-probing the
- *    probe range (only the genuine dashboard can validate the signature) and
+ * 2. **`.dashboard-port` can go stale.** The dashboard (wildcard) and the daemon
+ *    IPC servers (loopback) both `listenWithProbe` upward. Their base ports are
+ *    now kept disjoint (config.dashboard.port 7891 + probe span vs ipcBasePort
+ *    7950 — see config.ts, guarded by dashboard-ipc-port-range.test.ts), so a
+ *    recorded dashboard port should no longer end up owned by an IPC server. The
+ *    HMAC self-heal below stays as defense-in-depth: when the recorded port
+ *    answers as the *wrong service* (e.g. a foreign squatter pushed the dashboard
+ *    onto an unexpected port), we rediscover the real dashboard by HMAC-probing
+ *    the probe range (only the genuine dashboard can validate the signature) and
  *    self-heal `.dashboard-port`.
  */
 
-export type DashboardEndpoint = '/__cli/rotate' | '/__cli/current';
+export type DashboardEndpoint = '/__cli/rotate' | '/__cli/current' | '/__cli/reload-binding';
 
 export type DashboardFailReason =
   | 'no-secret'
   | 'unreachable'
+  | 'auth-failed'
   | 'http-error'
   | 'no-active-token'
   | 'wrong-service';
 
 export type DashboardResult =
-  | { ok: true; url: string }
+  | { ok: true; url: string; localUrl?: string }
   | { ok: false; reason: DashboardFailReason; detail?: string };
 
 type FetchImpl = typeof fetch;
@@ -58,6 +62,31 @@ export function classifyDashboard404(path: DashboardEndpoint, bodyText: string):
     ok: false,
     reason: 'wrong-service',
     detail: bodyText ? `404 ${bodyText.slice(0, 200)}` : '404',
+  };
+}
+
+/**
+ * A 401 sig_mismatch from the recorded port does NOT prove that we reached the
+ * live dashboard. On macOS a wildcard dashboard bind can coexist with another
+ * process listening on 127.0.0.1:same-port, so the CLI's loopback request may
+ * hit the shadowing process or a stale dashboard. Treat it as rediscoverable.
+ */
+export function classifyDashboard401(bodyText: string): DashboardResult {
+  let body: unknown = null;
+  try { body = JSON.parse(bodyText); } catch { /* non-JSON 401 */ }
+  const err = (body && typeof body === 'object') ? (body as { error?: unknown }).error : undefined;
+  const authReason = (body && typeof body === 'object') ? (body as { reason?: unknown }).reason : undefined;
+  if (err === 'unauthorized' && authReason === 'sig_mismatch') {
+    return {
+      ok: false,
+      reason: 'auth-failed',
+      detail: bodyText ? `401 ${bodyText.slice(0, 200)}` : '401 sig_mismatch',
+    };
+  }
+  return {
+    ok: false,
+    reason: 'http-error',
+    detail: bodyText ? `401 ${bodyText.slice(0, 200)}` : '401',
   };
 }
 
@@ -92,12 +121,17 @@ export async function requestDashboardAt(opts: {
     return { ok: false, reason: 'unreachable' };
   }
   if (res.status === 404) return classifyDashboard404(path, await res.text().catch(() => ''));
+  if (res.status === 401) return classifyDashboard401(await res.text().catch(() => ''));
   if (!res.ok) {
     return { ok: false, reason: 'http-error', detail: `${res.status} ${await res.text().catch(() => '')}` };
   }
-  const body = await res.json().catch(() => ({})) as { url?: string };
+  // reload-binding 不返回 url，200 即成功（仅用于「捅一下 daemon 重连」）
+  if (path === '/__cli/reload-binding') return { ok: true, url: '' };
+  const body = await res.json().catch(() => ({})) as { url?: string; localUrl?: string };
   if (!body.url) return { ok: false, reason: 'http-error', detail: 'malformed response (no url)' };
-  return { ok: true, url: body.url };
+  // localUrl is present only when the dashboard link routes through the central
+  // platform — a direct host:port fallback for when the platform is down.
+  return { ok: true, url: body.url, localUrl: body.localUrl };
 }
 
 /** A result that proves we actually reached the dashboard (vs. wrong port). */
@@ -105,9 +139,14 @@ function reachedDashboard(r: DashboardResult): boolean {
   return r.ok || (!r.ok && (r.reason === 'no-active-token' || r.reason === 'http-error'));
 }
 
+function shouldRediscover(r: DashboardResult): boolean {
+  return !r.ok && (r.reason === 'wrong-service' || r.reason === 'auth-failed');
+}
+
 /**
  * Resolve the dashboard URL for `path`, trying the recorded port first and
- * self-healing the port file when it points at the wrong service.
+ * self-healing the port file when it points at the wrong service or a loopback
+ * shadow returns an HMAC mismatch.
  */
 export async function callDashboard(opts: {
   configDir: string;
@@ -125,8 +164,13 @@ export async function callDashboard(opts: {
   const fetchImpl = opts.fetchImpl ?? fetch;
 
   const secretPath = join(opts.configDir, '.dashboard-secret');
-  if (!existsSync(secretPath)) return { ok: false, reason: 'no-secret' };
-  const secret = readFileSync(secretPath, 'utf8').trim();
+  let secret: string | null;
+  try {
+    secret = loadDashboardSecret(secretPath);
+  } catch (e) {
+    return { ok: false, reason: 'no-secret', detail: (e as Error).message };
+  }
+  if (!secret) return { ok: false, reason: 'no-secret' };
 
   const portFile = join(opts.configDir, '.dashboard-port');
   const recorded = (existsSync(portFile) ? readFileSync(portFile, 'utf8').trim() : '')
@@ -139,11 +183,12 @@ export async function callDashboard(opts: {
   const first = await requestDashboardAt({ host, port: candidate, path: opts.path, secret, fetchImpl });
   if (reachedDashboard(first)) return first;
 
-  // 2. Only `wrong-service` warrants rediscovery: some server answered on the
-  //    recorded port but it's not the dashboard, so the port file is stale.
-  //    (`unreachable` during boot resolves by retrying the same port, not by
-  //    scanning — so we leave it to the caller's retry loop.)
-  if (first.ok || first.reason !== 'wrong-service') return first;
+  // 2. Rediscover only when some server answered on the recorded loopback port
+  //    but failed dashboard identity checks: explicit wrong-service 404, or a
+  //    sig_mismatch from a shadow/stale dashboard. (`unreachable` during boot
+  //    resolves by retrying the same port, not by scanning — so we leave it to
+  //    the caller's retry loop.)
+  if (!shouldRediscover(first)) return first;
 
   const base = Number(opts.envPort || opts.defaultPort);
   for (let p = base; p <= base + probeSpan; p++) {

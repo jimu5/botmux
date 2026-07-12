@@ -13,14 +13,17 @@ import * as scheduleStore from '../services/schedule-store.js';
 import * as scheduler from './scheduler.js';
 import { scanProjects, scanMultipleProjects, describeProjectDir } from '../services/project-scanner.js';
 import { createRepoWorktree } from '../services/git-worktree.js';
-import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildSessionClosedCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildLandCard } from '../im/lark/card-builder.js';
+import { worktreeSlugFromContextAI } from '../services/worktree-slug-ai.js';
+import { buildRepoSelectCard, buildAdoptSelectCard, buildCodexAppThreadSelectCard, buildSlashListCard, getCliDisplayName, buildConfigCard, buildLandCard } from '../im/lark/card-builder.js';
 import { computeSandboxDiff } from '../services/sandbox-land.js';
+import { handleDashboardCommand } from './dashboard-command/index.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import type { CliId, ResumableSession } from '../adapters/cli/types.js';
 import { deleteMessage, sendMessage, sendUserMessage, listChatBotMembers, resolveUserUnionId, getChatModeStrict, uploadFile } from '../im/lark/client.js';
 import { chatAppLink, normalizeBrand } from '../im/lark/lark-hosts.js';
 import { claimPairing } from '../services/pairing-store.js';
 import { logger } from '../utils/logger.js';
+import { scheduleTimeZone } from '../utils/timezone.js';
 import { killWorker, forkWorker, forkAdoptWorker, getCurrentCliVersion, postFreshStreamingCard, postPrivateSnapshotCard, resolvePrivateCardAudience, deliverEphemeralOrReply, deliverWritableTerminalCardTo } from './worker-pool.js';
 import { expandHome, getSessionWorkingDir, getProjectScanDir, getProjectScanDirs, rememberLastCliInput } from './session-manager.js';
 import { discoverSlashCommandsForAdapter, listMcpServerNames, supportsFilesystemCommandDiscovery } from './command-discovery.js';
@@ -28,28 +31,54 @@ import { validateWorkingDir } from './working-dir.js';
 import { discoverAdoptableSessions, validateAdoptTarget, adoptTargetKey, adoptTargetLabel, type AdoptableSession } from './session-discovery.js';
 import { discoverAdoptableZellijSessions, validateZellijAdoptTarget, type ZellijAdoptableSession } from './zellij-adopt-discovery.js';
 import { listCodexAppThreads, type CodexAppThreadSummary } from '../services/codex-app-threads.js';
-import { generateAuthUrl, getTokenStatus } from '../utils/user-token.js';
+import { generateAuthUrl, getTokenStatus, resolveUserToken, DOC_COMMENT_OAUTH_SCOPES } from '../utils/user-token.js';
+import { resolveDocFile, subscribeDocFile, unsubscribeDocFile } from '../im/lark/doc-comment.js';
+import { UserTokenMissingError } from '../im/lark/client.js';
+import {
+  putDocSubscription, removeDocSubscription, listDocSubscriptionsForSession,
+  type CommentTriggerMode,
+} from '../services/doc-subs-store.js';
 import { bindOncall, unbindOncall, getOncallStatus } from '../services/oncall-store.js';
 import {
   CONFIG_FIELDS, findConfigField, settableFieldKeys, parseBooleanValue,
-  applyConfigField, setBotAllowedUsers, getConfigSnapshot, getConfigCardData, type ConfigEffect,
+  applyConfigField, setBotAllowedUsers, getConfigSnapshot, getConfigCardData, coerceConfigValue, type ConfigEffect,
 } from '../services/bot-config-store.js';
 import { resolveCliId, findInvalidAllowedUserEntries } from '../setup/bot-config-editor.js';
-import { decorateResumeForWrapper } from '../setup/cli-selection.js';
+import { buildClosedSessionCard } from './closed-session-card.js';
+import { ttadkConfigModelChoices } from '../setup/cli-selection.js';
 import { publishAttentionPatch, announcePendingRepoSession } from './session-activity.js';
 import { setCardMode } from '../services/card-mode-store.js';
 import { canOperate } from '../im/lark/event-dispatcher.js';
+import { buildSafeInsightReport } from '../services/insight/report.js';
+import type { SafeInsightReport } from '../services/insight/types.js';
 import { invalidWorkingDirs } from '../utils/working-dir.js';
-import { writeRoleFile, deleteRoleFile, resolveRole, resolveTeamRoleFile, writeTeamRoleFile, deleteTeamRoleFile } from './role-resolver.js';
+import { writeRoleFile, deleteRoleFile, resolveRole, resolveRoleFile, resolveTeamRoleFile, writeTeamRoleFile, deleteTeamRoleFile, MAX_ROLE_BYTES } from './role-resolver.js';
 import { getBotCapability, setBotCapability, clearBotCapability } from '../services/bot-profile-store.js';
+import {
+  deleteRoleProfileEntry,
+  deleteRoleProfileIfEmpty,
+  isValidRoleProfileId,
+  listRoleProfileEntries,
+  listRoleProfiles,
+  MAX_ROLE_PROFILE_ENTRY_BYTES,
+  readRoleProfileEntry,
+  writeRoleProfileEntry,
+} from '../services/role-profile-store.js';
 import type { LarkMessage, DaemonToWorker } from '../types.js';
 import { sessionKey, sessionAnchorId } from './types.js';
 import type { DaemonSession } from './types.js';
 import { t, localeForBot, type Locale } from '../i18n/index.js';
+import { runSkillsImCommand } from './skills/im-command.js';
 
 // ─── Exported constants ──────────────────────────────────────────────────────
 
-export const DAEMON_COMMANDS = new Set(['/close', '/restart', '/status', '/help', '/cd', '/repo', '/schedule', '/role', '/botconfig', '/pair', '/login', '/adopt', '/detach', '/disconnect', '/oncall', '/group', '/g', '/relay', '/card', '/term', '/list-slash-command', '/slash', '/land']);
+// DAEMON_COMMANDS / PASSTHROUGH_COMMANDS / normalizePassthroughCommand now live
+// in the leaf ./passthrough-commands.js so the config store can share the
+// normalization without a circular import; imported for internal use and
+// re-exported to keep callers (daemon.ts, tests) importing from command-handler
+// unchanged.
+import { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, normalizePassthroughCommand, parseCustomPassthroughInput } from './passthrough-commands.js';
+export { DAEMON_COMMANDS, PASSTHROUGH_COMMANDS };
 
 /**
  * Daemon commands that act on the chat itself rather than opening a
@@ -59,31 +88,7 @@ export const DAEMON_COMMANDS = new Set(['/close', '/restart', '/status', '/help'
  * card buttons routable, but for these that record is a phantom conversation
  * that pollutes the dashboard's session list. Handle them without a session.
  */
-export const SESSIONLESS_DAEMON_COMMANDS = new Set(['/group', '/g', '/list-slash-command', '/slash', '/botconfig']);
-
-/**
- * Slash commands that are forwarded verbatim to the underlying CLI (e.g.
- * Claude Code's `/compact`, `/model`, `/usage`). The daemon does NOT handle
- * these — it just relays them to the worker via a raw_input IPC message,
- * bypassing the normal prompt-wrapping and bracketed-paste path so the CLI's
- * own slash-command parser sees them.
- */
-export const PASSTHROUGH_COMMANDS = new Set([
-  '/compact', '/model', '/clear', '/plugin', '/usage',
-  // 只读 / 低副作用，飞书卡片里能直接吐文本：
-  '/context', '/cost', '/mcp', '/diff',
-  '/code-review', '/security-review', '/review',
-  // Codex：/btw 向当前会话追加一条旁注/引导消息
-  '/btw',
-]);
-
-function normalizePassthroughCommand(cmd: unknown): string | null {
-  if (typeof cmd !== 'string') return null;
-  const normalized = cmd.trim().toLowerCase();
-  if (!/^\/[a-z0-9][a-z0-9:_-]*$/.test(normalized)) return null;
-  if (DAEMON_COMMANDS.has(normalized)) return null;
-  return normalized;
-}
+export const SESSIONLESS_DAEMON_COMMANDS = new Set(['/group', '/g', '/list-slash-command', '/slash', '/botconfig', '/dashboard', '/skills', '/vc-auth']);
 
 export function resolveAdapterDefaultPassthroughCommands(larkAppId?: string): string[] {
   if (!larkAppId) return [];
@@ -231,7 +236,12 @@ export function parseForceTopicInvocation(content: string): { prompt: string } |
  *  daemon; otherwise discussion text such as `/adopt <pane>` can accidentally
  *  trigger real daemon actions. */
 export function parseSlashCommandInvocation(content: string): SlashCommandInvocation | null {
-  const trimmed = content.trimStart();
+  // trim BOTH ends: a trailing newline/space rides into the returned `content`
+  // and, for a passthrough command relayed verbatim to the CLI (raw_input), gets
+  // typed as a literal trailing newline — which breaks the CLI's slash-command
+  // detection (it sees a multi-line message, not a `/cmd`). Internal newlines for
+  // MULTILINE_COMMANDS are preserved (trim only touches the ends).
+  const trimmed = content.trim();
   if (!trimmed.startsWith('/')) return null;
 
   const lines = trimmed.split(/\r?\n/);
@@ -342,6 +352,151 @@ async function handleRoleCommand(
   const loc = localeForBot(larkAppId);
   const dataDir = config.session.dataDir;
 
+  // /role profile [...] — reusable suites of per-bot chat roles. Profiles are
+  // not a runtime role layer; applying one materializes this bot's entry into
+  // the current chat role.
+  const profileMatch = trimmed.match(/^profile\b([\s\S]*)$/);
+  if (profileMatch) {
+    const profileArgs = profileMatch[1].trim();
+    const subMatch = profileArgs.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+    const sub = (subMatch?.[1] ?? '').toLowerCase();
+    const subBody = subMatch?.[2]?.trim() ?? '';
+
+    if (!sub || sub === 'help') {
+      await sessionReply(rootId, t('role.profile.help', undefined, loc));
+      return;
+    }
+
+    if (sub === 'list' || sub === 'ls') {
+      const profiles = listRoleProfiles(dataDir);
+      if (profiles.length === 0) {
+        await sessionReply(rootId, t('role.profile.list_empty', undefined, loc));
+        return;
+      }
+      const lines = profiles.map(p => {
+        const hasEntry = readRoleProfileEntry(dataDir, p.profileId, larkAppId) !== null;
+        const status = hasEntry
+          ? t('role.profile.current_configured', undefined, loc)
+          : t('role.profile.current_missing', undefined, loc);
+        return `• ${p.profileId} — ${p.entryCount} ${t('role.profile.entries', undefined, loc)}; ${status}`;
+      });
+      await sessionReply(rootId, `${t('role.profile.list_header', undefined, loc)}\n${lines.join('\n')}`);
+      return;
+    }
+
+    const [profileId = '', ...afterProfile] = subBody.split(/\s+/);
+    if (!profileId || !isValidRoleProfileId(profileId)) {
+      await sessionReply(rootId, t('role.profile.invalid', undefined, loc));
+      return;
+    }
+
+    if (sub === 'show') {
+      const showAll = afterProfile.includes('--all');
+      if (showAll) {
+        const entries = listRoleProfileEntries(dataDir, profileId);
+        if (entries.length === 0) {
+          await sessionReply(rootId, t('role.profile.no_entries', { profile: profileId }, loc));
+          return;
+        }
+        const body = entries.map(entry =>
+          `### ${entry.larkAppId}\n${t('role.byte_count', { bytes: entry.byteLength, max: MAX_ROLE_PROFILE_ENTRY_BYTES }, loc)}\n\`\`\`markdown\n${entry.content}\n\`\`\``,
+        ).join('\n\n');
+        await sessionReply(rootId, `${t('role.profile.show_all_header', { profile: profileId }, loc)}\n${body}`);
+        return;
+      }
+      const content = readRoleProfileEntry(dataDir, profileId, larkAppId);
+      if (content === null) {
+        await sessionReply(rootId, t('role.profile.entry_empty', { profile: profileId }, loc));
+        return;
+      }
+      await sessionReply(rootId, `${t('role.profile.entry_current', { profile: profileId }, loc)}\n\`\`\`markdown\n${content}\n\`\`\`\n${t('role.byte_count', { bytes: Buffer.byteLength(content, 'utf-8'), max: MAX_ROLE_PROFILE_ENTRY_BYTES }, loc)}`);
+      return;
+    }
+
+    if (sub === 'set') {
+      const content = subBody.slice(profileId.length).trim();
+      if (!content) {
+        await sessionReply(rootId, t('role.profile.set_empty', undefined, loc));
+        return;
+      }
+      writeRoleProfileEntry(dataDir, profileId, larkAppId, content);
+      await sessionReply(rootId, t('role.profile.entry_saved', {
+        profile: profileId,
+        bytes: Math.min(Buffer.byteLength(content.trim(), 'utf-8'), MAX_ROLE_PROFILE_ENTRY_BYTES),
+        max: MAX_ROLE_PROFILE_ENTRY_BYTES,
+      }, loc));
+      return;
+    }
+
+    if (sub === 'save') {
+      const { content, source } = resolveRole(larkAppId, chatId);
+      if (!content) {
+        await sessionReply(rootId, t('role.profile.save_no_effective', { profile: profileId }, loc));
+        return;
+      }
+      writeRoleProfileEntry(dataDir, profileId, larkAppId, content);
+      await sessionReply(rootId, t('role.profile.saved_effective', {
+        profile: profileId,
+        source,
+        bytes: Buffer.byteLength(content, 'utf-8'),
+        max: MAX_ROLE_PROFILE_ENTRY_BYTES,
+      }, loc));
+      return;
+    }
+
+    if (sub === 'delete' || sub === 'del' || sub === 'rm' || sub === '删除') {
+      const existed = deleteRoleProfileEntry(dataDir, profileId, larkAppId);
+      deleteRoleProfileIfEmpty(dataDir, profileId);
+      await sessionReply(rootId, existed
+        ? t('role.profile.entry_deleted', { profile: profileId }, loc)
+        : t('role.profile.entry_nothing', { profile: profileId }, loc));
+      return;
+    }
+
+    if (sub === 'apply') {
+      const flags = new Set(afterProfile);
+      const preview = flags.has('--preview');
+      const force = flags.has('--force');
+      const quiet = flags.has('--quiet');
+      const content = readRoleProfileEntry(dataDir, profileId, larkAppId);
+      if (content === null) {
+        await sessionReply(rootId, t('role.profile.apply_missing', { profile: profileId }, loc));
+        return;
+      }
+      const existing = resolveRoleFile(larkAppId, chatId);
+      const bytes = Buffer.byteLength(content, 'utf-8');
+      if (preview) {
+        const overwriteLine = existing && !force
+          ? `\n${t('role.profile.apply_would_refuse', undefined, loc)}`
+          : '';
+        await sessionReply(rootId, `${t('role.profile.apply_preview', { profile: profileId, bytes, max: MAX_ROLE_PROFILE_ENTRY_BYTES }, loc)}${overwriteLine}\n\`\`\`markdown\n${content}\n\`\`\``);
+        return;
+      }
+      if (existing && !force) {
+        // An empty entry would *clear* the chat role, not overwrite it — phrase
+        // the --force refusal accordingly so the intent is not misread.
+        const refusedKey = content ? 'role.profile.apply_refused' : 'role.profile.apply_refused_clear';
+        await sessionReply(rootId, t(refusedKey, { profile: profileId }, loc));
+        return;
+      }
+      if (!content) {
+        deleteRoleFile(larkAppId, chatId);
+        if (!quiet) {
+          await sessionReply(rootId, t('role.profile.applied', { profile: profileId, bytes, max: MAX_ROLE_PROFILE_ENTRY_BYTES }, loc));
+        }
+        return;
+      }
+      writeRoleFile(larkAppId, chatId, content);
+      if (!quiet) {
+        await sessionReply(rootId, t('role.profile.applied', { profile: profileId, bytes, max: MAX_ROLE_PROFILE_ENTRY_BYTES }, loc));
+      }
+      return;
+    }
+
+    await sessionReply(rootId, t('role.profile.help', undefined, loc));
+    return;
+  }
+
   // /role team [...] — manage the team-level (per-bot, cross-chat) role
   const teamMatch = trimmed.match(/^team\b([\s\S]*)$/);
   if (teamMatch) {
@@ -351,7 +506,7 @@ async function handleRoleCommand(
       const content = teamSet[1].trim();
       if (!content) { await sessionReply(rootId, t('role.set_empty', undefined, loc)); return; }
       writeTeamRoleFile(larkAppId, content);
-      await sessionReply(rootId, t('role.team_saved', { bytes: Buffer.byteLength(content, 'utf-8'), max: 4096 }, loc));
+      await sessionReply(rootId, t('role.team_saved', { bytes: Buffer.byteLength(content, 'utf-8'), max: MAX_ROLE_BYTES }, loc));
       return;
     }
     if (teamArgs === 'delete' || teamArgs === '删除') {
@@ -360,7 +515,7 @@ async function handleRoleCommand(
     }
     const content = resolveTeamRoleFile(larkAppId);
     if (content) {
-      await sessionReply(rootId, `${t('role.team_current', undefined, loc)}\n\`\`\`markdown\n${content}\n\`\`\`\n${t('role.byte_count', { bytes: Buffer.byteLength(content, 'utf-8'), max: 4096 }, loc)}`);
+      await sessionReply(rootId, `${t('role.team_current', undefined, loc)}\n\`\`\`markdown\n${content}\n\`\`\`\n${t('role.byte_count', { bytes: Buffer.byteLength(content, 'utf-8'), max: MAX_ROLE_BYTES }, loc)}`);
     } else {
       await sessionReply(rootId, t('role.team_empty', undefined, loc));
     }
@@ -394,7 +549,7 @@ async function handleRoleCommand(
     if (content) {
       const len = Buffer.byteLength(content, 'utf-8');
       const srcLabel = source === 'chat' ? t('role.src_chat', undefined, loc) : t('role.src_team', undefined, loc);
-      await sessionReply(rootId, `${t('role.current', undefined, loc)} ${srcLabel}\n\`\`\`markdown\n${content}\n\`\`\`\n${t('role.byte_count', { bytes: len, max: 4096 }, loc)}`);
+      await sessionReply(rootId, `${t('role.current', undefined, loc)} ${srcLabel}\n\`\`\`markdown\n${content}\n\`\`\`\n${t('role.byte_count', { bytes: len, max: MAX_ROLE_BYTES }, loc)}`);
     } else {
       await sessionReply(rootId, t('role.empty', undefined, loc));
     }
@@ -411,7 +566,7 @@ async function handleRoleCommand(
     }
     writeRoleFile(larkAppId, chatId, content);
     const len = Buffer.byteLength(content, 'utf-8');
-    await sessionReply(rootId, t('role.saved_via_cmd', { bytes: len, max: 4096 }, loc));
+    await sessionReply(rootId, t('role.saved_via_cmd', { bytes: len, max: MAX_ROLE_BYTES }, loc));
     return;
   }
 
@@ -446,7 +601,7 @@ async function handleScheduleCommand(
   // forms include the wall-clock components the user cares about; the
   // difference is just punctuation and digit order.
   const timeLocale = loc === 'en' ? 'en-US' : 'zh-CN';
-  const timeZone = 'Asia/Shanghai';
+  const timeZone = scheduleTimeZone();
 
   // /schedule list | /schedule 列表
   if (!trimmed || trimmed === 'list' || trimmed === '列表') {
@@ -521,28 +676,36 @@ async function handleScheduleCommand(
     const ds = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
     const workingDir = ds?.workingDir ?? (ds?.larkAppId ? getBot(ds.larkAppId).config.workingDir ?? '~' : getAllBots()[0]?.config.workingDir ?? '~');
     const taskScope: 'thread' | 'chat' = ds?.scope === 'chat' ? 'chat' : 'thread';
+    // "新话题" keyword → every fire opens a brand-new topic in a fresh session.
+    const { deliver, prompt: schedPrompt } = scheduler.extractDeliveryMode(parsed.prompt);
+    const schedName = deliver === 'new-topic'
+      ? (schedPrompt.length > 20 ? schedPrompt.slice(0, 20) + '...' : schedPrompt)
+      : parsed.name;
     const task = scheduler.addTask({
-      name: parsed.name,
+      name: schedName,
       schedule: trimmed,
       parsed: parsed.parsed,
-      prompt: parsed.prompt,
+      prompt: schedPrompt,
       workingDir,
       chatId,
       rootMessageId: taskScope === 'thread' ? rootId : undefined,
       scope: taskScope,
       chatType: ds?.chatType === 'p2p' ? 'p2p' : 'topic_group',
       larkAppId,
+      deliver,
     });
     const next = scheduler.getNextRun(task.id);
     const nextStr = next ? next.toLocaleString(timeLocale, { timeZone }) : 'N/A';
-    await sessionReply(rootId, t('schedule.created', {
+    const createdMsg = t('schedule.created', {
       id: task.id,
       name: task.name,
       rule: parsed.parsed.display,
       prompt: task.prompt,
       dir: expandHome(workingDir),
       next: nextStr,
-    }, loc));
+    }, loc);
+    const deliverNote = deliver === 'new-topic' ? '\n' + t('schedule.deliver_new_topic', undefined, loc) : '';
+    await sessionReply(rootId, createdMsg + deliverNote);
     return;
   }
 
@@ -651,8 +814,14 @@ async function handleConfigCommand(
   const cardLoc = cardLocaleArg(sub);
   if (!sub || cardLoc) {
     const renderLoc: Locale = cardLoc ?? loc;
-    let modelChoices: readonly string[] = [];
-    try { modelChoices = createCliAdapterSync(bot.config.cliId, bot.config.cliPathOverride).modelChoices ?? []; } catch { /* 无候选 → 不渲染 model 下拉 */ }
+    // ttadk 网关 bot：模型候选用 ttadk 网关模型（glm-5.1…），不是底层适配器的
+    // opus/gpt-5（那会被 worker 注入成 `ttadk -m opus` 用错模型启动失败）；CoCo 无候选。
+    // 非 ttadk（返回 null）才回落底层适配器自己的 modelChoices。
+    const ttadkChoices = ttadkConfigModelChoices(bot.config.wrapperCli);
+    let modelChoices: readonly string[] = ttadkChoices ?? [];
+    if (ttadkChoices === null) {
+      try { modelChoices = createCliAdapterSync(bot.config.cliId, bot.config.cliPathOverride).modelChoices ?? []; } catch { /* 无候选 → 不渲染 model 下拉 */ }
+    }
     const data = getConfigCardData(larkAppId, modelChoices);
     if (!data) { await reply(buildConfigHelp(renderLoc)); return; }
     const cardJson = buildConfigCard(data, renderLoc);
@@ -696,8 +865,22 @@ async function handleConfigCommand(
     const rawValue = parts.slice(2).join(' ').trim();
     if (!rawValue) { await reply(t('cmd.config.value_required', { field: spec.key }, loc)); return; }
 
-    let value: string | boolean;
+    let value: unknown;
     switch (spec.kind) {
+      case 'stringList': {
+        const arr = parseCustomPassthroughInput(rawValue);
+        if (arr.length === 0) { await reply(t('cmd.config.value_required', { field: spec.key }, loc)); return; }
+        value = arr;
+        break;
+      }
+      case 'number': {
+        // 统一走 coerceConfigValue 的 number 校验（正整数），避免文字路径把 '6'
+        // 当字符串写进 maxLiveWorkers（与 card/API 路径同口径）。
+        const coerced = coerceConfigValue(spec, rawValue);
+        if (!coerced.ok) { await reply(t('cmd.config.invalid_number', { field: spec.key, value: rawValue }, loc)); return; }
+        value = coerced.value;
+        break;
+      }
       case 'boolean': {
         const b = parseBooleanValue(rawValue);
         if (b === undefined) { await reply(t('cmd.config.invalid_bool', { field: spec.key, value: rawValue }, loc)); return; }
@@ -727,8 +910,19 @@ async function handleConfigCommand(
         value = rawValue; // 存原始（保留 ~），与 workingDir 落盘一致；使用处再 expandHome
         break;
       }
-      default: // 'string'
-        value = rawValue;
+      case 'json': {
+        const coerced = coerceConfigValue(spec, rawValue);
+        if (!coerced.ok) { await reply(t('cmd.config.write_failed', { reason: coerced.reason }, loc)); return; }
+        value = coerced.value;
+        break;
+      }
+      default: { // 'string'
+        // 与 dashboard PUT 同口径：string 字段也过 coerceConfigValue（长度上限
+        // maxLen 等约束在 spec 上，避免 IM 文本入口绕过校验）。
+        const coerced = coerceConfigValue(spec, rawValue);
+        if (!coerced.ok) { await reply(t('cmd.config.write_failed', { reason: coerced.reason }, loc)); return; }
+        value = coerced.value;
+      }
     }
 
     const r = await applyConfigField(larkAppId, spec, value);
@@ -873,6 +1067,34 @@ export async function handleTermLinkCommand(
   // channel === 'ephemeral': the visible-to-you card IS the response; no extra msg.
 }
 
+/** Format a SafeInsightReport into a compact owner-facing summary for the
+ *  `/insight` command. Spans are never rendered here — the dashboard Insight tab
+ *  owns span detail; the chat card stays a one-glance summary (aggregate + the
+ *  severity-sorted rule suggestions, top first). */
+function formatInsightCard(report: SafeInsightReport, loc: Locale): string {
+  if (report.status === 'unsupported_cli') return t('cmd.insight.unsupported', undefined, loc);
+  if (report.status === 'transcript_missing') return t('cmd.insight.no_transcript', undefined, loc);
+  if (report.status !== 'ok') return t('cmd.insight.parse_error', undefined, loc);
+  const a = report.agg;
+  if (a.totalSpans === 0) return t('cmd.insight.no_spans', undefined, loc);
+  const icon = (s: string) => (s === 'bad' ? '🔴' : s === 'warn' ? '🟡' : 'ℹ️');
+  const header = t('cmd.insight.header', undefined, loc);
+  const lines: string[] = [report.meta.asOf ? `${header} · ${report.meta.asOf}` : header];
+  lines.push(t('cmd.insight.metrics_line', {
+    total: String(a.totalSpans),
+    failed: String(a.failedSpans),
+    slow: String(a.slowSpans),
+    rw: a.readWriteRatio === null ? '—' : String(a.readWriteRatio),
+    compactions: String(a.compactions),
+  }, loc));
+  lines.push('', `${t('cmd.insight.suggestions_label', undefined, loc)}:`);
+  for (const s of report.suggestions) {
+    lines.push(`${icon(s.severity)} ${s.title} — ${s.action}`);
+    if (s.evidence.length) lines.push(`   · ${s.evidence.join('；')}`);
+  }
+  return lines.join('\n');
+}
+
 export async function handleCommand(
   cmd: string,
   rootId: string,
@@ -898,34 +1120,12 @@ export async function handleCommand(
     switch (cmd) {
       case '/close': {
         if (ds) {
-          const closedSessionId = ds.session.sessionId;
-          const closedTitle = ds.session.title;
-          const botCfg = getBot(ds.larkAppId).config;
-          const closedCliId = ds.session.cliId ?? botCfg.cliId;
-          const closedAnchor = sessionAnchorId(ds);
-          const closedWorkingDir = ds.session.workingDir;
-          const cliResumeCommand = (() => {
-            try {
-              const adapter = createCliAdapterSync(closedCliId, botCfg.cliPathOverride);
-              const raw = adapter.buildResumeCommand?.({
-                sessionId: closedSessionId,
-                cliSessionId: ds.session.cliSessionId,
-              }) ?? null;
-              return raw ? decorateResumeForWrapper(raw, botCfg.wrapperCli) : null;
-            } catch { return null; }
-          })();
+          // Capture the closed-session card BEFORE killWorker/closeSession —
+          // it reads the live session's identity off `ds`.
+          const card = buildClosedSessionCard(ds, loc);
           killWorker(ds);
-          sessionStore.closeSession(closedSessionId);
+          sessionStore.closeSession(ds.session.sessionId);
           activeSessions.delete(sessionKey(rootId, larkAppId!));
-          const card = buildSessionClosedCard(
-            closedSessionId,
-            closedAnchor,
-            closedTitle,
-            closedCliId,
-            closedWorkingDir,
-            cliResumeCommand,
-            loc,
-          );
           // 「会话已关闭」卡片优先「仅自己可见」：普通群里走 ephemeral 只发给执行
           // /close 的本人；话题群不支持 ephemeral(18053) 时回退为正常的群内可见回复
           // ——与流式卡片上「关闭会话」按钮的送达方式保持一致。
@@ -940,6 +1140,29 @@ export async function handleCommand(
         } else {
           await sessionReply(rootId, t('cmd.no_active_session', undefined, loc));
         }
+        break;
+      }
+
+      case '/insight': {
+        if (!ds) {
+          await sessionReply(rootId, t('cmd.no_active_session', undefined, loc));
+          break;
+        }
+        // owner-only：与 /card /term 同一 operator 门（开放模式下 owner 通过；
+        // 仅对话授权的 grantee 不算 operator）。无权限直接不回内容。
+        if (!canOperate(larkAppId!, ds.chatId, message.senderId)) {
+          await sessionReply(rootId, t('cmd.insight.operator_only', undefined, loc));
+          break;
+        }
+        // 卡片只取 summary（聚合 + 规则建议）；span 明细留给 dashboard Insight tab。
+        // buildSafeInsightReport 同步、只读、自带 fail-closed 脱敏，raw 永不进结构。
+        const report = buildSafeInsightReport({
+          cliId: ds.session.cliId ?? 'unknown',
+          sessionId: ds.session.sessionId,
+          cliSessionId: ds.session.cliSessionId,
+          cwd: ds.session.workingDir,
+        }, { detail: 'summary' });
+        await sessionReply(rootId, formatInsightCard(report, loc));
         break;
       }
 
@@ -1029,7 +1252,7 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.no_active_session', undefined, loc));
           break;
         }
-        const validation = validateWorkingDir(targetPath, loc);
+        const validation = validateWorkingDir(targetPath, loc, { autoCreate: true });
         if (!validation.ok) {
           await sessionReply(rootId, validation.error);
           break;
@@ -1039,8 +1262,12 @@ export async function handleCommand(
         ds.workingDir = targetPath;
         ds.session.workingDir = targetPath;
         sessionStore.updateSession(ds.session);
-        await sessionReply(rootId, t('cmd.cd.switched', { path: resolvedPath }, loc));
-        logger.info(`[${logTag}] Working directory changed to ${resolvedPath} by /cd command`);
+        if (validation.created) {
+          await sessionReply(rootId, t('cmd.cd.created_switched', { path: resolvedPath }, loc));
+        } else {
+          await sessionReply(rootId, t('cmd.cd.switched', { path: resolvedPath }, loc));
+        }
+        logger.info(`[${logTag}] Working directory changed to ${resolvedPath} by /cd command${validation.created ? ' (auto-created)' : ''}`);
         break;
       }
 
@@ -1072,7 +1299,8 @@ export async function handleCommand(
             // dropped: wrap them now (full prompt-building context lives here)
             // and stash for delivery right after the raw input on prompt_ready.
             if (hasBufferedInput) {
-              const { buildNewTopicPrompt, getAvailableBots } = await import('./session-manager.js');
+              const { buildNewTopicPrompt, ensureSessionWhiteboard, getAvailableBots } = await import('./session-manager.js');
+              ensureSessionWhiteboard(ds!);
               const followUpPrompt = buildNewTopicPrompt(
                 pendingPrompt,
                 ds!.session.sessionId,
@@ -1085,7 +1313,7 @@ export async function handleCommand(
                 { name: selfBot.botName, openId: selfBot.botOpenId },
                 loc,
                 ds!.pendingSender,
-                { larkAppId, chatId: ds!.chatId },
+                { larkAppId, chatId: ds!.chatId, whiteboardId: ds!.session.whiteboardId },
               );
               ds!.pendingFollowUpInput = {
                 userPrompt: pendingPrompt || (ds!.pendingFollowUps?.join('\n\n') ?? ''),
@@ -1095,7 +1323,8 @@ export async function handleCommand(
             rememberLastCliInput(ds!, pendingRawInput, pendingRawInput);
             forkWorker(ds!, '', false);
           } else if (hasBufferedInput) {
-            const { buildNewTopicPrompt, getAvailableBots } = await import('./session-manager.js');
+            const { buildNewTopicPrompt, ensureSessionWhiteboard, getAvailableBots } = await import('./session-manager.js');
+            ensureSessionWhiteboard(ds!);
             const prompt = buildNewTopicPrompt(
               pendingPrompt,
               ds!.session.sessionId,
@@ -1108,7 +1337,7 @@ export async function handleCommand(
               { name: selfBot.botName, openId: selfBot.botOpenId },
               loc,
               ds!.pendingSender,
-              { larkAppId, chatId: ds!.chatId },
+              { larkAppId, chatId: ds!.chatId, whiteboardId: ds!.session.whiteboardId },
             );
             // Last-line defence: prompt prep awaited above — if anything
             // replaced OR closed the session in that window (`/close` deletes
@@ -1139,21 +1368,52 @@ export async function handleCommand(
         // close + recreate the session (mid-session switch). Used by both the
         // numeric `/repo <N>` form and the `/repo <path|name>` form.
         const commitRepoSelection = async (selectedPath: string, displayName: string, how: string) => {
-          ds!.workingDir = selectedPath;
-          ds!.session.workingDir = selectedPath;
-          sessionStore.updateSession(ds!.session);
-
           if (ds!.pendingRepo) {
+            // First spawn: pin the new cwd onto the CURRENT session, then fork.
+            ds!.workingDir = selectedPath;
+            ds!.session.workingDir = selectedPath;
+            sessionStore.updateSession(ds!.session);
             await forkPendingCli(t('cmd.repo.selected_in_pending', { name: displayName }, loc));
           } else {
+            // Safety net: a mid-session `/repo` switch closes the running
+            // session and spawns a fresh one on the SAME anchor. Without a
+            // trace, the old context silently vanishes (relay/adopt/resume all
+            // hit `anchor_occupied` once the new session holds the anchor).
+            // So, before displacing it, post the same "session closed" card
+            // `/close` emits — it keeps the old session visible and carries the
+            // terminal `claude --resume` command. (Its in-card resume button
+            // still hits anchor_occupied while the new session occupies this
+            // anchor — expected; `/close` the new one first, or use the
+            // command.) Mirrors the `/close` case above.
+            //
+            // The new cwd is NOT written onto the old session here — it would
+            // pollute the displaced session's stored workingDir (and the closed
+            // card), so `claude --resume` later would reopen the old context in
+            // the new repo's cwd. The new repo is pinned onto the fresh session
+            // below instead.
+            const closedCard = buildClosedSessionCard(ds!, loc);
             killWorker(ds!);
             sessionStore.closeSession(ds!.session.sessionId);
+            await deliverEphemeralOrReply(
+              ds!,
+              message.senderId,
+              closedCard,
+              'interactive',
+              () => sessionReply(rootId, closedCard, 'interactive'),
+            );
+
+            const oldSession = ds!.session;
             const session = sessionStore.createSession(ds!.chatId, rootId, displayName, ds!.chatType);
             ds!.session = session;
             ds!.lastUserPrompt = undefined;
             ds!.lastCliInput = undefined;
+            ds!.workingDir = selectedPath;
             ds!.session.workingDir = selectedPath;
             ds!.session.larkAppId = ds!.larkAppId;
+            ds!.session.chatDisplayName = oldSession.chatDisplayName;
+            ds!.session.ownerOpenId = oldSession.ownerOpenId;
+            ds!.session.creatorOpenId = oldSession.creatorOpenId;
+            ds!.session.lastCallerOpenId = oldSession.lastCallerOpenId;
             sessionStore.updateSession(ds!.session);
             ds!.hasHistory = false;
             forkWorker(ds!, '', false);
@@ -1168,7 +1428,8 @@ export async function handleCommand(
 
         // `/repo wt <N|name|path> [branch]` → create a worktree off the repo's
         // remote default branch and open THAT as the session repo. Without a
-        // branch arg the branch/dir are auto-named (wt/N, <repo>-wt-N).
+        // branch arg the branch/dir are auto-named from the topic title / first
+        // pending prompt when possible (fallback: wt/N, <repo>-wt-N).
         if (ds && /^wt(\s|$)/i.test(repoArg)) {
           const rest = repoArg.replace(/^wt\s*/i, '').trim().split(/\s+/).filter(Boolean);
           if (rest.length < 1 || rest.length > 2) {
@@ -1220,7 +1481,11 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.repo.worktree_creating', { repo: repoPath }, loc));
             let creation;
             try {
-              creation = await createRepoWorktree(repoPath, { branch: branchArg });
+              const slug = branchArg ? undefined : await worktreeSlugFromContextAI(ds!.session.title, ds!.pendingPrompt);
+              creation = await createRepoWorktree(repoPath, {
+                branch: branchArg,
+                slug,
+              });
             } catch (e) {
               await sessionReply(rootId, t('cmd.repo.worktree_failed', { error: e instanceof Error ? e.message : String(e) }, loc));
               break;
@@ -1341,7 +1606,7 @@ export async function handleCommand(
         }
         if (ds) lastRepoScan.set(ds.chatId, projects);
         const currentCwd = getSessionWorkingDir(ds);
-        const cardJson = buildRepoSelectCard(projects, currentCwd, rootId, loc);
+        const cardJson = buildRepoSelectCard(projects, currentCwd, rootId, loc, ds ? getBot(ds.larkAppId).config.worktreeMultiPicker : undefined);
         const repoCardMsgId = await sessionReply(rootId, cardJson, 'interactive');
         if (ds) {
           ds.repoCardMessageId = repoCardMsgId;
@@ -1386,6 +1651,14 @@ export async function handleCommand(
         break;
       }
 
+      case '/dashboard': {
+        const dashboardArgs = message.content.replace(/^\/dashboard\s*/, '');
+        const chatId = ds?.chatId ?? message.chatId ?? '';
+        await handleDashboardCommand(message, dashboardArgs, rootId, chatId, deps, larkAppId);
+        logger.info(`[${logTag}] Dashboard command handled (sub=${dashboardArgs.trim().split(/\s+/)[0] || 'overview'})`);
+        break;
+      }
+
       case '/role': {
         const chatId = ds?.chatId;
         if (!chatId || !larkAppId) {
@@ -1406,6 +1679,26 @@ export async function handleCommand(
         }
         await handleConfigCommand(message, rootId, appId, deps);
         logger.info(`[${logTag}] Config command handled`);
+        break;
+      }
+
+      case '/skills': {
+        const appId = larkAppId ?? ds?.larkAppId;
+        if (!appId) {
+          await sessionReply(rootId, t('cmd.config.no_bot', undefined, loc));
+          break;
+        }
+        const sub = message.content.replace(/^\/skills\s*/i, '').trim().split(/\s+/, 1)[0]?.toLowerCase();
+        if (sub === 'attach' || sub === 'detach') {
+          let bot;
+          try { bot = getBot(appId); } catch { await sessionReply(rootId, t('cmd.config.no_bot', undefined, loc)); break; }
+          const admins = bot.resolvedAllowedUsers ?? [];
+          if (admins.length === 0) { await sessionReply(rootId, t('cmd.config.no_owner', undefined, loc)); break; }
+          if (!message.senderId || !admins.includes(message.senderId)) { await sessionReply(rootId, t('cmd.config.not_admin', undefined, loc)); break; }
+        }
+        const result = await runSkillsImCommand(appId, message.content);
+        await sessionReply(rootId, result.message);
+        logger.info(`[${logTag}] Skills command handled: ${result.ok ? 'ok' : 'error'}`);
         break;
       }
 
@@ -1450,6 +1743,87 @@ export async function handleCommand(
           t('cmd.login.footer', undefined, loc),
           t('cmd.login.status_hint', undefined, loc),
         ].join('\n'));
+        break;
+      }
+
+      case '/subscribe-lark-doc': {
+        if (!ds || !larkAppId) { await sessionReply(rootId, t('cmd.subdoc.no_session', undefined, loc)); break; }
+        const arg = message.content.replace(/^\/subscribe-lark-doc\s*/i, '').trim();
+        const anchor = sessionAnchorId(ds);
+        const dataDir = config.session.dataDir;
+        const modeLabel = (m: CommentTriggerMode) =>
+          t(m === 'all' ? 'cmd.subdoc.mode_all' : 'cmd.subdoc.mode_mention', undefined, loc);
+
+        if (arg === 'list' || arg === '列表') {
+          const subs = listDocSubscriptionsForSession(dataDir, larkAppId, anchor);
+          if (!subs.length) { await sessionReply(rootId, t('cmd.subdoc.none', undefined, loc)); break; }
+          const lines = subs.map(s => `• ${s.docTitle || s.fileToken}（${modeLabel(s.commentTriggerMode)}）`);
+          await sessionReply(rootId, [t('cmd.subdoc.list_title', undefined, loc), ...lines].join('\n'));
+          break;
+        }
+
+        if (arg === 'off' || arg === 'stop' || arg === '退订') {
+          const subs = listDocSubscriptionsForSession(dataDir, larkAppId, anchor);
+          for (const s of subs) {
+            await unsubscribeDocFile(larkAppId, { fileToken: s.fileToken, fileType: s.fileType });
+            removeDocSubscription(dataDir, larkAppId, s.fileToken);
+          }
+          await sessionReply(rootId, t('cmd.subdoc.unsubscribed', { count: subs.length }, loc));
+          break;
+        }
+
+        if (!arg) { await sessionReply(rootId, t('cmd.subdoc.usage', undefined, loc)); break; }
+
+        // 评论事件官方推荐用户身份订阅，tenant 订阅大概率收不到推送 → 需要带文档 scope
+        // 的 User Token。文档 scope 不在通用 /login 里（避免污染所有 bot 的登录），
+        // 这里按需生成带 DOC_COMMENT_OAUTH_SCOPES 的专用授权链接。
+        const subCfg = getBot(larkAppId).config;
+        const replyDocLogin = async () => {
+          const { authUrl } = generateAuthUrl(subCfg.larkAppId, subCfg.larkAppSecret, normalizeBrand(subCfg.brand), DOC_COMMENT_OAUTH_SCOPES);
+          await sessionReply(rootId, [
+            t('cmd.subdoc.need_login', undefined, loc),
+            '',
+            t('cmd.login.step1', undefined, loc),
+            authUrl,
+            '',
+            t('cmd.login.step2', undefined, loc),
+            t('cmd.login.step3', undefined, loc),
+          ].join('\n'));
+        };
+        const userTok = await resolveUserToken(subCfg.larkAppId, subCfg.larkAppSecret, normalizeBrand(subCfg.brand));
+        if (!userTok) { await replyDocLogin(); break; }
+
+        try {
+          const file = await resolveDocFile(larkAppId, arg);
+          await subscribeDocFile(larkAppId, file);
+          const mode: CommentTriggerMode = subCfg.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only';
+          const { previous } = putDocSubscription(dataDir, larkAppId, {
+            fileToken: file.fileToken,
+            fileType: file.fileType,
+            sessionAnchor: anchor,
+            sessionId: ds.session.sessionId,
+            scope: ds.scope,
+            chatId: ds.chatId,
+            commentTriggerMode: mode,
+            ownerOpenId: message.senderId,
+            createdAt: Date.now(),
+          });
+          const title = file.fileToken.slice(0, 12);
+          const rebound = previous && previous.sessionAnchor !== anchor;
+          await sessionReply(rootId, t(
+            rebound ? 'cmd.subdoc.subscribed_moved' : 'cmd.subdoc.subscribed',
+            { title, mode: modeLabel(mode) },
+            loc,
+          ));
+          logger.info(`[${logTag}] /subscribe-lark-doc → ${file.fileType}:${file.fileToken.slice(0, 12)} mode=${mode}${rebound ? ' (rebound)' : ''}`);
+        } catch (err) {
+          // token 缺失 / 失效 / 缺文档 scope（403）→ 给带文档 scope 的重新授权链接。
+          if (err instanceof UserTokenMissingError) {
+            await replyDocLogin();
+          } else {
+            await sessionReply(rootId, t('cmd.subdoc.failed', { err: err instanceof Error ? err.message : String(err) }, loc));
+          }
+        }
         break;
       }
 
@@ -1553,7 +1927,7 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.oncall.bind_usage', undefined, loc));
             break;
           }
-          const validation = validateWorkingDir(target, loc);
+          const validation = validateWorkingDir(target, loc, { autoCreate: true });
           if (!validation.ok) {
             await sessionReply(rootId, validation.error);
             break;
@@ -1571,13 +1945,14 @@ export async function handleCommand(
           const verb = result.created
             ? t('cmd.oncall.verb_bound', undefined, loc)
             : t('cmd.oncall.verb_updated', undefined, loc);
+          const createdNote = validation.created ? `\n\n${t('cmd.oncall.bind_created_note', undefined, loc)}` : '';
           await sessionReply(rootId, t('cmd.oncall.bind_success', {
             verb,
             chatId,
             target,
             resolved: resolvedPath,
-          }, loc));
-          logger.info(`[${logTag}] /oncall bind chat=${chatId} dir=${target}`);
+          }, loc) + createdNote);
+          logger.info(`[${logTag}] /oncall bind chat=${chatId} dir=${target}${validation.created ? ' (auto-created)' : ''}`);
           break;
         }
 
@@ -1713,6 +2088,16 @@ export async function handleCommand(
         for (const m of mentions) {
           if (m.name) rawArgs = rawArgs.split(`@${m.name}`).join(' ');
         }
+        let roleProfileId: string | undefined;
+        const roleProfileArg = rawArgs.match(/(?:^|\s)--role-profile(?:=|\s+)(\S+)/);
+        if (roleProfileArg) {
+          if (!isValidRoleProfileId(roleProfileArg[1])) {
+            await sessionReply(rootId, t('role.profile.invalid', undefined, loc));
+            break;
+          }
+          roleProfileId = roleProfileArg[1];
+          rawArgs = rawArgs.replace(roleProfileArg[0], ' ');
+        }
         const firstLine = rawArgs.split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? '';
         const MAX_NAME = 50; // Lark group names cap around 60; leave headroom for '…'
         let groupName: string;
@@ -1737,6 +2122,7 @@ export async function handleCommand(
             userOpenIds: [senderOpenId],
             transferOwnerTo: senderOpenId,
             notifyOwnerOpenId: senderOpenId,
+            roleProfileId,
           });
           // Prefer the shareable join link (others can click to *join*); fall
           // back to the member-only applink URL when Lark's link API failed.
@@ -1767,6 +2153,13 @@ export async function handleCommand(
           }
           if (result.invalidBotIds.length > 0) {
             hints.push(t('cmd.group.warn_bots_rejected', { bots: result.invalidBotIds.map(nameOf).join('、') }, loc));
+          }
+          if (roleProfileId) {
+            if (result.roleProfileBootstrapError) {
+              hints.push(t('cmd.group.role_profile_bootstrap_failed', { profile: roleProfileId, reason: result.roleProfileBootstrapError ?? 'unknown' }, loc));
+            } else {
+              hints.push(t('cmd.group.role_profile_bootstrap_sent', { profile: roleProfileId }, loc));
+            }
           }
           const hintsText = hints.length > 0 ? '\n' + hints.join('\n') : '';
           await sessionReply(rootId, t('cmd.group.created', { name: groupName, link, hints: hintsText }, loc));
@@ -2274,7 +2667,14 @@ export async function handleCommand(
         const workingDir = getSessionWorkingDir(ds);
         const builtin = [...PASSTHROUGH_COMMANDS];
         const adapterDefaults = resolveAdapterDefaultPassthroughCommands(larkAppId);
-        const custom = botCfg?.customPassthroughCommands ?? [];
+        // 只展示「实际生效」的 custom 命令：用与 resolvePassthroughCommands 同一套
+        // normalize 过滤掉手写 bots.json 里遮蔽 daemon 命令 / 非法的项（parser 出于
+        // 兼容会保留它们，但路由会丢弃），避免 `/status` 之类被展示成可用却走 daemon。
+        const custom = [...new Set(
+          (botCfg?.customPassthroughCommands ?? [])
+            .map(normalizePassthroughCommand)
+            .filter((c): c is string => !!c),
+        )];
         let cliAdapter;
         try {
           cliAdapter = createCliAdapterSync(cliId, botCfg?.cliPathOverride);
@@ -2297,12 +2697,15 @@ export async function handleCommand(
       }
 
       case '/help': {
-        const botCfg = ds ? getBot(ds.larkAppId).config : getAllBots()[0]?.config;
+        const helpAppId = ds?.larkAppId ?? larkAppId;
+        const botCfg = ds ? getBot(ds.larkAppId).config : (helpAppId ? getBot(helpAppId).config : getAllBots()[0]?.config);
         const cliName = getCliDisplayName(botCfg?.cliId ?? 'claude-code');
+        const passthroughCommands = [...resolvePassthroughCommands(helpAppId)];
         const help = [
           t('help.heading_session', undefined, loc),
           t('help.close', { cliName }, loc),
           t('help.restart', { cliName }, loc),
+          t('help.topic', undefined, loc),
           t('help.cd', { cliName }, loc),
           t('help.repo_list', undefined, loc),
           t('help.repo_n', undefined, loc),
@@ -2311,10 +2714,15 @@ export async function handleCommand(
           t('help.status', undefined, loc),
           t('help.card', undefined, loc),
           t('help.term', undefined, loc),
+          t('help.dashboard', undefined, loc),
+          t('help.insight', undefined, loc),
+          t('help.land', undefined, loc),
+          t('help.subscribe_doc', undefined, loc),
+          t('help.summary', undefined, loc),
           '',
           t('help.heading_passthrough', { cliName }, loc),
-          // 直接从集合渲染，保证文案与 PASSTHROUGH_COMMANDS 不漂移
-          [...PASSTHROUGH_COMMANDS].join(' '),
+          // 展示当前 bot 实际生效的透传集合：固定白名单 + adapter 默认 + 有效自定义项。
+          passthroughCommands.join(' '),
           '',
           t('help.heading_schedule', undefined, loc),
           t('help.schedule_create', undefined, loc),
@@ -2330,9 +2738,26 @@ export async function handleCommand(
           t('help.adopt_pane', undefined, loc),
           t('help.detach', undefined, loc),
           '',
+          t('help.heading_collab', undefined, loc),
+          t('help.introduce', undefined, loc),
+          t('help.relay', undefined, loc),
+          t('help.relay_create', undefined, loc),
+          '',
           t('help.heading_login', undefined, loc),
           t('help.login', undefined, loc),
           t('help.login_status', undefined, loc),
+          t('help.pair', undefined, loc),
+          '',
+          t('help.heading_workflow', undefined, loc),
+          t('help.workflow_run', undefined, loc),
+          t('help.workflow_cancel', undefined, loc),
+          '',
+          t('help.heading_role', undefined, loc),
+          t('help.role_show', undefined, loc),
+          t('help.role_set', undefined, loc),
+          t('help.role_team', undefined, loc),
+          t('help.role_cap', undefined, loc),
+          t('help.role_profile', undefined, loc),
           '',
           t('help.heading_oncall', undefined, loc),
           t('help.oncall_bind', undefined, loc),
@@ -2342,10 +2767,13 @@ export async function handleCommand(
           t('help.heading_grant', undefined, loc),
           t('help.grant', undefined, loc),
           t('help.revoke', undefined, loc),
+          t('help.vc_auth', undefined, loc),
           '',
           t('help.heading_config', undefined, loc),
           t('help.config_get', undefined, loc),
           t('help.config_set', undefined, loc),
+          t('help.skills', undefined, loc),
+          t('help.reply_mode', undefined, loc),
           '',
           t('help.heading_group', undefined, loc),
           t('help.group', undefined, loc),

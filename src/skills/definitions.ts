@@ -8,6 +8,8 @@
  *   - keep frontmatter minimal — just `name` and `description` for discovery
  */
 
+import { ASK_HUMAN_ERROR_CODE, GOAL_ASK_FILE, GOAL_ENV } from '../workflows/v3/contract.js';
+
 export interface SkillDef {
   /** Filesystem-safe name — becomes the directory name under {skillsDir}/ */
   name: string;
@@ -46,11 +48,12 @@ description: 在当前飞书/Lark 话题里创建、管理定时提醒（用 bot
 ### 创建
 
 \`\`\`
-botmux schedule add "<schedule>" "<prompt>" [--name <name>] [--deliver origin|local]
+botmux schedule add "<schedule>" "<prompt>" [--name <name>] [--deliver origin|local] [--new-topic]
 \`\`\`
 
 prompt 是到点时会被执行的内容，就像用户新开一个话题向你发送这段 prompt 一样。
 可选 \`--deliver local\` 表示只记录不推送（适合"每小时检查一次，没事就别打扰我"）。
+可选 \`--new-topic\`（等价 \`--deliver new-topic\`）：每次触发都在同群开一个**全新话题**、起一个独立 CLI 会话，多次执行互不串扰（适合日报这类"每天一篇、各自独立"的任务）。斜杠命令里也可在 prompt 前加"新话题"关键字，如 \`/schedule 每日9:00 新话题 生成日报\`。
 
 ### 查看
 
@@ -221,7 +224,7 @@ JSON 格式，与 \`botmux history\` 的单条消息字段一致，并附带 \`r
 
 const SEND_SKILL = `---
 name: botmux-send
-description: 向飞书话题发送消息。用户在飞书上阅读看不到终端输出，需要用户看到的内容（关键结论、方案、最终结果、进度更新）必须通过 botmux send 发送。支持图文混排（图片穿插在 markdown 正文中）、文本、图片/文件附件、@mention。**当你自主执行任务撞到只有人类才能解除的硬阻碍、无法靠自己继续时（需要授权/凭证、要人拍不可逆决策、缺访问权限、需求歧义自己定不了），回消息时带 \`--attention\` 举手**——既把"我卡在哪、需要你做什么"发给用户，又把本会话标进 dashboard「需要你」列，让人一眼看到哪个任务卡住、为什么卡。
+description: 向飞书话题发送消息。用户在飞书上阅读看不到终端输出，需要用户看到的内容（关键结论、方案、最终结果、进度更新）必须通过 botmux send 发送。支持图文混排（图片穿插在 markdown 正文中）、文本、图片/文件附件、原始 interactive 卡片 JSON、@mention。**当你自主执行任务撞到只有人类才能解除的硬阻碍、无法靠自己继续时（需要授权/凭证、要人拍不可逆决策、缺访问权限、需求歧义自己定不了），回消息时带 \`--attention\` 举手**——既把"我卡在哪、需要你做什么"发给用户，又把本会话标进 dashboard「需要你」列，让人一眼看到哪个任务卡住、为什么卡。
 ---
 
 # botmux-send — 向飞书话题发送消息
@@ -322,6 +325,8 @@ botmux send --content-file $msg
 
 \`--images <path>\` 上传本地图片（可重复）。在 markdown 正文中用占位符 \`![alt](img:N)\` 标记位置（\`N\` 是 0-based 索引，按 \`--images\` 给出的顺序对应）；不写占位符的图片自动追加到消息末尾。
 
+**多图一行（图片组合）**：一个占位符里写多个逗号分隔的索引，就把这几张图排成一行并列显示（自动等宽缩放、保留完整画面不裁剪）——\`![](img:0,1)\` 两张一行，\`![](img:0,1,2)\` 三张一行。每个占位符是一行，想多行就写多个占位符。适合菜单、多图对比这类「一屏看完」的场景，避免单图全宽纵向堆很长。
+
 \`\`\`bash
 # 单图：默认追加到末尾
 botmux send --images /tmp/screenshot.png "截图如上，红框部分是问题所在。"
@@ -348,6 +353,25 @@ EOF
 
 \`\`\`bash
 botmux send --files /tmp/report.pdf "报告已生成，请查收附件。"
+\`\`\`
+
+### 带视频预览
+
+\`--videos <path>\` 发送本地 H.264 MP4 预览消息，可重复；\`--video-covers <path>\` 按顺序提供每个视频的封面图片（当前必须显式提供 cover）。视频会作为飞书/Lark media message 单独发送；正文存在时先发正文卡片，再发视频。
+
+\`\`\`bash
+botmux send --videos /tmp/replay.mp4 --video-covers /tmp/cover.png --no-mention "RRH replay preview"
+\`\`\`
+
+### 原始飞书/Lark 卡片 JSON
+
+\`--card-file <path>\` 或 \`--card-json '<json>'\` 直接发送 interactive card JSON。输入既可以是直接卡片对象（如 \`{"schema":"2.0",...}\`），也可以是 webhook/openapi 形态 \`{"msg_type":"interactive","card":{...}}\` 或 \`{"msg_type":"interactive","content":"{...}"}\`。
+
+安全边界：自定义卡片是**纯展示 + open_url 跳转**——所有会触发回调的交互控件（回调按钮、下拉 select、person 选择、overflow、日期/时间选择、input、表单提交等）都会被拒绝，只保留展示元素（markdown/图片/多列/图表…）与 open_url 按钮。这样外部卡片无法误触 botmux 内部 close/restart/ask/relay/dashboard 等处理器。\`--card-file/--card-json\` 暂不和 \`--images\`/\`--files\`/\`--videos\`/\`--content-file\`/\`--voice\` 混用；素材需要先上传成飞书资源并写入卡片 JSON。
+
+\`\`\`bash
+botmux send --card-file /tmp/card.json --no-mention
+botmux send --card-json '{"schema":"2.0","body":{"direction":"vertical","elements":[{"tag":"markdown","content":"**Done**"}]}}' --mention-back
 \`\`\`
 
 ### @mention 其他机器人协作
@@ -429,6 +453,10 @@ botmux send --top-level --chat-id oc_xxxxxxxxxxxx "📦 自动推送内容..."
 | \`--content-file <path>\` | 从文件读取内容（优先于 stdin/positional） |
 | \`--images <path>\` | 内联图片，可重复多次 |
 | \`--files <path>\` | 附件文件，可重复多次，每个单独发送 |
+| \`--videos <path>\` | 视频预览 MP4，可重复；每个必须有对应 \`--video-covers\` |
+| \`--video-covers <path>\` | 视频封面图片，可重复，按顺序对应 \`--videos\` |
+| \`--card-file <path>\` | 直接发送 interactive card JSON 文件（纯展示 + open_url，交互控件被拒） |
+| \`--card-json <json>\` | 直接发送 interactive card JSON 字符串（纯展示 + open_url，交互控件被拒） |
 | \`--mention <open_id[:name]>\` | @mention，可重复。带 \`:name\` 时文本里的 \`@name\` 会被替换成 \<at\> 标签；只传 open_id 则在消息末尾追加 @。用 \`botmux bots list\` 查 open_id |
 | \`--mention-back\` | @ 回本轮触发消息的发送者（open_id 自动从会话取）。满足 @ 硬门 |
 | \`--no-mention\` | 明确声明本条不 @ 任何人。满足 @ 硬门 |
@@ -542,7 +570,7 @@ description: 根据用户自然语言描述生成 botmux workflow JSON 定义文
 
 # botmux-workflow-create — Workflow 编排助手
 
-把用户口头描述的几步任务翻译成可执行的 workflow JSON。本 skill 只负责设计、生成、校验，不负责启动 run；启动用 \`botmux workflow run <id>\` 或 IM \`/workflow run <id>\`。
+把用户口头描述的几步任务翻译成可执行的 workflow JSON。本 skill 只负责设计、生成、校验，不负责启动 run；启动用 \`botmux workflow run <id>\` 或 IM \`/template run <id>\`。
 
 ## 硬规则
 
@@ -611,10 +639,10 @@ validate 能抓 JSON/schema/graph 错误；但它**不会**检查 bot 是否真�
 \`\`\`bash
 botmux workflow run <workflowId> --param key=value
 # 或在飞书话题里:
-/workflow run <workflowId> key=value
+/template run <workflowId> key=value
 \`\`\`
 
-如果 workflow 定义了 object / array 类型入参，CLI 用 \`--param-json key=<json>\`；IM \`/workflow run\` 暂不支持 object / array 入参。
+如果 workflow 定义了 object / array 类型入参，CLI 用 \`--param-json key=<json>\`；IM \`/template run\` 暂不支持 object / array 入参。
 
 ## Schema 速查
 
@@ -658,7 +686,7 @@ botmux workflow run batch-send --param-json tags='["urgent","cn"]'
 botmux workflow run batch-send --param-json config='{"mode":"safe","limit":3}'
 
 # IM: 只支持 key=value 标量；object / array 暂不支持
-/workflow run weather-city city=上海 days=3 dryRun=false
+/template run weather-city city=上海 days=3 dryRun=false
 \`\`\`
 
 在节点里既可以用 \`{ "$ref": "params.<path>" }\` 整字段替换，也可以在字符串里 \`"\${params.<path>}"\` 内嵌（仅限值是标量时）。嵌套对象用点号路径：\`params.user.email\`。
@@ -1001,29 +1029,94 @@ stdout 为一行 JSON。注意：\`--json\` 覆盖所有结果类型；超时 / 
 - 默认超时 300 秒，可用 \`--timeout <seconds>\` 调整
 `;
 
-const WORKER_BUDGET_SKILL = `---
-name: botmux-worker-budget
-description: 查看或调整 botmux idle worker 自动暂停预算。触发场景：用户提到 OOM、内存占用、live worker 太多、闲置会话暂停、maxLiveWorkers、idleSuspendMs，或要求 agent 修改 worker 预算配置。必须使用 botmux worker-budget 命令，不要手写 ~/.botmux/config.json。
+const GOAL_ASK_SKILL = `---
+name: botmux-goal-ask
+description: v3 goal-mode 节点在真正需要人类判断时使用的文件式 ask 协议。触发场景：你运行在 botmux v3 goal-mode，必须让人做选择或补充自由文本，且无法自行研究或推断。不要调用原生 AskUserQuestion，也不要调用 botmux ask；写 ask.json + ASK_HUMAN failure manifest 后停止。
 ---
 
-# botmux-worker-budget — worker 预算配置
+# botmux-goal-ask — v3 goal-mode 人类判断
 
-当用户要求查看或调整 botmux worker 资源预算时，使用 \`botmux worker-budget\`。不要直接编辑 \`~/.botmux/config.json\`；命令会校验正整数、保留未知配置，并写入 daemon 读取的全局配置。
+你运行在 botmux v3 goal-mode 时，不能打开原生交互问答，也不能调用 \`botmux ask\`。如果且仅如果你遇到**必须由人做判断或补充信息**的问题，使用本文件协议暂停节点。
 
-## 用法
+## 什么时候用
 
-\`\`\`bash
-# 查看自动推导值、当前覆盖值、配置文件路径
-botmux worker-budget status
+- 需要产品 / 业务 / 风险决策，不能通过读取文件、运行命令、搜索资料自行判断
+- 选项已经清楚，可以给出 2-6 个具体选择
+- 需要人补充一段规则、细节、边界说明，不能改写成有限选项
+- 没有人回答前继续执行会改变方向或造成风险
 
-# 覆盖 live worker 上限；idle 阈值可选
-botmux worker-budget set --max-live-workers 12 --idle-minutes 45
+## 什么时候不要用
 
-# 清除覆盖，恢复按 CPU/内存自动推导
-botmux worker-budget unset
+- 登录、鉴权、权限、外部确认弹窗：写普通 retryable failure manifest（如 \`AUTH_REQUIRED\`），不要 ask
+- 你可以自行推断、测试或查证的问题：直接处理，不要打断人
+- workflow 节点审批：外层 humanGate 已经处理，不要套 ask
+- 可以通过有限选项表达的问题：优先用 options，不要滥用自由文本
+
+## 协议
+
+1. 写 ask 文件到当前 attempt 目录。
+
+选择题：
+
+\`\`\`json
+{
+  "question": "一个清晰的问题",
+  "options": ["选项 A", "选项 B"]
+}
 \`\`\`
 
-\`maxLiveWorkers\` 控制多少个 live worker 以内保持常驻；超过预算时 daemon 会优先暂停最久未活跃的 worker。\`idleSuspendMs\` 控制 worker 需要闲置多久才允许被暂停。
+填空题：
+
+\`\`\`json
+{
+  "question": "请补充计费规则的边界说明",
+  "freeText": true
+}
+\`\`\`
+
+路径必须是：
+
+\`\`\`bash
+$${GOAL_ENV.ATTEMPT_DIR}/${GOAL_ASK_FILE}
+\`\`\`
+
+2. 立刻写 failure manifest 到：
+
+\`\`\`bash
+$${GOAL_ENV.MANIFEST_PATH}
+\`\`\`
+
+manifest 的要求：
+
+\`\`\`json
+{
+  "schemaVersion": 1,
+  "status": "fail",
+  "summary": "同 ask.question 的一句话摘要",
+  "files": [],
+  "error": {
+    "code": "${ASK_HUMAN_ERROR_CODE}",
+    "message": "同 ask.question",
+    "retryable": true
+  }
+}
+\`\`\`
+
+3. 写完 manifest 后停止，不要继续执行。
+
+人类选择后，runtime 会重跑该节点，并把答案注入到：
+
+\`\`\`bash
+$${GOAL_ENV.INPUTS_PATH}
+\`\`\`
+
+输入的 \`inputs[]\` 里会有一个条目：
+
+\`\`\`json
+{ "from": "human", "name": "answer", "path": "/absolute/path/to/answer.json", "kind": "json" }
+\`\`\`
+
+读取它的 \`path\`：选择题看 \`selected\`，填空题看 \`text\`，然后继续完成原目标。
 `;
 
 const ORCHESTRATE_SKILL = `---
@@ -1077,7 +1170,7 @@ botmux dispatch --title "<子项目标题>" --bot "<coder_open_id>:名字:coder"
 - coder 写完先 @ reviewer 在本话题 review，过了再标完成。
 
 > repo 预设：\`--repo\` 让子 bot 起会话直接进该目录、免手点「选仓库」卡。注意**跨 owner 的 repo 预设可能受授权限制**——若子 bot 已配 defaultWorkingDir，可省略 \`--repo\`。
-> **OnCall 群可省 \`--repo\`**：群若开了 OnCall 并绑了工作目录（\`/oncall <仓库路径>\` 或 dashboard），所有 dispatch 都不用再传 \`--repo\`——子 bot spawn 时按群查 OnCall 绑定（写在共享 bots.json，跨 bot/跨 daemon 都读得到）自动继承该目录，子话题同理。只有当某子项目要用**和群目录不同的仓库**时才单独传 \`--repo\` 覆盖。
+> **OnCall 省 \`--repo\` 现按 bot 计**：OnCall 绑定是 per-bot 的——只有**目标子 bot 自己**在该群绑了 OnCall（\`@该bot /oncall bind <仓库路径>\`，多个 bot 一起绑用 \`@bot1 @bot2 /oncall bind <路径>\`）或配了 \`defaultWorkingDir\` 时，dispatch 才可省 \`--repo\`。否则子 bot **不会**跨 bot 继承群目录（除非同话题已有 sibling 在跑可继承），dispatch 仍应显式传 \`--repo\`，不然子 bot 会弹「选仓库」卡。
 > 想「先把 bot 拉起待命、稍后再派具体任务」：用 \`--standby\`（只定目录不派简报），之后用 \`botmux dispatch --into <话题root> --bot ... --brief ...\` 激活。
 
 ### 6. 收结果 + 推进
@@ -1099,7 +1192,246 @@ botmux dispatch --title "<子项目标题>" --bot "<coder_open_id>:名字:coder"
 - 失败别硬重试同一招 ≥3 次；上报用户。
 `;
 
+const WORKFLOW_V3_SKILL = `---
+name: botmux-workflow
+description: 把一个「模糊的、一次性的、需要拆成多步的目标」交给系统：先 grill 把需求问清楚 → 自动编排成 DAG 流程 → 跑完。触发场景：用户给一个复合/探索性任务且没指定具体步骤，如"帮我调研X出报告"、"把这事拆成几步自动跑完"、"做个 workflow 处理…"、"帮我把 A/B/C 串起来自动做"；用户显式发 \`/workflow new <目标>\` 或裸 \`/workflow <目标>\` 也会路由到本 skill。区别：跑已存好的固定流程模板用 \`/template run <id>\`（不是本 skill）；设计可复用模板用 botmux-workflow-create；本 skill 是一次性即兴 workflow。简单单步请求/普通问答/改代码不要触发；进入前先跟用户确认一句。
+---
+
+# botmux-workflow — v3 即兴 workflow（grill → 编排 → 跑）
+
+把用户一句模糊的复合目标，通过「拷问澄清 → 自动编排 DAG → 人确认 → 自动执行」一条龙做完。整个过程在当前飞书话题里**一问一答**进行（用 botmux send 跟用户对话）。
+
+用户可以两种方式进入本流程：① 直接用大白话描述模糊复合目标（模型判断触发本 skill）；② 显式发 \`/workflow new <目标>\` 或裸 \`/workflow <目标>\`（daemon 已把它转成触发本 skill 的 prompt，目标在消息里）。
+
+## 何时用 / 不用
+- ✅ 用户有一个**一次性、需要拆成多步**的目标，但没给出具体步骤（"调研三家竞品出对比报告"、"把日志拉下来分析再生成图表"）。
+- ❌ 跑**已存好的固定模板** → 让用户用 \`/template run <id>\`。
+- ❌ **设计可复用模板** → botmux-workflow-create。
+- ❌ 单步请求 / 普通问答 / 改代码 → 别触发，正常回答。
+
+## 0. 先确认（防误触发）
+真正进入 grill 前先发一句确认：
+
+> 我理解你想让我做一整套 workflow：先问你几个问题把需求弄清楚，再自动编排成流程跑完。对吗？
+
+用户确认了再往下。（用户已经很明确要做 workflow——比如通过 \`/workflow new\` 显式发起——时可省略此步，直接开始 grill。）
+
+## 1. 建 run
+\`\`\`bash
+botmux workflow new "<把用户目标浓缩成一句话>"
+\`\`\`
+记下返回的 \`runId\`（和 \`specPath\`）——后面**每个**命令都要带这个 runId。
+
+## 2. Grill：一次只问一个问题
+遵循 grill-me 方法：
+- **一次一个问题**，每个都给出你的**推荐默认答案**（不是开放式"你想怎样"）。
+- 沿决策树走，先父决策再子决策。
+- 能从代码/文件查到的**别问，直接查**。
+- 目标：能为**每个**预想节点凑齐五件套 \`goal / input_needs / expected_outputs / acceptance / risk_gate\`，否则继续问。
+- **逃生阀**：用户随时可说"够了 / 用默认 / 别问了"——立即收尾，用推荐默认填满缺口，把没定的写进该节点 \`unknowns\`。
+- 别把用户问烦：五件套是上限不是下限，能合并的问题合并。
+
+## 3. 写 spec.md
+往第 1 步返回的 \`specPath\` 写文件 = 人读叙事 + **唯一一个** fenced json 块（机器读的 canonical Spec）。
+
+人读部分：\`## 需求\` / \`## 决策树\`（决策点+结论+拒绝的备选）/ \`## 验收标准\` / \`## 非目标\`。
+
+机器读部分（**只放一个** json 代码块，schema 如下）：
+\`\`\`json
+{
+  "schemaVersion": 1,
+  "runId": "<第1步的 runId>",
+  "title": "<一句话标题>",
+  "requirement": "<收敛后的清晰需求>",
+  "acceptance": "<整体验收标准>",
+  "nonGoals": ["<明确不做的>"],
+  "nodes": [
+    {
+      "sketchId": "research",
+      "goal": "调研 X/Y/Z 的定价与功能，写成 facts.md",
+      "input_needs": [],
+      "expected_outputs": ["facts.md"],
+      "acceptance": "每家含定价档+功能矩阵",
+      "risk_gate": false,
+      "unknowns": []
+    },
+    {
+      "sketchId": "report",
+      "goal": "基于调研产物写竞品分析报告 report.md",
+      "input_needs": ["research 阶段产出的竞品事实"],
+      "expected_outputs": ["report.md"],
+      "acceptance": "含结论与建议",
+      "risk_gate": true,
+      "unknowns": []
+    }
+  ]
+}
+\`\`\`
+**字段铁律**：
+- \`input_needs\` 是**自由文本**描述"这步需要什么信息/产物"，**绝不要写成上游 sketchId 列表**——画依赖边是 architect 的活，不是你的。
+- \`risk_gate: true\` = 这步执行期要人工审批（如对外发送）。
+- \`unknowns\` 放没跟用户定死、用了默认的点。
+
+## 4. 校验 spec
+\`\`\`bash
+botmux workflow spec-finalize <runId>
+\`\`\`
+成功 → 下一步。失败（命令打印 problems）→ 按 problems 修 spec.md 的 json 块再跑。**校验不过不能往下走。**
+
+## 5. Gate-1：确认需求
+给用户简明摘要（做哪几步、各自产出、验收、不做什么），问：
+
+> 这是我理解的需求和拆解，对吗？确认我就编排成可执行流程。
+
+用户确认 → \`botmux workflow approve-spec <runId>\`；要改 → 直接改 spec.md 再 \`botmux workflow spec-finalize <runId>\` 重新校验（spec_ready 状态可原地重定稿，不用退回）。
+
+## 6. 编排 DAG
+\`\`\`bash
+botmux workflow architect <runId>
+\`\`\`
+系统自动把 spec 编译成 dag.json 并**由 host 校验**。成功 → 命令打印 \`dagPath\`/\`notesPath\`，进下一步。失败（退回 spec_approved + 打印 problems）→ 多半是 spec 还有问题：\`botmux workflow revise-spec <runId>\` 退回 grilling，按 problems 改 spec.md，再 spec-finalize → approve-spec → architect。（若判断只是 architect 偶发失败、spec 没问题，可直接重跑 architect。）
+
+## 7. Gate-2：确认流程
+读 architect 产出的 dag.json + architect-notes.md（用第 6 步打印的路径），给用户讲清楚流程：有哪些节点、依赖顺序、哪些节点执行期会停下等人批。问：
+
+> 编排好的流程是这样，对吗？确认就开跑。
+
+用户确认 → \`botmux workflow approve-dag <runId>\`，然后 \`botmux workflow start <runId>\` 交 daemon 驱动开跑（**别用 \`botmux v3 run\`**——那是 dev 终端路径，没有飞书审批卡）。daemon 路径下，节点的 \`risk_gate\`（humanGate）执行期会在本话题**弹审批卡**，用户点「通过/拒绝」才继续；daemon 重启也能恢复待审批的卡。要改：需求要改 → \`botmux workflow revise-spec <runId>\`（退回 grilling，原 DAG 作废）重走 grill→spec→architect；需求没变、只是流程不满意 → \`botmux workflow revise-dag <runId>\`（退回 spec_approved）重跑 architect 重编。
+
+## 关键纪律
+- 全程飞书一问一答，用 botmux send 对话。
+- \`runId\` 是贯穿全程的钥匙，每个命令都带对。
+- 三道确认别省：进入前确认 + Gate-1 需求 + Gate-2 流程。
+- 任何 \`botmux workflow\` 命令报错，把人话版原因告诉用户，别闷头重试。
+`;
+
+export const WHITEBOARD_SKILL = `---
+name: botmux-whiteboard
+description: 使用 botmux 本地项目白板读写跨 agent 的项目摘要、关键决策、已验证命令、阻塞和交接信息。触发场景：用户说白板、上下文、项目记忆、让其他 agent 看本地总结、长任务断点、多 agent 协作、handoff、需要沉淀不适合发飞书的大段上下文时。
+---
+
+# botmux-whiteboard — 本地项目白板
+
+白板是可选能力，默认关闭。它用于保存项目级、可持久化的核心摘要知识和本地 handoff 信息；它不是飞书消息的替代，也不是存秘密的地方。
+
+## 先判断是否启用
+
+\`\`\`bash
+botmux whiteboard status
+\`\`\`
+
+如果未启用，不要尝试隐式开启；告诉用户/dashboard 管理员需要先打开白板能力。关闭时 CLI/agent 读写会拒绝。
+
+## 当前白板
+
+\`\`\`bash
+botmux whiteboard current
+botmux whiteboard current --create   # 仅在用户要求或你确实需要沉淀长期上下文时使用
+botmux whiteboard list
+\`\`\`
+
+默认绑定 key 是当前群的 default 白板；不按 bot 或 workingDir 分裂。显式创建的多白板用 id/title 区分。
+
+## 读取
+
+当用户/其他 agent 让你“看白板”、或你需要恢复项目状态时：
+
+\`\`\`bash
+botmux whiteboard read --id <whiteboardId>          # 输出 board.md 纯内容
+botmux whiteboard read --id <whiteboardId> --json   # 输出 { id, updatedAt, content }
+\`\`\`
+
+不要假设白板正文已经在上下文里；prompt 只会给 id 和 CLI 命令说明。
+
+\`--json\` 同时返回内容与该版本的 \`updatedAt\`——更新时用它做并发冲突检测（见下）。
+
+## 写入原则
+
+白板是**当前项目的全局上下文快照**：记录项目目标、组织方式、核心方案、关键进展和下一步。它不是过程日志，也不是零散备忘录——不要把每轮对话/命令流水记上去。
+
+适合写：
+- 项目目标、组织方式（群/白板/协作角色分工、默认白板与多白板关系）
+- 当前采用的核心方案与关键边界（含「不做什么 / 已废弃什么」）
+- 关键进展（已完成、已验证、当前风险/阻塞）
+- 下一步计划
+- 需要其他 agent 接力时的当前状态说明
+
+不要写：密钥、token、个人隐私、未授权外部信息、大段无用日志、单轮过程流水。
+
+每次 update 都先 read 旧白板，融合新信息后整体重写为一份完整的当前状态，而不是只追加本轮局部信息——白板永远是「当前快照」，不是累加日志。默认用中文撰写，除非用户明确要求其他语言；代码标识、命令、错误信息可保留原文。
+
+### 并发冲突检测（CAS）
+
+白板是整个群共享的单一快照，多个 agent 可能同时读写。为避免后写静默覆盖先写、丢掉其它 agent 的更新，更新时回传 read 到的版本号做 compare-and-set：
+
+\`\`\`bash
+# 1) 读取当前内容 + 版本号
+botmux whiteboard read --id <whiteboardId> --json
+# → { "id": "wb_...", "updatedAt": "2026-06-22T01:23:45.000Z", "content": "# 当前状态\\n..." }
+
+# 2) 融合后整体重写，用 --expected-updated-at 回传刚才读到的 updatedAt
+botmux whiteboard update --id <whiteboardId> --expected-updated-at 2026-06-22T01:23:45.000Z <<'EOF'
+# 当前状态
+...
+EOF
+\`\`\`
+
+- 若期间没有其它 agent 改过白板，写入成功，返回新的 board（含新 updatedAt）。
+- 若报 \`whiteboard_cas_mismatch\`（exit 2），说明有人改过——重新 \`read --json\` 拿最新内容与 updatedAt，再次融合重写，不要直接覆盖。
+- 不传 \`--expected-updated-at\` 时退化为直接覆盖（向后兼容），但推荐每次 update 都带上以获得冲突保护。
+
+更新当前状态用 update（覆盖 board.md，保持它是最新全局状态）。建议沿用以下固定结构：
+
+\`\`\`bash
+botmux whiteboard update --id <whiteboardId> <<'EOF'
+# 当前状态
+
+## 项目目标
+
+- ...
+
+## 组织方式
+
+- 群/白板/协作角色如何分工
+- 当前默认白板/多白板关系
+
+## 核心方案
+
+- 当前采用的设计与关键边界
+- 不做什么 / 已废弃什么
+
+## 关键进展
+
+- 已完成
+- 已验证
+- 当前风险/阻塞
+
+## 下一步
+
+- ...
+EOF
+\`\`\`
+
+\`write --yes\` 是人工强制覆盖的兼容命令；agent 默认使用 \`update\`。
+
+## 飞书提示
+
+白板减少飞书噪音，但不能让人完全不可见：
+- 首次创建白板，或首次更新关键状态时，用 \`botmux send\` 发一句短提示：\`已建立/更新 whiteboard:<id>，后续关键状态会维护在那里。\`
+- 小更新不要每次通知。
+- 需要其他 agent 接力时，在飞书 @ 对方并让它读 \`whiteboard:<id>\`；不要复制大段白板内容。
+- 用户可见结论、需要确认的决策、最终结果仍必须 \`botmux send\`。
+`;
+
 export const ASK_SKILL_NAME = 'botmux-ask';
+
+/** Conditionally-installed skill (like {@link ASK_SKILL_NAME}): kept OUT of
+ *  {@link BUILTIN_SKILLS} so it isn't written unconditionally. The whiteboard
+ *  feature is off by default, so its skill is only materialised when the
+ *  whiteboard is enabled — see `ensureWhiteboardSkill` + the per-spawn call in
+ *  worker-pool's `ensureCliSkills`. Disabled → the skill dir is removed so the
+ *  agent never sees a skill for a turned-off capability. */
+export const WHITEBOARD_SKILL_NAME = 'botmux-whiteboard';
 
 export const BUILTIN_SKILLS: SkillDef[] = [
   { name: 'botmux-schedule', content: SCHEDULE_SKILL },
@@ -1109,7 +1441,8 @@ export const BUILTIN_SKILLS: SkillDef[] = [
   { name: 'botmux-bots', content: BOTS_SKILL },
   { name: 'botmux-handoff', content: HANDOFF_SKILL },
   { name: 'botmux-workflow-create', content: WORKFLOW_CREATE_SKILL },
-  { name: 'botmux-worker-budget', content: WORKER_BUDGET_SKILL },
+  { name: 'botmux-workflow', content: WORKFLOW_V3_SKILL },
+  { name: 'botmux-goal-ask', content: GOAL_ASK_SKILL },
   { name: 'botmux-orchestrate', content: ORCHESTRATE_SKILL },
 ];
 
@@ -1121,4 +1454,8 @@ export const RETIRED_SKILL_NAMES: string[] = [
   // Folded into botmux-send as the `--attention` flag. Installer prunes the old
   // standalone skill dir.
   'botmux-needs-help',
+  // Retired in favour of a per-bot "max live sessions" dashboard field
+  // (Groups & Bots → bot card). The CLI subcommand was removed too, so the
+  // skill has nothing to drive — prune it from every CLI's skills dir on upgrade.
+  'botmux-worker-budget',
 ];

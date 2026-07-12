@@ -235,4 +235,111 @@ describe('default-oncall store persistence', () => {
     expect(chatIds).toEqual(ids.slice().sort());
     expect((persisted.defaultOncallAutoboundChats ?? []).slice().sort()).toEqual(ids.slice().sort());
   });
+
+  // ── setWorkingDirMode: dashboard 三态互斥写盘 (PR #311 Codex review) ──────────
+  it('setWorkingDirMode oncall enables defaultOncall AND clears defaultWorkingDir in one write', async () => {
+    writeConfig({ defaultWorkingDir: '/prev-default' }); // start in "default" mode
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    vi.setSystemTime(30_000);
+    const r = await store.setWorkingDirMode('app_default', 'oncall', '/repos/oncall');
+
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.defaultOncall).toEqual({ enabled: true, workingDir: '/repos/oncall', since: 30_000 });
+      expect(r.defaultWorkingDir).toBeNull();
+    }
+    const persisted = readConfig();
+    expect(persisted.defaultOncall).toEqual({ enabled: true, workingDir: '/repos/oncall', since: 30_000 });
+    expect(persisted.defaultWorkingDir).toBeUndefined(); // cleared — never enabled-oncall + defaultWorkingDir together
+    const cfg = registry.getBot('app_default').config;
+    expect(cfg.defaultOncall?.enabled).toBe(true);
+    expect(cfg.defaultWorkingDir).toBeUndefined();
+  });
+
+  it('setWorkingDirMode default sets defaultWorkingDir AND disables defaultOncall (keeps prior oncall dir)', async () => {
+    writeConfig({ defaultOncall: { enabled: true, workingDir: '/repos/oncall', since: 5_000 } }); // start oncall
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const r = await store.setWorkingDirMode('app_default', 'default', '/repos/dwd');
+
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.defaultWorkingDir).toBe('/repos/dwd');
+      expect(r.defaultOncall.enabled).toBe(false);
+      expect(r.defaultOncall.workingDir).toBe('/repos/oncall'); // prior dir kept for round-trip
+    }
+    const persisted = readConfig();
+    expect(persisted.defaultWorkingDir).toBe('/repos/dwd');
+    expect(persisted.defaultOncall.enabled).toBe(false); // disabled — the active state is mutually exclusive
+  });
+
+  it('setWorkingDirMode off clears defaultWorkingDir AND disables defaultOncall (cleans up a both-set state)', async () => {
+    // Seed the very inconsistent state the race could once produce: enabled
+    // defaultOncall + defaultWorkingDir both present. `off` must clean both.
+    writeConfig({
+      defaultWorkingDir: '/repos/dwd',
+      defaultOncall: { enabled: true, workingDir: '/repos/oncall', since: 5_000 },
+    });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const r = await store.setWorkingDirMode('app_default', 'off', '');
+
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.defaultWorkingDir).toBeNull();
+      expect(r.defaultOncall.enabled).toBe(false);
+    }
+    const persisted = readConfig();
+    expect(persisted.defaultWorkingDir).toBeUndefined();
+    expect(persisted.defaultOncall.enabled).toBe(false);
+  });
+
+  // ── setWorkingDirMode: 「仅默认目录」+ 自动创建 worktree 开关 ─────────────────────
+  it('setWorkingDirMode default with autoWorktree persists defaultWorkingDirAutoWorktree + syncs in-memory', async () => {
+    writeConfig({});
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const r = await store.setWorkingDirMode('app_default', 'default', '/repos/dwd', true);
+
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.defaultWorkingDir).toBe('/repos/dwd');
+      expect(r.defaultWorkingDirAutoWorktree).toBe(true);
+    }
+    expect(readConfig().defaultWorkingDirAutoWorktree).toBe(true);
+    expect(registry.getBot('app_default').config.defaultWorkingDirAutoWorktree).toBe(true);
+  });
+
+  it('setWorkingDirMode default with autoWorktree=false does NOT persist the flag', async () => {
+    writeConfig({ defaultWorkingDir: '/repos/dwd', defaultWorkingDirAutoWorktree: true }); // prior on
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    const r = await store.setWorkingDirMode('app_default', 'default', '/repos/dwd', false);
+
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.defaultWorkingDirAutoWorktree).toBe(false);
+    expect(readConfig().defaultWorkingDirAutoWorktree).toBeUndefined(); // cleared, keeps bots.json clean
+    expect(registry.getBot('app_default').config.defaultWorkingDirAutoWorktree).toBeUndefined();
+  });
+
+  it('setWorkingDirMode force-clears autoWorktree outside default mode (oncall / off)', async () => {
+    writeConfig({ defaultWorkingDir: '/repos/dwd', defaultWorkingDirAutoWorktree: true });
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+
+    // Even if a stale/forged autoWorktree=true rides in with a non-default mode,
+    // it must be dropped — the toggle is meaningless without defaultWorkingDir.
+    const r = await store.setWorkingDirMode('app_default', 'oncall', '/repos/oncall', true);
+
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.defaultWorkingDirAutoWorktree).toBe(false);
+    expect(readConfig().defaultWorkingDirAutoWorktree).toBeUndefined();
+    expect(registry.getBot('app_default').config.defaultWorkingDirAutoWorktree).toBeUndefined();
+  });
 });

@@ -25,7 +25,7 @@ import { addMembership, listMemberships, removeMembership } from '../services/fe
 import type { FederatedBot } from '../services/federation-store.js';
 import { listFederatedDeployments } from '../services/federation-store.js';
 import { ensureDefaultTeam, DEFAULT_TEAM_ID, listTeams, createTeam, deleteTeam, getTeam } from '../services/team-store.js';
-import { listTeamGroups } from '../services/team-groups-store.js';
+import { listTeamGroups, recordTeamGroup } from '../services/team-groups-store.js';
 import { createInvite, deleteInvitesForTeam } from '../services/invite-store.js';
 import { removeTeamFederation, removeDeployment } from '../services/federation-store.js';
 import { loadBotConfigs, registerBot, getBot, type BotConfig } from '../bot-registry.js';
@@ -44,6 +44,9 @@ export interface OwnerCandidate { unionId: string; name: string }
  *  without network. */
 interface OwnerResolveDeps {
   configs?: () => BotConfig[];
+  /** Auth-only callers only need union_id membership and should not pay a
+   *  best-effort contact lookup just to decorate direct `on_` candidates. */
+  skipNames?: boolean;
   /** Ensure a usable Lark client exists for cfg. The DASHBOARD process has no bot
    *  registry (it proxies to daemons), so getBotClient() would throw — register
    *  the cfg on demand (it carries the app secret from bots.json). */
@@ -69,6 +72,7 @@ export async function resolveOwnerCandidatesFromAllowedUsers(d: OwnerResolveDeps
   const ensureClient = d.ensureClient ?? ((cfg: BotConfig) => { try { getBot(cfg.larkAppId); } catch { registerBot(cfg); } });
   const resolveAllowed = d.resolveAllowed ?? (async (id, a) => (await resolveAllowedUsersWithMap(id, a)).resolved);
   const resolveUnion = d.resolveUnion ?? resolveUserUnionId;
+  const skipNames = d.skipNames === true;
   let configs: BotConfig[] = [];
   try { configs = loadConfigs(); } catch { return []; }
   const byUnion = new Map<string, OwnerCandidate>();
@@ -80,13 +84,15 @@ export async function resolveOwnerCandidatesFromAllowedUsers(d: OwnerResolveDeps
     for (const v of allowed) {
       if (!v.startsWith('on_') || byUnion.has(v)) continue;
       let name = '';
-      try {
-        ensureClient(cfg);
-        const res = await (getBot(cfg.larkAppId).client as any).contact.v3.user.get({
-          path: { user_id: v }, params: { user_id_type: 'union_id' },
-        });
-        if (res.code === 0) name = res.data?.user?.name ?? '';
-      } catch { /* best-effort */ }
+      if (!skipNames) {
+        try {
+          ensureClient(cfg);
+          const res = await (getBot(cfg.larkAppId).client as any).contact.v3.user.get({
+            path: { user_id: v }, params: { user_id_type: 'union_id' },
+          });
+          if (res.code === 0) name = res.data?.user?.name ?? '';
+        } catch { /* best-effort */ }
+      }
       byUnion.set(v, { unionId: v, name });
     }
 
@@ -110,7 +116,8 @@ export async function resolveOwnerCandidatesFromAllowedUsers(d: OwnerResolveDeps
   return [...byUnion.values()];
 }
 
-const MAX_ROLE_BYTES = 4 * 1024;
+// Keep in sync with MAX_ROLE_BYTES in core/role-resolver.ts.
+const MAX_ROLE_BYTES = 32 * 1024;
 /** Team-level role file at {dataDir}/team-roles/{larkAppId}.md (matches role-resolver). */
 function teamRolePath(dataDir: string, larkAppId: string): string {
   return join(dataDir, 'team-roles', `${larkAppId}.md`);
@@ -119,7 +126,12 @@ function writeTeamRole(dataDir: string, larkAppId: string, content: string): voi
   const fp = teamRolePath(dataDir, larkAppId);
   mkdirSync(dirname(fp), { recursive: true });
   let out = content.trim();
-  while (Buffer.byteLength(out, 'utf-8') > MAX_ROLE_BYTES) out = out.slice(0, -1);
+  const buf = Buffer.from(out, 'utf-8');
+  if (buf.length > MAX_ROLE_BYTES) {
+    let end = MAX_ROLE_BYTES;
+    while (end > 0 && (buf[end] & 0xc0) === 0x80) end--; // don't split a codepoint
+    out = buf.subarray(0, end).toString('utf-8');
+  }
   atomicWriteFileSync(fp, out);
 }
 
@@ -197,11 +209,17 @@ export async function syncAllMemberships(
         body: JSON.stringify({ syncToken: m.syncToken, bots, ownerUnionId: me.ownerUnionId, ownerName: me.ownerName, name: me.name }),
       });
       if (r.ok) synced++; else failed++;
-      if (r.ok && sessionsProvider) {
+      if (r.ok) {
         try {
           const j = await r.json().catch(() => ({} as any));
           const groupChatIds: unknown[] = Array.isArray(j?.groupChatIds) ? j.groupChatIds : [];
-          if (groupChatIds.length) {
+          // Mirror this team's 拉群 groups onto THIS (member) deployment so its
+          // auth gate sees the same trust boundary as the hub — a teammate bot
+          // talking in one of these groups is then learned + trusted locally
+          // (see [[team-bots-store]] / isTeamGroupChat). Recorded regardless of
+          // sessionsProvider; the session-report below is the separate concern.
+          for (const cid of groupChatIds) recordTeamGroup(dataDir, m.teamId, String(cid));
+          if (groupChatIds.length && sessionsProvider) {
             const teamChats = new Set(groupChatIds.map(String));
             const sessions = sessionsProvider()
               .filter(s => teamChats.has(String(s.chatId)))
@@ -235,6 +253,43 @@ export async function syncAllMemberships(
     } catch { failed++; }
   }
   return { synced, failed };
+}
+
+/** Persist a resolved owner as THIS deployment's identity, claim its unassigned
+ *  bots (no-steal: only bots without a manual owner), then push the new identity
+ *  to every joined hub. Shared verbatim by the interactive bind paths (/pair
+ *  consume, dashboard auto-bind) and the headless startup auto-bind, so the three
+ *  never drift apart. */
+export async function bindDeploymentOwnerAndClaim(
+  dataDir: string,
+  owner: { unionId?: string; name?: string },
+  opts: { fetcher?: Fetcher; live?: LiveBot[] } = {},
+): Promise<{ synced: number; failed: number }> {
+  setDeploymentOwner(dataDir, owner);
+  for (const b of buildTeamRoster(dataDir, undefined, undefined, opts.live).bots) {
+    setBotOwner(dataDir, b.larkAppId, { unionId: owner.unionId, name: owner.name }, { override: false });
+  }
+  return syncAllMemberships(dataDir, opts.fetcher ?? fetch, opts.live).catch(() => ({ synced: 0, failed: 0 }));
+}
+
+/** Headless single-candidate auto-bind, for a standalone (non-team) deployment so
+ *  the owner identity gets set WITHOUT a manual dashboard click — the left-rail
+ *  avatar then shows, 拉群 can pull the operator in, and bots are claimed. Resolves
+ *  the owner from the bots' OWN allowedUsers (no /pair, immune to the dataDir-split
+ *  that /pair has). Only acts when there is exactly ONE candidate (unambiguous); a
+ *  multi-person deployment still needs the dashboard picker. Idempotent: a no-op
+ *  once bound (cheap local read, no network). */
+export async function autoBindOwnerIfUnambiguous(
+  dataDir: string,
+  opts: { fetcher?: Fetcher; live?: LiveBot[]; ownerCandidates?: () => Promise<OwnerCandidate[]> } = {},
+): Promise<{ status: 'already_bound' | 'bound' | 'need_choice' | 'no_candidates'; owner?: OwnerCandidate; candidates?: OwnerCandidate[] }> {
+  if (getDeploymentIdentity(dataDir).ownerUnionId) return { status: 'already_bound' };
+  const candidates = await (opts.ownerCandidates ?? resolveOwnerCandidatesFromAllowedUsers)();
+  if (candidates.length === 0) return { status: 'no_candidates' };
+  if (candidates.length > 1) return { status: 'need_choice', candidates };
+  const owner = candidates[0];
+  await bindDeploymentOwnerAndClaim(dataDir, owner, opts);
+  return { status: 'bound', owner };
 }
 
 export interface FederationSpokeDeps {
@@ -362,15 +417,10 @@ export async function handleFederationSpokeApi(
     const c = consumePairing(dataDir, String(body?.pairingId ?? ''), String(body?.browserToken ?? ''));
     if (!c.ok) { jsonRes(res, 409, { ok: false, error: c.reason }); return true; }
     const owner = { unionId: c.claimedBy.unionId, name: c.claimedBy.name };
-    setDeploymentOwner(dataDir, owner);
-    // Own THIS deployment's bots (no-steal: only unassigned; keep manual owners).
-    for (const b of buildTeamRoster(dataDir, undefined, undefined, live).bots) {
-      setBotOwner(dataDir, b.larkAppId, { unionId: owner.unionId, name: owner.name }, { override: false });
-    }
-    // Push the new owner identity to every joined hub NOW (best-effort) so a 拉群
-    // immediately after binding can derive the operator — don't wait for the
-    // 2-min periodic sync, otherwise #3 (operator not invited) reproduces.
-    const sync = await syncAllMemberships(dataDir, fetcher, live).catch(() => ({ synced: 0, failed: 0 }));
+    // Bind + claim bots + push to hubs NOW (best-effort) so a 拉群 immediately after
+    // binding can derive the operator — don't wait for the 2-min periodic sync,
+    // otherwise #3 (operator not invited) reproduces.
+    const sync = await bindDeploymentOwnerAndClaim(dataDir, owner, { fetcher, live });
     jsonRes(res, 200, { ok: true, owner, hubsSynced: sync.synced, hubsFailed: sync.failed });
     return true;
   }
@@ -388,11 +438,7 @@ export async function handleFederationSpokeApi(
     const chosen = want ? candidates.find(c => c.unionId === want) : (candidates.length === 1 ? candidates[0] : undefined);
     if (!chosen) { jsonRes(res, 200, { ok: true, needChoice: true, candidates }); return true; }
     const owner = { unionId: chosen.unionId, name: chosen.name };
-    setDeploymentOwner(dataDir, owner);
-    for (const b of buildTeamRoster(dataDir, undefined, undefined, live).bots) {
-      setBotOwner(dataDir, b.larkAppId, { unionId: owner.unionId, name: owner.name }, { override: false });
-    }
-    const sync = await syncAllMemberships(dataDir, fetcher, live).catch(() => ({ synced: 0, failed: 0 }));
+    const sync = await bindDeploymentOwnerAndClaim(dataDir, owner, { fetcher, live });
     jsonRes(res, 200, { ok: true, owner, hubsSynced: sync.synced, hubsFailed: sync.failed });
     return true;
   }

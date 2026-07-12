@@ -1,4 +1,6 @@
 import { config } from '../config.js';
+import { platformMachineBaseUrl, publicReverseProxyBaseUrl } from '../platform/binding.js';
+import { isRemoteAccessEnabled } from '../global-config.js';
 
 /**
  * Builds the public URL for a session's web terminal. When the per-daemon
@@ -63,6 +65,28 @@ export function resetTerminalProxy(): void {
 }
 
 export function buildTerminalUrl(ds: TerminalUrlSession, opts: { write?: boolean } = {}): string {
+  // When 远程访问 is enabled AND this daemon is bound to the central platform AND
+  // the local terminal proxy is up, route terminal links through the machine
+  // subdomain (`https://m-<machineId>.<platformHost>/s/<sessionId>`). The platform
+  // reverse-proxies that subdomain to this daemon's dashboard, which in turn
+  // proxies `/s/*` to the local terminal proxy — so terminals are reachable
+  // centrally with no `:port`. Write access there is gated by the platform login
+  // (not a URL token), so we deliberately omit `?token=`. When 远程访问 is off the
+  // platform base is null and we fall through — first to a self-hosted reverse
+  // proxy base (`BOTMUX_PUBLIC_URL`, same front-door `/s/<id>` form but token-
+  // bearing since there's no platform SSO), then to the local proxy/worker port.
+  if (proxyReady) {
+    const platformBase = isRemoteAccessEnabled() ? platformMachineBaseUrl() : null;
+    if (platformBase) return `${platformBase}/s/${ds.session.sessionId}`;
+    // 自建反代（BOTMUX_PUBLIC_URL）：走 dashboard 前门 `/s/<id>`，无 per-bot 端口、
+    // 对所有 bot 通。这里没有平台 SSO 兜底，故写链接必须像本地分支一样保留 token，
+    // 否则终端会裸暴露在对外域名上。
+    const publicBase = publicReverseProxyBaseUrl();
+    if (publicBase) {
+      const url = `${publicBase}/s/${ds.session.sessionId}`;
+      return opts.write && ds.workerToken ? `${url}?token=${ds.workerToken}` : url;
+    }
+  }
   const base = proxyReady
     ? `http://${config.web.externalHost}:${getTerminalAdvertisedPort()}/s/${ds.session.sessionId}`
     : `http://${config.web.externalHost}:${ds.workerPort ?? ds.session.webPort}`;

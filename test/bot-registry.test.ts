@@ -141,6 +141,163 @@ describe('parseBotConfigsFromText — brand', () => {
     ]));
     expect(cfg.brand).toBeUndefined();
   });
+
+  it('keeps a positive-integer maxLiveWorkers cap', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', maxLiveWorkers: 8 },
+    ]));
+    expect(cfg.maxLiveWorkers).toBe(8);
+  });
+
+  it('leaves maxLiveWorkers undefined (= unlimited) when unset', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's' },
+    ]));
+    expect(cfg.maxLiveWorkers).toBeUndefined();
+  });
+
+  it('drops ≤0 / fractional / non-numeric maxLiveWorkers to undefined', () => {
+    for (const bad of [0, -2, 1.5, '4', null] as const) {
+      const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+        { larkAppId: 'a', larkAppSecret: 's', maxLiveWorkers: bad },
+      ]));
+      expect(cfg.maxLiveWorkers).toBeUndefined();
+    }
+  });
+
+  it('keeps a trimmed displayName and drops blank/non-string values', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', displayName: '  小助手  ' },
+    ]));
+    expect(cfg.displayName).toBe('小助手');
+    for (const bad of [undefined, '', '   ', 42, null] as const) {
+      const [c] = mod.parseBotConfigsFromText(JSON.stringify([
+        { larkAppId: 'a', larkAppSecret: 's', displayName: bad },
+      ]));
+      expect(c.displayName).toBeUndefined();
+    }
+  });
+
+  it('effectiveBotDisplayName prefers displayName > probed botName > larkAppId', () => {
+    const state = mod.registerBot({ larkAppId: 'app_x', larkAppSecret: 's', cliId: 'claude-code' } as any);
+    expect(mod.effectiveBotDisplayName(state)).toBe('app_x');
+    state.botName = 'Claude';
+    expect(mod.effectiveBotDisplayName(state)).toBe('Claude');
+    state.config.displayName = '小助手';
+    expect(mod.effectiveBotDisplayName(state)).toBe('小助手');
+  });
+
+  it('normalizes startupCommands (adds leading /, keeps args, dedupes)', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'a', larkAppSecret: 's', startupCommands: ['effort ultracode', '/model opus', '/effort ultracode', '', 7] },
+    ]));
+    expect(cfg.startupCommands).toEqual(['/effort ultracode', '/model opus']);
+  });
+
+  it('leaves startupCommands undefined when unset / empty / non-array', () => {
+    for (const val of [undefined, [], '/effort ultracode', ['', '   ']] as const) {
+      const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+        { larkAppId: 'a', larkAppSecret: 's', startupCommands: val },
+      ]));
+      expect(cfg.startupCommands).toBeUndefined();
+    }
+  });
+
+  it('normalizes vcMeetingAgent.realtimeVoice without enabling it by default', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      {
+        larkAppId: 'a',
+        larkAppSecret: 's',
+        vcMeetingAgent: {
+          enabled: true,
+          realtimeVoice: {
+            enabled: true,
+            sampleRate: 24000,
+            channels: 1,
+            frameMs: 20,
+            testSpeakOnStartText: '测试语音',
+          },
+        },
+      },
+    ]));
+    expect(cfg.vcMeetingAgent?.realtimeVoice).toEqual({
+      enabled: true,
+      sampleRate: 24000,
+      channels: 1,
+      frameMs: 20,
+      testSpeakOnStartText: '测试语音',
+    });
+
+    const [defaultCfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'b', larkAppSecret: 's', vcMeetingAgent: { enabled: true } },
+    ]));
+    expect(defaultCfg.vcMeetingAgent?.realtimeVoice).toBeUndefined();
+  });
+
+  it('normalizes vcMeetingAgent.meetingConsumer from bots.json', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      {
+        larkAppId: 'a',
+        larkAppSecret: 's',
+        vcMeetingAgent: {
+          enabled: true,
+          meetingConsumer: {
+            enabled: true,
+            defaultMode: 'agent',
+            defaultAgent: 'cli_agent_default',
+            selectionTimeoutMs: 20_000,
+            injectIntervalMs: 60_000,
+            minBatchChars: 500,
+            minBatchItems: 10,
+            maxInjectIntervalMs: 180_000,
+            agentCandidates: [
+              { larkAppId: 'cli_agent_default', label: 'Claude' },
+              'cli_agent_codex',
+              { appId: 'cli_agent_default', label: 'Duplicate' },
+              { larkAppId: '   ' },
+              42,
+            ],
+          },
+        },
+      },
+    ]));
+    expect(cfg.vcMeetingAgent?.meetingConsumer).toEqual({
+      enabled: true,
+      defaultMode: 'agent',
+      defaultAgentAppId: 'cli_agent_default',
+      selectionTimeoutMs: 20_000,
+      injectIntervalMs: 60_000,
+      minBatchChars: 500,
+      minBatchItems: 10,
+      maxInjectIntervalMs: 180_000,
+      agentCandidates: [
+        { larkAppId: 'cli_agent_default', label: 'Claude' },
+        { larkAppId: 'cli_agent_codex' },
+      ],
+    });
+  });
+
+  it('keeps meetingConsumer disabled/listenOnly configuration explicit', () => {
+    const [cfg] = mod.parseBotConfigsFromText(JSON.stringify([
+      {
+        larkAppId: 'a',
+        larkAppSecret: 's',
+        vcMeetingAgent: {
+          enabled: true,
+          meetingConsumer: {
+            enabled: false,
+            defaultMode: 'listenOnly',
+            defaultAgentAppId: '',
+            agentCandidates: [],
+          },
+        },
+      },
+    ]));
+    expect(cfg.vcMeetingAgent?.meetingConsumer).toEqual({
+      enabled: false,
+      defaultMode: 'listenOnly',
+    });
+  });
 });
 
 // ─── getBot / getBotClient ────────────────────────────────────────────────
@@ -395,6 +552,10 @@ describe('loadBotConfigs', () => {
       cliId: 'gemini',
       cliPathOverride: '/usr/local/bin/gemini',
       disableCliBypass: true,
+      sandbox: true,
+      sandboxHidePaths: ['~/.ssh', '', 42, '/etc/secret'],
+      sandboxReadonlyPaths: ['/srv/source-a-readonly', '  /srv/source-b-readonly  ', null],
+      sandboxNetwork: false,
       backendType: 'tmux',
       workingDir: '/home/user/project',
       allowedUsers: ['alice', 'bob'],
@@ -408,6 +569,10 @@ describe('loadBotConfigs', () => {
     expect(c.cliId).toBe('gemini');
     expect(c.cliPathOverride).toBe('/usr/local/bin/gemini');
     expect(c.disableCliBypass).toBe(true);
+    expect(c.sandbox).toBe(true);
+    expect(c.sandboxHidePaths).toEqual(['~/.ssh', '/etc/secret']);
+    expect(c.sandboxReadonlyPaths).toEqual(['/srv/source-a-readonly', '/srv/source-b-readonly']);
+    expect(c.sandboxNetwork).toBe(false);
     expect(c.backendType).toBe('tmux');
     expect(c.workingDir).toBe('/home/user/project');
     expect(c.allowedUsers).toEqual(['alice', 'bob']);

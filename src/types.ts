@@ -26,6 +26,16 @@ export interface Session {
   kanbanColumn?: string;
   /** 看板列内手动排序位置（拖拽时取相邻卡片中点，允许小数）。 */
   kanbanPosition?: number;
+  /** Dashboard 会话锁定：锁定后自动清理空闲会话时跳过；手动关闭仍允许。 */
+  locked?: boolean;
+  /** Dashboard「创建会话」入待办池：会话已建（群已拉、bot 已邀请）但 CLI 还没起，
+   *  内容暂存在 queuedPrompt 里，停在看板「待办池」列。被激活（拖到进行中 / 点
+   *  「开始」/ 群里来第一条消息）时才 forkWorker 把 queuedPrompt 当首轮发给 CLI。
+   *  与 pendingRepo（等选 repo）不同——queued 会持久化，daemon 重启后仍是停起态。*/
+  queued?: boolean;
+  /** queued 会话被激活时要作为首轮发给 CLI 的原始内容（用户在弹框里写的任务）。
+   *  仅 queued===true 时有意义；激活后清空。持久化以扛 daemon 重启。 */
+  queuedPrompt?: string;
   createdAt: string;
   /** Last user/bot/scheduler input that was routed into this session. */
   lastMessageAt?: string;
@@ -35,6 +45,10 @@ export interface Session {
   webPort?: number;
   larkAppId?: string;
   ownerOpenId?: string;       // topic creator's open_id — for @mention in replies
+  /** Best-effort human-readable title for direct/p2p chats. Lark chat APIs
+   *  often return an empty chat name for p2p, so dashboard rows carry the
+   *  initiating user's display name here when we can resolve it. */
+  chatDisplayName?: string;
   /** open_id of whoever created this session (the first sender), app-scoped to
    *  this bot. UNLIKE ownerOpenId, this is set even for bot-started (foreign-bot)
    *  sessions and is NEVER overwritten by later activity — so it stably points at
@@ -73,16 +87,18 @@ export interface Session {
    * topic target from being confused with a later group-top-level turn.
    */
   currentReplyTarget?: { rootMessageId: string; turnId: string; updatedAt: string };
+  /**
+   * 文档评论入口（/subscribe-lark-doc）：当本会话「当前这一轮」由飞书文档评论
+   * 触发时，`botmux send` 的用户可见回复要回到该文档评论（而非飞书）。因 botmux
+   * send 跑在独立 CLI 子进程、只能从磁盘读会话态，故把当前轮的回评论落点持久化
+   * 在这里。每开新轮重置（beginNewTurn 清空；handleDocComment 设值）。
+   */
+  currentDocCommentTarget?: { fileToken: string; fileType: string; commentId: string; replyToName?: string; replyToOpenId?: string; turnId: string };
   /** open_id of the quote-target message's sender — used by --mention-back. */
   quoteTargetSenderOpenId?: string;
   /** Whether the quote-target sender is a bot (vs a human) — drives the
    *  @ hard-gate's context-aware error text. */
   quoteTargetSenderIsBot?: boolean;
-  /** Pending placeholder card used when streaming cards are disabled. The first
-   *  botmux send for the turn PATCHes this card instead of posting a new one. */
-  pendingResponseCardId?: string;
-  pendingResponseCardState?: 'open' | 'patched';
-  lastPatchedResponseCardId?: string;
   /** Persisted streaming-card state — allows the existing card to be PATCHed
    *  (rather than a fresh POST) after daemon restart. */
   streamCardId?: string;
@@ -97,10 +113,50 @@ export interface Session {
   usageLimit?: CliUsageLimitState;
   lastUserPrompt?: string;
   lastCliInput?: string;
+  /** Default local project whiteboard bound to this session when the optional whiteboard feature is enabled. */
+  whiteboardId?: string;
   /** CLI-native resume id when it differs from botmux's sessionId (for example Codex thread id). */
   cliSessionId?: string;
-  /** CLI used to spawn this session — stamped on every save so closed sessions retain it. */
+  /**
+   * Set true when the idle-worker sweeper suspends this session over the per-bot
+   * live cap: the worker AND the backing tmux/herdr/zellij session (+ CLI) were
+   * intentionally killed to reclaim memory, but the session stays `active` and
+   * cold-resumes from its on-disk transcript on the next message. Distinguishes
+   * this deliberate state from a real zombie (pane gone while the server runs):
+   * `restoreActiveSessions` must NOT close a suspended session whose backing
+   * session probes 'missing'. Cleared once a live worker is re-established.
+   */
+  suspendedColdResume?: boolean;
+  /** CLI used to spawn this session, frozen at creation so bot-level CLI edits only affect new sessions. */
   cliId?: import('./adapters/cli/types.js').CliId;
+  /** Optional CLI binary override frozen with `cliId`; used when no wrapper launcher is set. */
+  cliPathOverride?: string;
+  /** Optional wrapper launcher frozen at creation, e.g. `ttadk codex` or `aiden x claude`. */
+  wrapperCli?: string;
+  /** Optional model frozen at creation so historical sessions resume with their original model. */
+  model?: string;
+  /**
+   * True once `cliId`/`cliPathOverride`/`wrapperCli`/`model` have been frozen for
+   * this session (see `sessionAgentConfig`). Gates the one-time freeze so it runs
+   * exactly once — on a fresh start, or on the first resume of a session created
+   * before these fields existed (back-filling the still-missing ones from the live
+   * bot config). The marker disambiguates "legacy, never frozen" from "frozen as
+   * no-wrapper", so a genuinely wrapper-less session never inherits a wrapper the
+   * bot gains later.
+   */
+  agentFrozen?: boolean;
+  /**
+   * Session backend resolved AT SPAWN TIME (tmux/herdr/zellij/pty). Stamped on
+   * fork so restore can resolve the backend authoritatively from the session
+   * itself instead of re-deriving it from the live daemon default — which
+   * changed when PTY stopped being an automatic fallback (default is now always
+   * tmux). Without this, a session that was created under the old probe-based
+   * default (e.g. implicit PTY on a tmux-less host) would, after upgrade +
+   * restart, be misread as tmux and zombie-closed because no `bmx-<sid>` pane
+   * exists. Undefined on sessions persisted before this field existed → treated
+   * conservatively (see getSessionPersistentBackendType).
+   */
+  backendType?: BackendType;
   /**
    * Sandbox decision RECORDED AT SESSION CREATION (overlay file-isolation). The
    * live bot flag (BotConfig.sandbox) can be toggled later, but a session's
@@ -111,6 +167,10 @@ export interface Session {
   sandbox?: boolean;
   /** Per-bot privacy masks recorded alongside `sandbox` at session creation. */
   sandboxHidePaths?: string[];
+  /** Extra read-only paths recorded alongside `sandbox` at session creation. */
+  sandboxReadonlyPaths?: string[];
+  /** Network access decision recorded alongside `sandbox` at session creation. */
+  sandboxNetwork?: boolean;
   /** Persisted adopt metadata — allows adopt sessions to survive daemon restarts.
    *  Either tmuxTarget (tmux backend) OR zellijSession+zellijPaneId (zellij). */
   adoptedFrom?: {
@@ -144,6 +204,19 @@ export interface LarkMention {
   key: string;        // e.g. "@_user_1"
   name: string;       // display name
   openId?: string;    // open_id of the mentioned user/bot
+  userId?: string;    // user_id of the mentioned user, when Lark includes it
+  unionId?: string;   // stable user id across bot app namespaces when present
+  idType?: string;     // e.g. "open_id" or "app_id" from Lark event payloads
+}
+
+export interface SubstituteTrigger {
+  target: {
+    name?: string;
+    openId?: string;
+    userId?: string;
+    unionId?: string;
+  };
+  disclosure?: 'prefix' | 'none';
 }
 
 export interface LarkMessage {
@@ -225,8 +298,12 @@ export interface ScheduledTask {
   lastDeliveryError?: string;
   /** Repeat counter — times=null means forever; times>0 auto-removes after N runs */
   repeat?: { times: number | null; completed: number };
-  /** Delivery target: 'origin' (original thread, default), 'local' (log only, no delivery) */
-  deliver?: 'origin' | 'local';
+  /** Delivery target:
+   *  - 'origin' (default): reply into the original thread, or post to the chat
+   *  - 'new-topic': every fire opens a brand-new topic in the chat and runs in
+   *    a fresh session (never reuses a prior session / never replies in-thread)
+   *  - 'local': log only, no delivery */
+  deliver?: 'origin' | 'local' | 'new-topic';
   // DEPRECATED — kept only for backward-compat migration
   type?: 'cron' | 'interval' | 'once';
 }
@@ -244,7 +321,7 @@ export type TermActionKey =
 
 /** Messages sent from Daemon to Worker */
 export type DaemonToWorker =
-  | { type: 'init'; sessionId: string; chatId: string; rootMessageId: string; workingDir: string; cliId: string; cliPathOverride?: string; wrapperCli?: string; model?: string; disableCliBypass?: boolean; sandbox?: boolean; sandboxHidePaths?: string[]; backendType: BackendType; prompt: string; resume?: boolean; cliSessionId?: string; originalSessionId?: string; ownerOpenId?: string; webPort?: number; larkAppId: string; larkAppSecret: string; brand?: 'feishu' | 'lark'; botName?: string; botOpenId?: string; locale?: 'zh' | 'en'; turnId?: string; adoptMode?: boolean; adoptSource?: 'tmux' | 'herdr' | 'zellij'; adoptTmuxTarget?: string; adoptZellijSession?: string; adoptZellijPaneId?: string; adoptHerdrSessionName?: string; adoptHerdrTarget?: string; adoptHerdrPaneId?: string; adoptPaneCols?: number; adoptPaneRows?: number; bridgeJsonlPath?: string; adoptCliPid?: number; adoptCwd?: string; adoptRestoredFromMetadata?: boolean }
+  | { type: 'init'; sessionId: string; chatId: string; rootMessageId: string; workingDir: string; cliId: string; cliPathOverride?: string; wrapperCli?: string; launchShell?: string; model?: string; disableCliBypass?: boolean; startupCommands?: string[]; env?: Record<string, string>; sandbox?: boolean; sandboxHidePaths?: string[]; sandboxReadonlyPaths?: string[]; sandboxNetwork?: boolean; readIsolation?: boolean; readDenyExtraPaths?: string[]; daemonBootId?: string; backendType: BackendType; prompt: string; resume?: boolean; cliSessionId?: string; originalSessionId?: string; ownerOpenId?: string; webPort?: number; larkAppId: string; larkAppSecret: string; brand?: 'feishu' | 'lark'; botName?: string; botOpenId?: string; locale?: 'zh' | 'en'; turnId?: string; skillPluginDir?: string; skillReadonlyRoots?: string[]; adoptMode?: boolean; adoptSource?: 'tmux' | 'herdr' | 'zellij'; adoptTmuxTarget?: string; adoptZellijSession?: string; adoptZellijPaneId?: string; adoptHerdrSessionName?: string; adoptHerdrTarget?: string; adoptHerdrPaneId?: string; adoptPaneCols?: number; adoptPaneRows?: number; bridgeJsonlPath?: string; adoptCliPid?: number; adoptCwd?: string; adoptRestoredFromMetadata?: boolean }
   | { type: 'message'; content: string; turnId?: string }
   /** Literal slash-command passthrough. `followUpContent` rides along so the
    *  worker enqueues it strictly AFTER the slash command's Enter — two separate
@@ -255,6 +332,10 @@ export type DaemonToWorker =
   | { type: 'close' }
   | { type: 'suspend' }
   | { type: 'restart' }
+  // Crash loop: daemon gave up auto-restarting and asks the worker to park a
+  // diagnostic shell (bmx-diag-<sid>) preserving the last output. Deferred from
+  // onExit so transient auto-restarted exits don't park-then-tear-down.
+  | { type: 'park_diagnostic' }
   | { type: 'tui_keys'; keys: string[]; isFinal: boolean }
   | { type: 'tui_text_input'; keys: string[]; text: string }
   // CoCo AskUserQuestion 作答：daemon 在 ask 结算后下发，worker 等原生 picker 渲染后
@@ -276,16 +357,26 @@ export type DaemonToWorker =
 export type WorkerToDaemon =
   | { type: 'ready'; port: number; token: string; turnId?: string }
   | { type: 'cli_session_id'; cliSessionId: string }
-  | { type: 'claude_exit'; code: number | null; signal: string | null }
+  | { type: 'claude_exit'; code: number | null; signal: string | null; logTail?: string; canParkDiagnostic?: boolean }
   | { type: 'prompt_ready' }
   | { type: 'screen_update'; content: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; turnId?: string }
   | { type: 'error'; message: string }
+  | { type: 'bridge_source_session'; bridge: 'hermes'; sourceSessionId: string }
   | { type: 'tui_prompt'; description: string; options: Array<{ label?: string; text: string; selected: boolean; type?: string; keys?: string[] }>; multiSelect?: boolean; turnId?: string }
   | { type: 'tui_prompt_resolved'; selectedText?: string }
   | { type: 'screenshot_uploaded'; imageKey: string; status: ScreenStatus; usageLimit?: CliUsageLimitState }
   | { type: 'user_notify'; message: string; turnId?: string }
   | {
       type: 'final_output';
+      /** Worker-side botmux session identity. Daemon validates this before
+       *  routing the reply so a stale/wrongly-bound worker cannot post into
+       *  another Lark thread. Optional for one release to accept older workers. */
+      sessionId?: string;
+      /** Native Hermes messages.session_id that actually produced this
+       *  content. Daemon uses it as a second consistency check after the
+       *  worker-side Hermes state.db filter, catching stale/missing stamps
+       *  without making this field the sole source-binding mechanism. */
+      sourceHermesSessionId?: string;
       content: string;
       lastUuid: string;
       turnId: string;

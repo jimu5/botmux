@@ -13,14 +13,36 @@
  *   7. On 'restart', kills CLI and re-spawns with --resume
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, writeFileSync, unlinkSync, existsSync, statSync, readdirSync, readlinkSync, readFileSync, watch as fsWatch, createWriteStream, type FSWatcher, type WriteStream } from 'node:fs';
+import { mkdirSync, writeFileSync, unlinkSync, existsSync, statSync, readdirSync, readlinkSync, readFileSync, realpathSync, copyFileSync, watch as fsWatch, createWriteStream, type FSWatcher, type WriteStream } from 'node:fs';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, basename } from 'node:path';
+import { homedir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import {
+  evaluateReadIsolationGate,
+  buildSeatbeltProfile,
+  isolatedPaneReattachSafe,
+  sendCredFilePath,
+  botHomePath,
+  buildV2DenyPaths,
+  buildV2DenyRegexes,
+  buildV2CarveOuts,
+  type V2IsolationContext,
+} from './adapters/cli/read-isolation.js';
+import { killPersistentSession, type PersistentBackendType } from './core/persistent-backend.js';
 import { drainTranscript, joinAssistantText, trailingAssistantText, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractLastAssistantTurn, stringifyUserContent, extractTurnStartText, splitTranscriptEventsByCutoff, type TranscriptEvent } from './services/claude-transcript.js';
 import { BridgeTurnQueue, makeFingerprint, normaliseForFingerprint } from './services/bridge-turn-queue.js';
 import { shouldSuppressBridgeEmit, type BridgeSendMarker } from './services/bridge-fallback-gate.js';
-import { shouldWriteNow } from './utils/input-gate.js';
+import { shouldReleaseFirstPromptTimeout, shouldWriteNow } from './utils/input-gate.js';
+import { stripAnsiForLog, tailChars } from './utils/crash-log.js';
+import { installStdioEpipeGuard, isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
+import { mergeQueuedCliInput, type PendingCliInput } from './utils/pending-input-queue.js';
 import { ReadyGate, shouldArmReadyGate } from './utils/ready-gate.js';
+import { shouldRunStartupCommandsOnSpawn, shouldDeferInitialPromptForStartup } from './core/startup-commands.js';
+import { sanitizePerBotEnv } from './core/per-bot-env.js';
+import { resolveTerminalWriteForRequest } from './core/terminal-write-auth.js';
+import { readPlatformBinding } from './platform/binding.js';
+import { loadPersistedToken } from './dashboard/auth.js';
 import { InflightInputTracker } from './core/inflight-input-tracker.js';
 import {
   shouldRunQuietRotation,
@@ -35,14 +57,18 @@ import { CodexBridgeQueue } from './services/codex-bridge-queue.js';
 import { drainCodexRollout, findCodexRolloutBySessionId, findCodexRolloutByPid, splitCodexEventsByCutoff, extractLastCodexTurn, type CodexBridgeEvent } from './services/codex-transcript.js';
 import { findTraexRolloutBySessionId, findTraexRolloutByPid } from './services/traex-transcript.js';
 import { cocoEventsPathForSession, drainCocoEvents, findCocoSessionByPid } from './services/coco-transcript.js';
-import { currentHermesStateOffset, drainHermesStateDb } from './services/hermes-transcript.js';
+import { currentHermesStateOffset, drainHermesStateDb, resolveHermesStateDbPath } from './services/hermes-transcript.js';
+import { filterHermesEventsForBotmuxSession } from './services/hermes-session-filter.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
-import { drainCursorTranscript, findCursorTranscriptByChatId, findCursorTranscriptByPid } from './services/cursor-transcript.js';
+import { drainPiTranscript, findPiTranscriptByPid, findPiTranscriptBySessionId } from './services/pi-transcript.js';
+import { drainCursorTranscript, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid } from './services/cursor-transcript.js';
+import { shouldObserveCursorChatId, shouldPersistObservedCursorChatId } from './services/cursor-resume-policy.js';
 import { baselineJsonlCursor } from './services/jsonl-cursor.js';
 import { dirname } from 'node:path';
 import { createServer as createHttpServer, type IncomingMessage } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { listenWebTerminalWithFallback } from './utils/web-terminal-listen.js';
+import { TERMINAL_FAVICON_DATA_URI } from './utils/terminal-favicon.js';
 import type { DaemonToWorker, WorkerToDaemon, DisplayMode, TermActionKey, ScreenStatus } from './types.js';
 import { t, setDefaultLocale } from './i18n/index.js';
 import { TerminalRenderer } from './utils/terminal-renderer.js';
@@ -57,10 +83,12 @@ import {
   resolveRenderDimensions,
 } from './utils/render-dimensions.js';
 import { createCliAdapterSync, locateOnPath } from './adapters/cli/registry.js';
-import { buildWrappedLaunch } from './setup/cli-selection.js';
+import { buildWrappedLaunch, parseWrapperCli, isTtadkWrapper } from './setup/cli-selection.js';
+import { findLaunchedCliPid, scheduleWrapperRealCliPid, readComm, isBareShellComm, bareShellLaunchKind } from './core/session-discovery.js';
 import { claudeJsonlPathForSession, resolveJsonlFromPid, findOpenClaudeSessionIds, DEFAULT_CLAUDE_DATA_DIR } from './adapters/cli/claude-code.js';
+import { sessionReadyHookCommand } from './adapters/hook-command.js';
 import { mtrSessionIdForBotmuxSession } from './adapters/cli/mtr.js';
-import type { CliAdapter, PtyHandle, SubmitRecheckResult } from './adapters/cli/types.js';
+import type { CliAdapter, PtyHandle, SubmitRecheckResult, CliId } from './adapters/cli/types.js';
 import { PtyBackend } from './adapters/backend/pty-backend.js';
 import { HerdrBackend } from './adapters/backend/herdr-backend.js';
 import { TmuxBackend } from './adapters/backend/tmux-backend.js';
@@ -69,10 +97,11 @@ import { ZellijBackend, ZELLIJ_CONFIG_KDL } from './adapters/backend/zellij-back
 import { ZellijObserveBackend } from './adapters/backend/zellij-observe-backend.js';
 import { zellijEnv } from './setup/ensure-zellij.js';
 import { isObserveBackend, type ObserveBackend } from './adapters/backend/types.js';
-import { selectSessionBackend } from './adapters/backend/session-backend-selector.js';
+import { selectSessionBackend, decideBackendGate, backendGateUserMessage } from './adapters/backend/session-backend-selector.js';
 import { prepareSandbox, attachSandboxOutbox, startOutboxWatcher, sandboxEnabled, sandboxedClaudeDataDir } from './adapters/backend/sandbox.js';
 import type { BackendType, SessionBackend } from './adapters/backend/types.js';
-import { tmuxEnv } from './setup/ensure-tmux.js';
+import { tmuxEnv, probeTmuxFunctionalWithRetry } from './setup/ensure-tmux.js';
+import { tmuxRestartJitterMs } from './core/tmux-recovery.js';
 import { IdleDetector } from './utils/idle-detector.js';
 import { ScreenAnalyzer } from './utils/screen-analyzer.js';
 import { captureToPng } from './utils/screenshot-renderer.js';
@@ -83,16 +112,19 @@ import { detectCliUsageLimit, usageLimitStateKey, type CliUsageLimitState } from
 import { uploadImageBuffer } from './utils/lark-upload.js';
 import { redactChildEnv } from './utils/child-env.js';
 import { decideSubmitConfirmationAction, type SubmitActivityEvidence } from './services/submit-confirmation.js';
-import { config } from './config.js';
+import { config, resolveChatBotDiscoveryConfig } from './config.js';
 import * as sessionStore from './services/session-store.js';
 import * as pty from 'node-pty';
 import { createHash } from 'node:crypto';
+import { installHook, type HookInstallConfig } from './adapters/hook-installer.js';
+import { hookCommandFor } from './adapters/hook-command.js';
 
 // ─── State ───────────────────────────────────────────────────────────────────
 
 let cliAdapter: CliAdapter | null = null;
 let backend: SessionBackend | null = null;
 let cliPidMarker: string | null = null;  // path to .botmux-cli-pids/<pid>
+let seatbeltProfilePath: string | null = null;       // per-session Seatbelt .sb profile to rm at exit (external-wrapper read isolation)
 let sandboxStopWatcher: (() => void) | null = null;  // stop fn for the sandbox outbox watcher
 let sandboxCleanup: (() => void) | null = null;      // unmount overlays + rm the per-session sandbox tree
 let sandboxTeardownDone = false;                     // guards the exit-time best-effort teardown from double-running / running on suspend-for-resume
@@ -104,10 +136,137 @@ let sandboxTeardownDone = false;                     // guards the exit-time bes
  *  (non-forced) config, so healthy restarts (e.g. user `/restart`) are
  *  unaffected. */
 let consecutiveInWorkerRestarts = 0;
+let tmuxRestartTimer: NodeJS.Timeout | null = null;
 /** Guard: user_notify for "resume → fresh fallback" is sent once per worker
  *  lifecycle so a 4× crash loop does not spam the Lark thread with 4 copies
  *  of the same warning. */
 let resumeFallbackNotified = false;
+
+/** v2 read isolation — provision a bot's PER-BOT config dir under its BOT_HOME so the
+ *  CLI (redirected there via CLAUDE_CONFIG_DIR/CODEX_HOME) starts fully set up despite
+ *  the global ~/.claude|~/.codex being Seatbelt-denied. Idempotent (guards on
+ *  existence), best-effort (only warns). The worker runs UNSANDBOXED, so it can read
+ *  the global config/keychain to seed the per-bot copy. */
+function provisionIsolatedBotHome(
+  botHome: string,
+  workingDir: string,
+  isClaude: boolean,
+  cliId: string,
+  hookInstall: HookInstallConfig | undefined,
+  log: (m: string) => void,
+): void {
+  try {
+    if (isClaude) {
+      const cdir = join(botHome, 'claude');
+      mkdirSync(cdir, { recursive: true });
+      // Auth: a fresh CLAUDE_CONFIG_DIR does NOT inherit the shared account's OAuth
+      // token → keep <cdir>/.credentials.json synced to the FRESHEST valid credential
+      // on EVERY spawn (verified: Claude logs in from that file). Refreshing here (not
+      // just seeding once) means a re-login elsewhere self-heals on the next cold
+      // spawn — no separate sync step needed. Same shared account for every bot.
+      const fresh = freshestClaudeCred();
+      if (fresh) writeCredIfChanged(join(cdir, '.credentials.json'), fresh);
+      else if (!existsSync(join(cdir, '.credentials.json'))) {
+        log(`[read-isolation] WARN no Claude credential found (keychain or ~/.claude/.credentials.json) — bot may hit login screen`);
+      }
+      // State: seed <cdir>/.claude.json from the GLOBAL one MINUS `projects` (keeps the
+      // onboarding/promo "seen" flags + account so no dialogs appear, without leaking
+      // other projects' data), then trust this bot's cwd. Merge-safe on resume.
+      seedAndTrustClaudeState(join(cdir, '.claude.json'), workingDir, log);
+      // Hooks: install the SessionStart-ready + askUserQuestion hooks into the PER-BOT
+      // settings.json (global ~/.claude/settings.json is Seatbelt-denied), else the
+      // worker's ready gate falls back to a slow timeout and AskUserQuestion won't relay.
+      if (hookInstall) {
+        try { installHook(cliId, { ...hookInstall, configPath: join(cdir, 'settings.json') }, hookCommandFor(cliId)); }
+        catch (e) { log(`[read-isolation] WARN per-bot hook install failed: ${(e as Error).message}`); }
+      }
+    } else {
+      const cdir = join(botHome, 'codex');
+      mkdirSync(cdir, { recursive: true });
+      // auth.json: keep synced to the shared account's copy on EVERY spawn (a re-login
+      // elsewhere rotates the refresh token, which would strand a stale per-bot copy).
+      const authSrc = join(homedir(), '.codex', 'auth.json');
+      if (existsSync(authSrc)) writeCredIfChanged(join(cdir, 'auth.json'), readFileSync(authSrc, 'utf-8'));
+      // config.toml: seed ONCE (it may carry per-bot customizations afterwards).
+      const cfgDst = join(cdir, 'config.toml');
+      const cfgSrc = join(homedir(), '.codex', 'config.toml');
+      if (!existsSync(cfgDst) && existsSync(cfgSrc)) copyFileSync(cfgSrc, cfgDst);
+    }
+  } catch (e) {
+    log(`[read-isolation] WARN provisioning bot home failed: ${(e as Error).message}`);
+  }
+}
+
+/** Pick the FRESHEST valid Claude OAuth credential: macOS keychain vs the global
+ *  `~/.claude/.credentials.json`, by `claudeAiOauth.expiresAt` (longest runway
+ *  wins — a re-login updates one of the two, and this picks whichever is newer).
+ *  Returns the raw credential JSON string, or null when neither source exists. */
+function freshestClaudeCred(): string | null {
+  const cands: { raw: string; exp: number }[] = [];
+  const expOf = (raw: string): number => {
+    try { return Number(JSON.parse(raw)?.claudeAiOauth?.expiresAt) || 0; } catch { return 0; }
+  };
+  try {
+    const p = join(homedir(), '.claude', '.credentials.json');
+    if (existsSync(p)) {
+      const raw = readFileSync(p, 'utf-8').trim();
+      if (raw) cands.push({ raw, exp: expOf(raw) });
+    }
+  } catch { /* unreadable file → skip candidate */ }
+  try {
+    const r = spawnSync('security', ['find-generic-password', '-s', 'Claude Code-credentials', '-w'], { encoding: 'utf-8' });
+    const raw = (r.stdout ?? '').trim();
+    if (raw) cands.push({ raw, exp: expOf(raw) });
+  } catch { /* no keychain (non-mac) → skip candidate */ }
+  if (!cands.length) return null;
+  cands.sort((a, b) => b.exp - a.exp);
+  return cands[0].raw;
+}
+
+/** Write a credential file (mode 0600) only when its content actually changed —
+ *  avoids needless mtime churn on every spawn. Trailing-newline differences are
+ *  ignored for the comparison; the written form is newline-terminated. */
+function writeCredIfChanged(dst: string, raw: string): void {
+  const body = raw.endsWith('\n') ? raw : raw + '\n';
+  try {
+    if (existsSync(dst) && readFileSync(dst, 'utf-8').trim() === raw.trim()) return;
+  } catch { /* unreadable existing file → overwrite below */ }
+  writeFileSync(dst, body, { mode: 0o600 });
+}
+
+/** Seed a fresh per-bot `.claude.json` from the global top-level flags (minus projects)
+ *  so onboarding/promo dialogs are pre-dismissed and the account is recognized, then
+ *  mark this bot's realpath(cwd) trusted. Merge-safe: only seeds when absent; always
+ *  refreshes the cwd trust. */
+function seedAndTrustClaudeState(statePath: string, workingDir: string, log: (m: string) => void): void {
+  try {
+    let data: Record<string, any> = {};
+    if (existsSync(statePath)) {
+      try { data = JSON.parse(readFileSync(statePath, 'utf-8')); } catch { data = {}; }
+    } else {
+      try {
+        const g = JSON.parse(readFileSync(join(homedir(), '.claude.json'), 'utf-8')) as Record<string, any>;
+        const { projects: _drop, ...top } = g;
+        data = top;
+      } catch { data = {}; }
+    }
+    if (!data.projects || typeof data.projects !== 'object') data.projects = {};
+    let canonical = workingDir;
+    try { canonical = realpathSync(workingDir); } catch { /* cwd may not exist yet */ }
+    const entry = data.projects[canonical] && typeof data.projects[canonical] === 'object'
+      ? data.projects[canonical]
+      : (data.projects[canonical] = {});
+    entry.hasTrustDialogAccepted = true;
+    writeFileSync(statePath, JSON.stringify(data, null, 2), { mode: 0o600 });
+  } catch (e) {
+    log(`[read-isolation] WARN seed .claude.json failed: ${(e as Error).message}`);
+  }
+}
+
+const IDLE_PROBE_INTERVAL_MS = 3_500;
+const IDLE_PROBE_MAX_ATTEMPTS = 24;
+let busyPatternIdleProbeTimer: ReturnType<typeof setTimeout> | null = null;
+let reattachIdleProbeTimer: ReturnType<typeof setTimeout> | null = null;
 /** The effectiveResume flag used by the most recent spawnCli call. Written
  *  immediately after the two-tier fallback check so late-attach timers
  *  (hermes, cursor, etc.) can read THE SAME semantics the spawn used,
@@ -116,8 +275,20 @@ let resumeFallbackNotified = false;
  *  setup so even the tick that fires between spawnCli-start and the
  *  adapter's hermesBridgeAttach reads the correct mode. */
 let lastSpawnEffectiveResume = false;
+let lastSpawnEffectiveCliSessionId: string | undefined;
 let idleDetector: IdleDetector | null = null;
 let isTmuxMode = false;
+/** True once a crash diagnostic tmux shell (bmx-diag-<sid>) is live. */
+let crashDiagnosticTmuxParked = false;
+/** True once the daemon told us to stop & park a crash diagnostic (crash loop):
+ *  the next user message retries the CLI. Distinct from the flag above because
+ *  retry must still fire even if the tmux park itself failed (no hang). */
+let crashDiagnosticStopped = false;
+/** Exit code/signal of the just-exited CLI, stashed so a deferred park
+ *  (park_diagnostic IPC) can stamp the captured log even though the park no
+ *  longer happens inline in onExit. */
+let lastCliExitCode: number | null = null;
+let lastCliExitSignal: string | null = null;
 /** Adopt-bridge mode using TmuxPipeBackend: not a tmux attach client, all
  *  web-terminal updates flow through the shared scrollback fan-out instead
  *  of per-WS attach-session PTYs. Set in spawnCli's adopt branch. */
@@ -135,6 +306,33 @@ const authedClients = new WeakSet<WebSocket>();
 const clientPtys = new Map<WebSocket, pty.IPty>();
 const writeToken = randomBytes(16).toString('hex');
 
+// Active dashboard token, persisted by the dashboard process at this stable
+// path (mirrors dashboard.ts TOKEN_PATH). The platform proxy injects it as the
+// `botmux_dashboard_token` cookie on every request it fronts, so its presence
+// proves a request traversed the platform's authenticated front door.
+const DASHBOARD_TOKEN_PATH = join(homedir(), '.botmux', '.dashboard-token');
+
+/**
+ * Resolve terminal write permission for one request. The platform-injected
+ * `X-Botmux-Role` header is trusted only when this machine is bound to a central
+ * platform AND the request actually came through the platform proxy (proven by a
+ * matching `botmux_dashboard_token` cookie — a secret a direct caller lacks).
+ * Otherwise write falls back to the `?token=` gate. See
+ * ./core/terminal-write-auth for the full rationale.
+ *
+ * Both the binding and the token are read PER REQUEST, never snapshotted:
+ * `botmux bind`/unbind and dashboard token rotation are hot-reloaded without
+ * restarting this worker, so a cached value would go stale.
+ */
+function resolveTerminalWriteForReq(req: IncomingMessage, tokenMatches: boolean): { hasWrite: boolean; platformReadonly: boolean } {
+  return resolveTerminalWriteForRequest(
+    req.headers,
+    tokenMatches,
+    () => readPlatformBinding() !== null,
+    () => loadPersistedToken(DASHBOARD_TOKEN_PATH),
+  );
+}
+
 /** Lazily-written locked-mode zellij config for per-WS web-terminal attach
  *  clients: cleared keybinds + locked mode so every keystroke passes straight
  *  to the focused (codex) pane, never intercepted as a zellij shortcut. */
@@ -151,11 +349,30 @@ function ensureZellijAttachConfig(): string {
 
 let sessionId = '';
 let lastInitConfig: Extract<DaemonToWorker, { type: 'init' }> | null = null;
-const CLI_DISPLAY_NAMES: Record<string, string> = { 'claude-code': 'Claude', seed: 'Seed', aiden: 'Aiden', coco: 'CoCo', codex: 'Codex', 'codex-app': 'Codex App', cursor: 'Cursor', gemini: 'Gemini', opencode: 'OpenCode', antigravity: 'Antigravity', mtr: 'MTR', hermes: 'Hermes', mira: 'Mira', traex: 'TRAE', pi: 'Pi', copilot: 'Copilot', 'oh-my-pi': 'Oh My Pi' };
+const CLI_DISPLAY_NAMES: Record<string, string> = { 'claude-code': 'Claude', seed: 'Seed', relay: 'Relay', aiden: 'Aiden', coco: 'CoCo', codex: 'Codex', 'codex-app': 'Codex App', cursor: 'Cursor', gemini: 'Gemini', genius: 'Genius', opencode: 'OpenCode', antigravity: 'Antigravity', mtr: 'MTR', hermes: 'Hermes', mira: 'Mira', mir: 'Mir CLI', traex: 'TRAE', pi: 'Pi', copilot: 'Copilot', 'oh-my-pi': 'Oh My Pi', kimi: 'Kimi' };
 function cliName(): string { return CLI_DISPLAY_NAMES[lastInitConfig?.cliId ?? ''] ?? 'CLI'; }
 let isPromptReady = false;
 /** Mutex for async flushPending — prevents concurrent flush loops. */
 let isFlushing = false;
+/** Per-spawn one-shot: have this spawn's bot.startupCommands been typed in yet?
+ *  Reset in spawnCli so a restart/resume (which re-spawns the CLI) re-applies
+ *  them — needed because session-only settings like `/effort ultracode` are lost
+ *  when the CLI restarts. Consumed inside flushPending right before the first
+ *  user prompt is drained, so the commands always precede it (see runStartupCommands). */
+let hasRunStartupCommands = false;
+/** Per-spawn latch: set once the launch-failure detector has decided the pane
+ *  leaf is a bare shell (the CLI never launched — e.g. a user rcfile that
+ *  `exec`-trampolines into another shell pre-empted the wrapper's `exec <cli>`).
+ *  Once set, flushPending refuses to type prompts into the bare shell (which
+ *  would just produce `zsh: parse error`) and the user gets one diagnostic
+ *  instead. Reset per spawn in spawnCli. */
+let bareShellLaunchBlocked = false;
+/** Per-spawn one-shot: has the bare-shell launch check already run for this
+ *  spawn? Gates detectBareShellLaunch() to the FIRST flush only (the
+ *  "about to type the first prompt" moment), independent of the startup-commands
+ *  one-shot so it also covers a reattach onto a pane that degraded to a bare
+ *  shell. Reset per spawn in spawnCli. */
+let bareShellChecked = false;
 /** Ready-gate (Claude-family): holds the first prompt until the SessionStart
  *  hook fires a true-ready signal, so a cjadk-style startup selector's ❯ (which
  *  falsely matches readyPattern) can't eat the first message. Recreated + armed
@@ -169,6 +386,14 @@ let readySignalTimer: ReturnType<typeof setTimeout> | null = null;
  *  back. The real signal lands within ~ms of the input box rendering, so this is
  *  pure insurance against a missing/failed hook — generous but bounded. */
 const READY_SIGNAL_TIMEOUT_MS = 45_000;
+/** Soft fallback for CLIs that never emit an idle/ready signal during startup.
+ *  Legacy adapters release queued first input here. Adapters that opt into
+ *  deferFirstPromptTimeoutUntilReady wait for the real readyPattern until the
+ *  hard cap below. */
+const FIRST_PROMPT_TIMEOUT_MS = 15_000;
+/** Hard cap for startup screens that outlive the soft fallback. Prevents a
+ *  changed/missing readyPattern from trapping the first queued input forever. */
+const FIRST_PROMPT_HARD_TIMEOUT_MS = 90_000;
 /** Epoch ms of the most recent PTY output — used to settle for quiescence
  *  before the first flush (see settleThenFlush). */
 let lastPtyOutputAtMs = 0;
@@ -188,36 +413,151 @@ let readyFlushSettleTimer: ReturnType<typeof setTimeout> | null = null;
  *  holds (just like the gate) so a message arriving mid-settle can't type-ahead
  *  past the settle and re-trigger paste-burst. */
 let isSettlingFirstFlush = false;
+/** IdleDetector can fire during the post-ready settle. Do not mark the prompt
+ *  ready yet, or flushPending will be blocked by isSettlingFirstFlush and a
+ *  later markPromptReady call would return early with the first prompt stranded. */
+let promptReadyDetectedDuringSettle = false;
 
 /** Wait until the PTY has been quiet for READY_FLUSH_SETTLE_MS (Ink render
- *  drained), capped at READY_FLUSH_SETTLE_CAP_MS, then flush the held prompt. */
-function settleThenFlush(startedAtMs: number): void {
+ *  drained), capped at READY_FLUSH_SETTLE_CAP_MS, then flush the held prompt.
+ *  A real SessionStart/BOTMUX_READY_COMMAND signal is itself authoritative
+ *  prompt readiness; the timeout fallback only opens the gate and lets the
+ *  regular readyPattern/idle path prove readiness later. */
+function settleThenFlush(startedAtMs: number, promptReadyAfterSettle: boolean): void {
   readyFlushSettleTimer = null;
   const now = Date.now();
   const quietForMs = now - lastPtyOutputAtMs;
   if (quietForMs >= READY_FLUSH_SETTLE_MS || now - startedAtMs >= READY_FLUSH_SETTLE_CAP_MS) {
     isSettlingFirstFlush = false;
-    log(`Ready-gate settle done (quiet ${quietForMs}ms); delivering held first prompt`);
+    const shouldMarkPromptReady = promptReadyAfterSettle || promptReadyDetectedDuringSettle;
+    promptReadyDetectedDuringSettle = false;
+    log(`Ready-gate settle done (quiet ${quietForMs}ms); ${shouldMarkPromptReady ? 'marking prompt ready' : 'delivering held first prompt'}`);
+    if (shouldMarkPromptReady) {
+      markPromptReady();
+      return;
+    }
     void flushPending();
     return;
   }
   const wait = Math.min(READY_FLUSH_SETTLE_MS - quietForMs, READY_FLUSH_SETTLE_CAP_MS - (now - startedAtMs));
-  readyFlushSettleTimer = setTimeout(() => settleThenFlush(startedAtMs), Math.max(50, wait));
+  readyFlushSettleTimer = setTimeout(() => settleThenFlush(startedAtMs, promptReadyAfterSettle), Math.max(50, wait));
   readyFlushSettleTimer.unref?.();
 }
 
 /** Release the ready-gate and flush anything it held. No-op when the gate was
  *  never armed (other CLIs / adopt) or already released (idempotent). */
-function releaseReadyGate(reason: string): void {
+function releaseReadyGate(reason: string, opts?: { promptReadyAfterSettle?: boolean }): void {
   if (readySignalTimer) { clearTimeout(readySignalTimer); readySignalTimer = null; }
   if (readyGate.receive()) {
     log(`Ready gate released (${reason}); settling for PTY quiescence before first flush`);
     if (readyFlushSettleTimer) { clearTimeout(readyFlushSettleTimer); readyFlushSettleTimer = null; }
     isSettlingFirstFlush = true;
-    settleThenFlush(Date.now());
+    settleThenFlush(Date.now(), opts?.promptReadyAfterSettle === true);
   }
 }
-const pendingMessages: Array<{ content: string; turnId?: string }> = [];
+
+/** Per-startup-command quiescence: how long the PTY must be quiet before sending
+ *  the next command, capped so a slow/redrawing command can't stall the queue. */
+const STARTUP_CMD_QUIET_MS = 500;
+const STARTUP_CMD_CAP_MS = 4_000;
+
+/** Inter-keystroke spacing when typing a slash command into CoCo char-by-char.
+ *  CoCo (Trae CLI, Ink TUI) treats "several bytes delivered in one PTY read" as a
+ *  paste, which skips command mode + the slash picker — so each char must land as
+ *  its own keystroke. 40ms is comfortably above CoCo's coalescing window (verified
+ *  against Trae CLI 0.120.45) while keeping a short command sub-second. */
+const COCO_SLASH_TYPE_THROTTLE_MS = 40;
+
+/** Type one literal input LINE into the CLI exactly like a passthrough slash
+ *  command: raw text → a 200ms beat (so the TUI's slash-command picker registers
+ *  the match before submit) → a separate Enter. Non-TUI backends fall back to a
+ *  single write + CR. Shared by the `raw_input` IPC handler and runStartupCommands
+ *  so both stay in lockstep. */
+async function sendRawCommandLine(be: NonNullable<typeof backend>, content: string): Promise<void> {
+  if ('sendText' in be && 'sendSpecialKeys' in be) {
+    if (lastInitConfig?.cliId === 'coco') {
+      // CoCo (Trae CLI, Ink TUI) detects "several bytes in one PTY read = paste",
+      // so a one-shot sendText('/model') lands as PASTED text: command mode + the
+      // slash picker never activate and the trailing Enter submits `/model` to the
+      // model (the "/model 多一个换行" bug). Fix: type char-by-char (throttled) so
+      // each char is a distinct keystroke that opens command mode, and append ONE
+      // trailing space to a bare command so the suggestion popup is dismissed.
+      // Without that dismissal the popup captures the first Enter (CoCo then needs
+      // two), and for an interactive command like /model — which opens a model
+      // selector — a stray second Enter would confirm whatever model is highlighted.
+      // Popup gone ⇒ exactly one Enter executes (/model just opens the selector and
+      // waits). trim() first so a trailing newline carried from the Lark message
+      // isn't typed as a literal newline that re-breaks command detection.
+      const cmd = content.trim();
+      const typed = cmd.includes(' ') ? cmd : `${cmd} `;
+      for (const ch of typed) {
+        (be as any).sendText(ch);
+        await new Promise(r => setTimeout(r, COCO_SLASH_TYPE_THROTTLE_MS));
+      }
+      await new Promise(r => setTimeout(r, 200));
+      (be as any).sendSpecialKeys('Enter');
+      return;
+    }
+    (be as any).sendText(content);
+    await new Promise(r => setTimeout(r, 200));
+    (be as any).sendSpecialKeys('Enter');
+  } else {
+    // PtyBackend has no sendText/sendSpecialKeys, so write the keystrokes
+    // directly — but still beat between the text and the Enter. Writing
+    // `content + '\r'` in one chunk submits before the CLI's slash-command
+    // parser has registered the `/cmd` match, so the command is left
+    // unsent in the input box (observed with `/goal <text>` on a pty
+    // workflow worker: typed but never executed). Mirror the tmux path's
+    // 200ms beat.
+    be.write(content);
+    await new Promise(r => setTimeout(r, 200));
+    be.write('\r');
+  }
+}
+
+/** Resolve once the PTY has been quiet for `quietMs`, or after `capMs` total.
+ *  Spaces out startup commands so each is processed before the next is typed. */
+function awaitPtyQuiescence(quietMs: number, capMs: number): Promise<void> {
+  return new Promise(resolve => {
+    const startedAt = Date.now();
+    const check = () => {
+      const now = Date.now();
+      if (now - lastPtyOutputAtMs >= quietMs || now - startedAt >= capMs) { resolve(); return; }
+      const wait = Math.min(quietMs - (now - lastPtyOutputAtMs), capMs - (now - startedAt));
+      const t = setTimeout(check, Math.max(50, wait));
+      t.unref?.();
+    };
+    check();
+  });
+}
+
+/** Type this spawn's bot.startupCommands into the CLI in order — one submit each,
+ *  before the first user prompt. Best-effort: a failing command is logged and
+ *  skipped, never blocking the first prompt. Skipped in adopt mode (we observe
+ *  the user's existing session). Invoked once per spawn from flushPending under
+ *  the isFlushing mutex, so no user message can interleave. */
+async function runStartupCommands(): Promise<void> {
+  const cmds = lastInitConfig?.startupCommands;
+  if (!cmds || cmds.length === 0) return;
+  if (lastInitConfig?.adoptMode) return;
+  if (!backend) return;
+  log(`Running ${cmds.length} startup command(s) before first prompt`);
+  for (const cmd of cmds) {
+    if (!backend) break;
+    try {
+      await sendRawCommandLine(backend, cmd);
+      await awaitPtyQuiescence(STARTUP_CMD_QUIET_MS, STARTUP_CMD_CAP_MS);
+      log(`Startup command sent: ${cmd}`);
+    } catch (e: any) {
+      log(`Startup command failed (${cmd}): ${e?.message ?? e}`);
+    }
+  }
+  // Commands consumed turns and reset idle; treat the first user prompt fresh.
+  isPromptReady = false;
+  idleDetector?.reset();
+}
+
+const pendingMessages: PendingCliInput[] = [];
 /** Inputs written to the CLI whose turn hasn't completed — re-queued across a
  *  CLI crash so a submit-time death can't silently eat user messages. */
 const inflightInputs = new InflightInputTracker();
@@ -225,11 +565,29 @@ const inflightInputs = new InflightInputTracker();
  *  start work before their history/transcript submit marker is observable. */
 let lastPtyActivityAtMs = 0;
 let currentBotmuxTurnId: string | undefined;
+function readProcStarttime(pid: number): string | undefined {
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const closeParen = raw.lastIndexOf(')');
+    if (closeParen < 0) return undefined;
+    const fields = raw.slice(closeParen + 2).trim().split(/\s+/);
+    return fields[19] || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function writeCliPidMarker(): void {
   if (!cliPidMarker || !sessionId) return;
   try {
     // 原子写：daemon 侧（killStalePids 等）随时读这个 marker JSON。
-    atomicWriteFileSync(cliPidMarker, JSON.stringify({ sessionId, turnId: currentBotmuxTurnId ?? null }));
+    const markerPid = Number(basename(cliPidMarker));
+    const procStart = Number.isInteger(markerPid) && markerPid > 0 ? readProcStarttime(markerPid) : undefined;
+    atomicWriteFileSync(cliPidMarker, JSON.stringify({
+      sessionId,
+      turnId: currentBotmuxTurnId ?? null,
+      ...(procStart ? { procStart } : {}),
+    }));
   } catch (err: any) {
     log(`Failed to update CLI PID marker: ${err?.message ?? err}`);
   }
@@ -386,6 +744,8 @@ let codexBridgeWatcher: FSWatcher | null = null;
 let codexBridgeTimer: NodeJS.Timeout | null = null;
 let hermesBridgeOffset = 0;
 let hermesBridgeBaselineDone = false;
+let hermesBridgeDbPath: string | undefined;
+let hermesBridgeSourceSessionId: string | undefined;
 let mtrBridgeSource: MtrTranscriptSource | undefined;
 let mtrBridgeOffset = 0;
 let mtrBridgeBaselineDone = false;
@@ -1543,7 +1903,7 @@ function codexBridgeFallbackActive(): boolean {
   // True for transcript-backed CLIs whose final output can be harvested
   // when the model forgets to call `botmux send`.
   const id = lastInitConfig?.cliId;
-  if (id === 'codex' || id === 'traex' || id === 'coco' || id === 'hermes' || id === 'mtr') return true;
+  if (id === 'codex' || id === 'traex' || id === 'coco' || id === 'hermes' || id === 'mtr' || id === 'pi') return true;
   // Cursor only harvests its transcript in adopt mode: a botmux-spawned
   // cursor session carries the botmux skill and replies via `botmux send`,
   // and we never resolve a transcript path for it — so leave that flow
@@ -1566,15 +1926,24 @@ function structuredBridgeIsMtr(): boolean {
   return lastInitConfig?.cliId === 'mtr';
 }
 
+function structuredBridgeIsPi(): boolean {
+  return lastInitConfig?.cliId === 'pi';
+}
+
 function codexBridgeIsCursor(): boolean {
   return lastInitConfig?.cliId === 'cursor';
+}
+
+function currentHermesBridgeDbPath(): string {
+  return hermesBridgeDbPath ?? resolveHermesStateDbPath();
 }
 
 function structuredBridgeIngestPath(path: string, offset: number) {
   if (structuredBridgeIsCodex()) return drainCodexRollout(path, offset);
   if (codexBridgeIsCursor()) return drainCursorTranscript(path, offset);
+  if (structuredBridgeIsPi()) return drainPiTranscript(path, offset);
   if (structuredBridgeIsHermes()) {
-    const result = drainHermesStateDb(offset);
+    const result = drainHermesStateDb(offset, currentHermesBridgeDbPath());
     return { events: result.events, newOffset: result.newOffset, pendingTail: '' };
   }
   return drainCocoEvents(path, offset);
@@ -1657,11 +2026,14 @@ function codexBridgeStartTimer(): void {
         // sid, so the lookup is just a path computation + existence check.
         const isCoco = lastInitConfig?.cliId === 'coco';
         const isTraex = lastInitConfig?.cliId === 'traex';
+        const isPi = lastInitConfig?.cliId === 'pi';
         let path: string | undefined;
         if (codexBridgePendingSessionId) {
           if (isCoco) {
             path = cocoEventsPathForSession(codexBridgePendingSessionId);
             if (path && !existsSync(path)) path = undefined;
+          } else if (isPi) {
+            path = findPiTranscriptBySessionId(codexBridgePendingSessionId, lastInitConfig?.workingDir);
           } else if (isTraex) {
             path = findTraexRolloutBySessionId(codexBridgePendingSessionId);
           } else {
@@ -1672,6 +2044,9 @@ function codexBridgeStartTimer(): void {
           if (isCoco) {
             const probed = findCocoSessionByPid(codexAdoptPendingPid);
             if (probed && existsSync(probed.eventsPath)) path = probed.eventsPath;
+          } else if (isPi) {
+            const probed = findPiTranscriptByPid(codexAdoptPendingPid);
+            if (probed) path = probed.path;
           } else if (isTraex) {
             const probed = findTraexRolloutByPid(codexAdoptPendingPid);
             if (probed) path = probed.path;
@@ -1702,19 +2077,37 @@ function codexBridgeStartTimer(): void {
 }
 
 function hermesBridgeAttach(mode: 'baseline-existing' | 'fresh-empty'): void {
-  hermesBridgeOffset = currentHermesStateOffset();
+  const dbPath = currentHermesBridgeDbPath();
+  hermesBridgeOffset = currentHermesStateOffset(dbPath);
   hermesBridgeBaselineDone = true;
-  log(`Hermes bridge ${mode}: state.db offset=${hermesBridgeOffset}`);
+  hermesBridgeSourceSessionId = undefined;
+  log(`Hermes bridge ${mode}: ${dbPath} offset=${hermesBridgeOffset}`);
   codexBridgeStartTimer();
 }
 
 function hermesBridgeIngest(): void {
   if (!hermesBridgeBaselineDone) return;
-  const result = drainHermesStateDb(hermesBridgeOffset);
+  const result = drainHermesStateDb(hermesBridgeOffset, currentHermesBridgeDbPath());
   hermesBridgeOffset = result.newOffset;
-  if (result.events.length > 0) lastStructuredBridgeActivityAtMs = Date.now();
-  codexBridgeQueue.ingest(result.events);
-  if (result.events.some(e => e.kind === 'assistant_final')) {
+  const filtered = filterHermesEventsForBotmuxSession(result.events, {
+    botmuxSessionId: sessionId,
+    boundSourceSessionId: hermesBridgeSourceSessionId,
+  });
+  // Announce EVERY source bound this drain, not just the last. A single drain
+  // can bind multiple sources when the worker starts unbound and Hermes
+  // `/clear`-rotates mid-batch; the daemon accumulates them into its authorized
+  // set, so a completed turn from an earlier source is not dropped as foreign.
+  for (const boundSourceSessionId of filtered.newlyBoundSourceSessionIds) {
+    send({ type: 'bridge_source_session', bridge: 'hermes', sourceSessionId: boundSourceSessionId });
+    log(`Hermes bridge bound sourceSessionId=${boundSourceSessionId}`);
+  }
+  hermesBridgeSourceSessionId = filtered.boundSourceSessionId;
+  for (const drop of filtered.drops) {
+    log(`Hermes bridge dropped ${drop.kind} ${drop.uuid} from sourceSessionId=${drop.sourceSessionId ?? '?'} expected=${drop.expectedSourceSessionId ?? hermesBridgeSourceSessionId ?? 'unbound'} reason=${drop.reason}`);
+  }
+  if (filtered.events.length > 0) lastStructuredBridgeActivityAtMs = Date.now();
+  codexBridgeQueue.ingest(filtered.events);
+  if (filtered.events.some(e => e.kind === 'assistant_final')) {
     idleDetector?.fireIdle();
   }
 }
@@ -1897,7 +2290,9 @@ function codexBridgeNotifyCliSessionId(cliSessionId: string): void {
   }
   const path = lastInitConfig?.cliId === 'traex'
     ? findTraexRolloutBySessionId(cliSessionId)
-    : findCodexRolloutBySessionId(cliSessionId);
+    : lastInitConfig?.cliId === 'pi'
+      ? findPiTranscriptBySessionId(cliSessionId, lastInitConfig?.workingDir)
+      : findCodexRolloutBySessionId(cliSessionId);
   if (path) {
     codexBridgePendingSessionId = undefined;
     codexBridgeAttach(path, 'fresh-empty');
@@ -1974,6 +2369,7 @@ function emitReadyCodexTurns(): void {
   for (let i = 0; i < ready.length; i++) {
     const turn = ready[i];
     if (!turn.finalText) continue;
+    const sourceHermesSessionId = structuredBridgeIsHermes() ? turn.sourceSessionId : undefined;
     const nextBoundaryMs = (i + 1 < ready.length ? ready[i + 1].markTimeMs : nextPendingMarkTimeMs);
     if (shouldSuppressBridgeEmit({ markTimeMs: turn.markTimeMs, isLocal: turn.isLocal, finalText: turn.finalText }, nextBoundaryMs, markers, adoptMode)) {
       log(`Codex bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (gate)`);
@@ -1988,6 +2384,7 @@ function emitReadyCodexTurns(): void {
       if (!fields) continue;
       send({
         type: 'final_output',
+        ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
         content: fields.content,
         lastUuid: turn.turnId,
         turnId: turn.turnId,
@@ -1996,7 +2393,13 @@ function emitReadyCodexTurns(): void {
       });
       continue;
     }
-    send({ type: 'final_output', content: turn.finalText, lastUuid: turn.turnId, turnId: turn.turnId });
+    send({
+      type: 'final_output',
+      ...(sourceHermesSessionId ? { sourceHermesSessionId } : {}),
+      content: turn.finalText,
+      lastUuid: turn.turnId,
+      turnId: turn.turnId,
+    });
   }
 }
 
@@ -2015,6 +2418,7 @@ function stopCodexBridge(): void {
   codexBridgeBaselineDone = false;
   hermesBridgeOffset = 0;
   hermesBridgeBaselineDone = false;
+  hermesBridgeSourceSessionId = undefined;
   mtrBridgeSource = undefined;
   mtrBridgeOffset = 0;
   mtrBridgeBaselineDone = false;
@@ -2116,6 +2520,8 @@ const MAX_SCROLLBACK = 1_000_000; // chars (~1MB)
 let scrollback = '';
 const WORKFLOW_TRANSCRIPT_MAX = 2_000_000; // chars (~2MB)
 const WORKFLOW_OUTPUT_END_MARKER = '</WORKFLOW_OUTPUT>';
+const CRASH_DIAGNOSTIC_RAW_MAX = 200_000; // enough scrollback for the web terminal without huge temp files
+const CRASH_LOG_TAIL_MAX = 2_500; // bounded Feishu text payload
 let workflowTranscript = '';
 let workflowFinalOutputSent = false;
 /** Tracks whether the CLI is currently in the alt screen buffer. Updated by
@@ -2127,6 +2533,88 @@ let workflowFinalOutputSent = false;
 let altBufferActive = false;
 const ALT_ENTER_RE = /\x1b\[\?(1049|1047|47)h/g;
 const ALT_EXIT_RE = /\x1b\[\?(1049|1047|47)l/g;
+
+function recentTerminalLogTail(): string | undefined {
+  const plain = stripAnsiForLog(tailChars(scrollback, CRASH_DIAGNOSTIC_RAW_MAX));
+  if (!plain) return undefined;
+  return tailChars(plain, CRASH_LOG_TAIL_MAX);
+}
+
+function crashDiagnosticPath(): string | undefined {
+  const dataDir = process.env.SESSION_DATA_DIR;
+  if (!dataDir || !sessionId) return undefined;
+  return join(dataDir, 'crash-diagnostics', `${sessionId}.ansi`);
+}
+
+function destroyCrashDiagnosticTerminal(reason: string): void {
+  // Leaving the stopped-awaiting-retry state regardless of whether a tmux shell
+  // was actually parked (park may have failed); the next retry/close/suspend
+  // funnels through here.
+  crashDiagnosticStopped = false;
+  if (!crashDiagnosticTmuxParked || !sessionId) return;
+  try {
+    TmuxBackend.killSession(TmuxBackend.diagnosticSessionName(sessionId));
+    log(`Crash diagnostic tmux session destroyed (${reason})`);
+  } catch (err: any) {
+    log(`Crash diagnostic tmux cleanup failed (${reason}): ${err?.message ?? err}`);
+  }
+  // Best-effort: drop the captured .ansi file too so a long-lived daemon does
+  // not accumulate one ~200 KB file per crashed session forever.
+  const path = crashDiagnosticPath();
+  if (path) { try { unlinkSync(path); } catch { /* already gone — benign */ } }
+  crashDiagnosticTmuxParked = false;
+}
+
+function parkCrashDiagnosticTerminal(code: number | null, signal: string | null): boolean {
+  if (lastInitConfig?.adoptMode || effectiveBackendType !== 'tmux' || !sessionId) return false;
+  const path = crashDiagnosticPath();
+  if (!path) return false;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    const rawTail = tailChars(scrollback, CRASH_DIAGNOSTIC_RAW_MAX);
+    const header =
+      `[botmux] ${cliName()} exited (code: ${code ?? 'null'}, signal: ${signal ?? 'null'}).\n` +
+      `[botmux] Captured at ${new Date().toISOString()}.\n\n`;
+    writeFileSync(path, header + rawTail);
+  } catch (err: any) {
+    log(`Crash diagnostic log write failed: ${err?.message ?? err}`);
+    return false;
+  }
+
+  // Park under a DISTINCT name (`bmx-diag-<sid>`), never the live CLI's
+  // `bmx-<sid>` backing-session name. The whole persistent-backend machinery
+  // (restore probe, hasSession reattach, idle-sweep cold-resume, `botmux
+  // resume`) keys off `bmx-<sid>` to mean "the live CLI". Reusing that name for
+  // a bare diagnostic shell makes restore/cold-resume reattach the shell as if
+  // it were the CLI and type the user's next message into raw bash. With a
+  // distinct name, `bmx-<sid>` is correctly absent after the crash, so every
+  // one of those paths sees "no live CLI" and does the right thing; the web
+  // terminal is pointed at the diagnostic name explicitly (see the WS attach).
+  const ok = TmuxBackend.parkDiagnosticSession(TmuxBackend.diagnosticSessionName(sessionId), {
+    cwd: lastInitConfig?.workingDir ?? process.cwd(),
+    cols: renderCols || PTY_COLS,
+    rows: renderRows || PTY_ROWS,
+    contentPath: path,
+  });
+  if (!ok) {
+    // tmux spawn failed after the .ansi was written — drop the orphan file.
+    try { unlinkSync(path); } catch { /* benign */ }
+    return false;
+  }
+  crashDiagnosticTmuxParked = true;
+  isTmuxMode = true;
+  isPipeMode = false;
+  isZellijMode = false;
+  // The CLI is gone; stop the screen-update + analyzer loops so a stale
+  // `status='working'` tick can't un-freeze the daemon's frozen crash card.
+  // The web terminal is served by per-client tmux-attach PTYs, not these loops,
+  // so the diagnostic shell stays visible. flushPending's retry path restarts
+  // both when the next message respawns the CLI.
+  stopScreenUpdates();
+  stopScreenAnalyzer();
+  log(`Crash diagnostic tmux session parked at ${TmuxBackend.diagnosticSessionName(sessionId)}`);
+  return true;
+}
 
 // ─── Screen Analyzer (AI-based TUI prompt detection) ────────────────────────
 
@@ -2611,7 +3099,7 @@ let trustHandled = false;
 // not pollute the visible terminal. Strip them before xterm rendering and
 // translate them back into worker IPC.
 const CODEX_APP_OSC_PREFIX = '\x1b]777;botmux:';
-const APP_RUNNER_OSC_CLI_IDS = new Set(['codex-app', 'mira']);
+const APP_RUNNER_OSC_CLI_IDS = new Set(['codex-app', 'mira', 'mir']);
 let codexAppOscPending = '';
 
 function decodeCodexAppPayload(payload: string): any | undefined {
@@ -2760,6 +3248,7 @@ function onPtyData(data: string): void {
 
 function markPromptReady(): void {
   if (isPromptReady) return;  // guard against duplicate calls
+  stopBusyPatternIdleProbe();
   // Ready-gate: a startup selector's ❯ (cjadk et al.) falsely matches
   // readyPattern → the IdleDetector fires idle while the CLI is NOT actually at
   // its input box. Hold off declaring ready until the SessionStart hook signal
@@ -2768,6 +3257,11 @@ function markPromptReady(): void {
   // later genuine idle then runs this fully. No-op for non-armed gates.
   if (readyGate.shouldHold()) {
     log('Idle detected but holding for SessionStart ready signal (startup selector guard)');
+    return;
+  }
+  if (isSettlingFirstFlush) {
+    promptReadyDetectedDuringSettle = true;
+    log('Idle detected during ready-gate settle; deferring prompt-ready until settle completes');
     return;
   }
   isPromptReady = true;
@@ -2813,6 +3307,48 @@ function persistCliSessionId(cliSessionId: string): void {
   } catch (err: any) {
     log(`Failed to persist CLI session id: ${err.message}`);
   }
+}
+
+function observeCursorCliSessionId(pid: number, label = 'spawn'): void {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (!shouldObserveCursorChatId({
+    cliId: lastInitConfig?.cliId,
+    effectiveResume: lastSpawnEffectiveResume,
+    effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
+  })) return;
+
+  const backendAtSpawn = backend;
+  let attempts = 0;
+  const maxAttempts = 60; // Cursor may open store.db only after its startup render settles.
+  const tick = () => {
+    if (!backend || !shouldObserveCursorChatId({
+      cliId: lastInitConfig?.cliId,
+      effectiveResume: lastSpawnEffectiveResume,
+      effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
+    })) return;
+    if (backend !== backendAtSpawn) return;
+    const currentPid = backend.getChildPid?.();
+    if (currentPid && currentPid !== pid) return;
+
+    const realPid = findLaunchedCliPid(pid, 'cursor') ?? pid;
+    const chatId = findCursorChatIdByPid(realPid);
+    if (chatId) {
+      if (!shouldPersistObservedCursorChatId({
+        effectiveResume: lastSpawnEffectiveResume,
+        effectiveCliSessionId: lastSpawnEffectiveCliSessionId,
+        observedChatId: chatId,
+      })) {
+        log(`Observed Cursor chatId via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label}) but kept existing resume target ${lastSpawnEffectiveCliSessionId}`);
+        return;
+      }
+      persistCliSessionId(chatId);
+      log(`Observed Cursor chatId via pid ${realPid}${realPid === pid ? '' : ` (launcher ${pid})`} (${label}): ${chatId}`);
+      return;
+    }
+    attempts++;
+    if (attempts < maxAttempts) setTimeout(tick, 500);
+  };
+  setTimeout(tick, 250);
 }
 
 /** How long to wait before re-checking whether a submit-not-confirmed message
@@ -2925,6 +3461,66 @@ function scheduleSubmitFailureNotify(
 }
 
 /**
+ * Launch-failure guard. Right before the FIRST prompt is typed, confirm the
+ * pane's leaf process is the agent CLI — not a bare interactive shell. The
+ * failure this catches: a user's login `$SHELL` (e.g. bash) whose rcfile
+ * `exec`-trampolines into another shell (`[ -t 1 ] && exec zsh`). botmux's
+ * tmux wrapper launches `<shell> -i -c '… exec /usr/bin/env <cli>'`; the `-i`
+ * sources the rcfile, the `exec zsh` replaces the shell BEFORE the `-c` body
+ * runs, and the pane is left at a bare shell. Typing the multi-line prompt into
+ * it just yields `zsh: parse error near '\n'` and the user is stuck (the exact
+ * bug this guards). Instead of typing into the shell we surface ONE actionable
+ * diagnostic and latch the session so no further prompt is mis-typed.
+ *
+ * Why this is the right moment / low false-positive: the first prompt is held
+ * until the CLI signals ready OR the 15s/45s first-prompt timeout fires, so by
+ * the time we get here a healthy CLI has long since `exec`'d (leaf comm =
+ * codex/node/…) — only a trampolined/failed launch is still a bare shell. We
+ * skip wrapperCli/adopt (their leaf is legitimately a launcher/observed pane)
+ * and the pty/herdr backends (which `exec` the CLI directly — getChildPid is the
+ * CLI itself, never a shell).
+ *
+ * Returns true when a bare-shell launch was detected (caller must NOT flush).
+ */
+function detectBareShellLaunch(): boolean {
+  if (bareShellLaunchBlocked) return true;
+  if (lastInitConfig?.adoptMode) return false;       // observing an existing pane, not launching
+  if (lastInitConfig?.wrapperCli) return false;      // launcher legitimately wraps the CLI (transient shell shim)
+  const pid = backend?.getChildPid?.();
+  if (!pid) return false;
+  const comm = readComm(pid);
+  if (!isBareShellComm(comm)) return false;          // CLI (rust/go/node) is running — healthy launch
+
+  // Bare shell is the pane leaf → the CLI never launched. Tier the message on
+  // whether the leaf shell differs from the one botmux launched with: a
+  // mismatch is the unmistakable signature of an rcfile `exec`-trampoline.
+  const launchShell = (lastInitConfig?.launchShell || process.env.SHELL || '').trim();
+  const expectedShell = launchShell ? basename(launchShell) : '';
+  const trampolined = bareShellLaunchKind(comm!, expectedShell) === 'trampoline';
+  bareShellLaunchBlocked = true;
+  log(`Bare-shell launch detected: pane leaf comm=${comm}, expected launch shell=${expectedShell || '?'}, ` +
+    `cli=${lastInitConfig?.cliId}; suppressing first-prompt write (${trampolined ? 'rc trampoline' : 'CLI did not start'})`);
+
+  const cli = cliName();
+  let message: string;
+  if (trampolined) {
+    message =
+      `⚠️ 会话没能启动：pane 里现在是裸 \`${comm}\`，${cli} 没真正跑起来——所以我没把你的消息打进去（否则会被当 shell 命令执行，报 \`parse error\`）。\n\n` +
+      `最可能原因：botmux 用 \`${expectedShell}\` 启动 CLI，但 pane 落到了 \`${comm}\`。通常是 rc 文件（如 \`~/.${expectedShell}rc\`）里有 \`exec ${comm}\` 这类跳转——\`${expectedShell} -i\` 会 source rc，于是 shell 被顶替，CLI 的启动命令没机会跑。\n\n` +
+      `两种修法（任选其一，改完重启 daemon 再发一条消息）：\n` +
+      `① 给那行加守卫，只在手动开终端时切：\`[ -z "$BASH_EXECUTION_STRING" ] && [ -t 1 ] && exec ${comm}\`（注意 PATH/nvm 等导出放在它之前）\n` +
+      `② 给这个 bot 配 \`launchShell: ${comm}\`（dashboard 机器人配置，或 \`/config launchShell ${comm}\`），直接用 \`${comm}\` 启动绕开 \`${expectedShell}\` 的 rc——但要确保 PATH/nvm 在 \`${comm}\` 的 rc 里。`;
+  } else {
+    message =
+      `⚠️ 会话没能启动：pane 里还停在 \`${comm}\`，${cli} 没真正跑起来——我没把消息打进去（否则会被当 shell 命令执行）。\n\n` +
+      `可能原因：rc 文件启动过慢/报错，或 \`${cli}\` 的可执行文件不在 PATH 上（CLI 没找到）。\n` +
+      `建议：在 web 终端里手动敲一下启动命令看报什么错；确认 CLI 二进制能在 PATH 上找到；或精简 rc 启动逻辑后重启 daemon 再试。`;
+  }
+  send({ type: 'user_notify', turnId: currentBotmuxTurnId, message });
+  return true;
+}
+
+/**
  * Drain the pending message queue sequentially.
  * Async with isFlushing mutex: awaits each writeInput, then immediately
  * sends the next message (type-ahead) without waiting for idle detection.
@@ -2934,6 +3530,7 @@ async function flushPending(): Promise<void> {
   if (isFlushing) return;  // while loop in active flush will pick up new messages
   if (!backend || !cliAdapter) return;
   if (pendingMessages.length === 0) return;  // nothing to flush — keep isPromptReady
+  if (bareShellLaunchBlocked) return;  // launch failed into a bare shell — don't type prompts into it
   // Ready-gate: hold the FIRST prompt until the SessionStart hook fires a true-
   // ready signal. A cjadk-style startup selector's ❯ falsely matches readyPattern
   // and would otherwise eat this message. releaseReadyGate() re-invokes us once
@@ -2984,6 +3581,31 @@ async function flushPending(): Promise<void> {
   }
 
   try {
+    // Launch-failure guard, run ONCE per spawn on the first flush, BEFORE startup
+    // commands or any user prompt: if the pane leaf is a bare shell (the CLI never
+    // launched — e.g. a user rcfile that `exec`-trampolines into another shell, or
+    // a reattached persistent pane that has dropped back to a shell), don't type
+    // anything into it (it would just be `zsh: parse error`); surface one
+    // diagnostic and bail. Gated by its own one-shot (NOT hasRunStartupCommands)
+    // so it also covers reattach, where startup commands are intentionally
+    // skipped. Must precede runStartupCommands so a bot with startupCommands
+    // doesn't get them typed into the bare shell first.
+    if (!bareShellChecked) {
+      bareShellChecked = true;
+      if (detectBareShellLaunch()) {
+        return;  // finally{} releases the mutex; pendingMessages stay queued, untouched
+      }
+    }
+    // One-shot per spawn: type the bot's startup commands (e.g. `/effort
+    // ultracode`) into the CLI before the first user prompt drains. Both ready
+    // paths funnel through flushPending — the ready-gate settle for Claude-family
+    // CLIs, markPromptReady for the rest — so this is the single universal
+    // "ready, about to send the first prompt" point, for every CLI. Held by the
+    // isFlushing mutex so no Lark message can interleave between the commands.
+    if (!hasRunStartupCommands) {
+      hasRunStartupCommands = true;
+      await runStartupCommands();
+    }
     while (pendingMessages.length > 0 && backend && cliAdapter) {
       const item = pendingMessages.shift()!;
       // Track as in-flight until the CLI returns to idle (markPromptReady).
@@ -3021,6 +3643,7 @@ async function flushPending(): Promise<void> {
       let result: Awaited<ReturnType<typeof cliAdapter.writeInput>> | undefined;
       try {
         result = await cliAdapter.writeInput(backend, msg);
+        scheduleBusyPatternIdleProbe(`${cliName()} post-submit`);
       } catch (err: any) {
         log(`writeInput threw: ${err?.message ?? err}`);
         // If the CLI exited mid-write the backend already fired onExit (which
@@ -3063,7 +3686,19 @@ async function flushPending(): Promise<void> {
 
 function sendToPty(content: string, turnId?: string): void {
   if (!backend || !cliAdapter) return;
-  pendingMessages.push({ content, turnId });
+  const next = { content, turnId };
+  const shouldMergeQueued = !isFlushing && !shouldWriteNow({
+    isPromptReady,
+    isFlushing,
+    supportsTypeAhead: cliAdapter.supportsTypeAhead === true,
+    awaitingFirstPrompt,
+  }) && cliAdapter.mergeQueuedInput === true;
+  const mergedQueued = shouldMergeQueued && mergeQueuedCliInput(pendingMessages, next);
+  if (mergedQueued) {
+    log(`Merged queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
+  } else {
+    pendingMessages.push(next);
+  }
   // User-override semantics: a fresh Lark message while a TUI prompt is "active"
   // takes precedence over the AI-detected prompt. The screen analyzer can be
   // wrong (false positive on a question that has no rendered options) and a
@@ -3088,10 +3723,11 @@ function sendToPty(content: string, turnId?: string): void {
   // delivers queued messages instead. See input-gate.ts; this fixes dispatch's
   // brief reaching Codex before its first idle and never landing.
   if (shouldWriteNow({ isPromptReady, isFlushing, supportsTypeAhead: cliAdapter.supportsTypeAhead === true, awaitingFirstPrompt })) {
-    log(`Writing to PTY: "${content.substring(0, 80)}"`);
+    if (!mergedQueued) log(`Writing to PTY: "${content.substring(0, 80)}"`);
     flushPending();  // fire-and-forget async; no-op if already flushing
   } else {
-    log(`Queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
+    if (!mergedQueued) log(`Queued message (${pendingMessages.length} pending): "${content.substring(0, 80)}" — ${cliName()} ${awaitingFirstPrompt ? 'still booting' : 'is busy'}`);
+    scheduleBusyPatternIdleProbe(`${cliName()} queued-message`);
   }
 }
 
@@ -3289,19 +3925,36 @@ function setupAdoptTranscriptBridges(cfg: Extract<DaemonToWorker, { type: 'init'
       codexAdoptPendingPid = cfg.adoptCliPid;
       codexBridgeStartTimer();
     }
+  } else if (cfg.cliId === 'pi') {
+    const adoptStartMs = Date.now();
+    codexAdoptStartMs = adoptStartMs;
+    codexBridgeQueue.setLocalTurns(true, adoptStartMs);
+    let path: string | undefined;
+    if (cfg.cliSessionId) path = findPiTranscriptBySessionId(cfg.cliSessionId, cfg.adoptCwd ?? cfg.workingDir);
+    if (!path && cfg.adoptCliPid) {
+      const probed = findPiTranscriptByPid(cfg.adoptCliPid);
+      if (probed) path = probed.path;
+    }
+    if (path) {
+      codexBridgeAttach(path, 'split-live');
+    } else {
+      if (cfg.cliSessionId) codexBridgePendingSessionId = cfg.cliSessionId;
+      codexAdoptPendingPid = cfg.adoptCliPid;
+      codexBridgeStartTimer();
+    }
   }
 }
 
 function adoptIdleAdapter(cfg: Extract<DaemonToWorker, { type: 'init' }>): CliAdapter {
   return cfg.bridgeJsonlPath
     ? createCliAdapterSync('claude-code', undefined)
-    : cfg.cliId === 'codex' || cfg.cliId === 'traex' || cfg.cliId === 'coco' || cfg.cliId === 'mtr'
+    : cfg.cliId === 'codex' || cfg.cliId === 'traex' || cfg.cliId === 'coco' || cfg.cliId === 'mtr' || cfg.cliId === 'pi'
       ? createCliAdapterSync(cfg.cliId, undefined)
       : ({ completionPattern: undefined, readyPattern: undefined } as CliAdapter);
 }
 
 function setupAdoptInputAdapter(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
-  if (cfg.cliId === 'codex' || cfg.cliId === 'traex') {
+  if (cfg.cliId === 'codex' || cfg.cliId === 'traex' || cfg.cliId === 'pi') {
     cliAdapter = createCliAdapterSync(cfg.cliId, cfg.cliPathOverride);
   } else if (cfg.cliId === 'mtr') {
     cliAdapter = createCliAdapterSync('mtr', cfg.cliPathOverride);
@@ -3327,7 +3980,84 @@ function seedBackendScreen(source: string, be: Pick<SessionBackend, 'captureCurr
   }
 }
 
+function captureBackendScreen(be: Pick<SessionBackend, 'captureCurrentScreen' | 'captureViewport'>): string {
+  return be.captureViewport?.() ?? be.captureCurrentScreen?.() ?? '';
+}
+
+function busyProbeRegion(content: string): string {
+  const lines = content.split(/\r?\n/);
+  const tailLineCount = Math.max(12, Math.ceil(lines.length / 3));
+  return lines.slice(-tailLineCount).join('\n');
+}
+
+function probeBusyPatternIdle(
+  source: string,
+  be: Pick<SessionBackend, 'captureCurrentScreen' | 'captureViewport'>,
+): boolean {
+  try {
+    const content = captureBackendScreen(be);
+    if (!content) return false;
+    if (cliAdapter?.busyPattern) {
+      if (cliAdapter.busyPattern.test(busyProbeRegion(content))) return false;
+      log(`${source} idle probe: busy marker absent, marking prompt ready`);
+      markPromptReady();
+      return true;
+    }
+  } catch (err: any) {
+    log(`${source} idle probe captureCurrentScreen failed: ${err.message}`);
+  }
+  return false;
+}
+
+function scheduleReattachIdleProbe(source: string, be: Pick<SessionBackend, 'captureCurrentScreen' | 'captureViewport'>): void {
+  stopReattachIdleProbe();
+  if (!cliAdapter?.busyPattern || (!be.captureCurrentScreen && !be.captureViewport)) return;
+  reattachIdleProbeTimer = setTimeout(() => {
+    reattachIdleProbeTimer = null;
+    if (backend !== be || !awaitingFirstPrompt || isPromptReady) return;
+    probeBusyPatternIdle(source, be);
+  }, IDLE_PROBE_INTERVAL_MS);
+  reattachIdleProbeTimer.unref?.();
+}
+
+function stopReattachIdleProbe(): void {
+  if (reattachIdleProbeTimer) {
+    clearTimeout(reattachIdleProbeTimer);
+    reattachIdleProbeTimer = null;
+  }
+}
+
+function stopBusyPatternIdleProbe(): void {
+  if (busyPatternIdleProbeTimer) {
+    clearTimeout(busyPatternIdleProbeTimer);
+    busyPatternIdleProbeTimer = null;
+  }
+}
+
+function scheduleBusyPatternIdleProbe(source: string): void {
+  stopBusyPatternIdleProbe();
+  if (!cliAdapter?.busyPattern || (!backend?.captureCurrentScreen && !backend?.captureViewport)) return;
+
+  let attempts = 0;
+  const tick = () => {
+    busyPatternIdleProbeTimer = null;
+    if (!backend || isPromptReady) return;
+    attempts += 1;
+    if (probeBusyPatternIdle(source, backend)) return;
+    if (attempts < IDLE_PROBE_MAX_ATTEMPTS && !isPromptReady) {
+      busyPatternIdleProbeTimer = setTimeout(tick, IDLE_PROBE_INTERVAL_MS);
+      busyPatternIdleProbeTimer.unref?.();
+    }
+  };
+
+  busyPatternIdleProbeTimer = setTimeout(tick, IDLE_PROBE_INTERVAL_MS);
+  busyPatternIdleProbeTimer.unref?.();
+}
+
 function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
+  // (startupCommands one-shot is re-armed below, AFTER the reattach-vs-fresh
+  // prediction — only a genuinely fresh CLI process replays them; see
+  // willReattachPersistent.)
   // Re-deliver inputs that were in-flight when the previous CLI died (see
   // backend.onExit). killCli() already wiped pendingMessages, so these go to
   // the front; the normal flush paths (prompt detect / first-prompt timeout)
@@ -3437,23 +4167,57 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   }
 
   cliAdapter = createCliAdapterSync(cfg.cliId as any, cfg.cliPathOverride);
-  // backendType=tmux trust-but-verify: an explicit per-bot config (or
-  // BACKEND_TYPE=tmux env override) bypasses config.ts's auto-detect, so
-  // the worker re-probes here. If tmux can't start a server we silently
-  // fall back to PTY rather than letting attach-session / new-session spam
-  // the daemon error log every poll cycle.
+  // backendType trust-but-verify + HARD GATE (PTY 退役): an explicit per-bot
+  // config (or BACKEND_TYPE env override) bypasses config.ts's default, so the
+  // worker re-probes the requested persistent backend here. A requested
+  // tmux/herdr/zellij backend that isn't functional NO LONGER silently
+  // degrades to raw PTY — that silent fallback was the root of the "secretly
+  // running on PTY, then hitting all of PTY's problems" bug class. Instead we
+  // refuse to spawn and post an actionable card (user_notify) telling the user
+  // to install the backend, or to explicitly opt into PTY with BACKEND_TYPE=pty.
+  //
+  // Existing botmux sessions stay authoritative over the disposable "can we
+  // create a new server?" probe: a live session reattaches regardless of a
+  // transient probe failure (PR#249), so it's exempt from the gate.
   let effectiveBackend = cfg.backendType;
-  if (effectiveBackend === 'tmux' && !TmuxBackend.isAvailable()) {
-    log('tmux backend requested but functional probe failed — falling back to PTY backend');
-    effectiveBackend = 'pty';
-  }
-  if (effectiveBackend === 'herdr' && !HerdrBackend.isAvailable()) {
-    log('herdr backend requested but probe failed — falling back to PTY backend');
-    effectiveBackend = 'pty';
-  }
-  if (effectiveBackend === 'zellij' && !ZellijBackend.isAvailable()) {
-    log('zellij backend requested but functional probe failed (need zellij >= 0.44) — falling back to PTY backend');
-    effectiveBackend = 'pty';
+  {
+    let available = true;
+    let reason = '';
+    let hasExistingSession = false;
+    if (effectiveBackend === 'tmux') {
+      hasExistingSession = TmuxBackend.hasSession(TmuxBackend.sessionName(cfg.sessionId));
+      if (!hasExistingSession) {
+        const probe = probeTmuxFunctionalWithRetry();
+        available = probe.ok;
+        if (!probe.ok) reason = probe.reason;
+      }
+    } else if (effectiveBackend === 'zellij') {
+      // Like tmux, zellij's probe is a disposable background session, so a
+      // live named session is more authoritative than a transient probe
+      // failure (PR#249 semantics) — check it first so we reattach, not gate.
+      hasExistingSession = ZellijBackend.hasSession(ZellijBackend.sessionName(cfg.sessionId));
+      if (!hasExistingSession) {
+        available = ZellijBackend.isAvailable();
+        reason = 'zellij 功能性探针失败（需 zellij >= 0.44）';
+      }
+    } else if (effectiveBackend === 'herdr') {
+      // herdr's isAvailable() is a cheap, non-destructive `herdr --version`
+      // (not a disposable session probe), so it has no PR#249 false-negative
+      // risk and needs no existing-session exemption.
+      available = HerdrBackend.isAvailable();
+      reason = 'herdr 功能性探针失败';
+    }
+    const decision = decideBackendGate({ requested: effectiveBackend, available, hasExistingSession });
+    if (decision.action === 'gate') {
+      const detail = reason || decision.reason;
+      log(`${effectiveBackend} backend unavailable and silent PTY fallback is disabled (set BACKEND_TYPE=pty to opt in): ${detail}`);
+      // user_notify is delivered to the Lark thread by the daemon (type:'error'
+      // is log-only); send it BEFORE throwing so the card lands. The throw is
+      // caught by the init handler, which sends type:'error' and exits — the
+      // IPC channel flushes these small messages before exit.
+      send({ type: 'user_notify', message: backendGateUserMessage(effectiveBackend, detail), turnId: cfg.turnId });
+      throw new Error(`${effectiveBackend} backend unavailable; refusing silent PTY fallback (set BACKEND_TYPE=pty to opt in): ${detail}`);
+    }
   }
   effectiveBackendType = effectiveBackend;
   const selectedBackend = selectSessionBackend({ sessionId: cfg.sessionId, backendType: effectiveBackend });
@@ -3490,6 +4254,131 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
     log(`[sandbox] redirecting Claude bridge dataDir → overlay upper: ${redirected}`);
     claudeDataDir = redirected;
   }
+  // v2 read isolation: relocate the CLI's data root into the per-bot BOT_HOME
+  // (`<BOTMUX_HOME>/bots/<appId>/{claude,codex}`) so each bot's transcripts/memory
+  // land in its OWN (Seatbelt-allowed) dir, NOT the shared/global ~/.claude|~/.codex
+  // (which v2 denies wholesale). Decided EARLY — like willFileSandbox above — so
+  // every JSONL/bridge/resume path below already targets the per-bot dir. The
+  // matching CLAUDE_CONFIG_DIR/CODEX_HOME env, per-bot provisioning and Seatbelt
+  // wrapper are applied at spawn time further down. This gate is the SINGLE
+  // decision point: configured-but-unenforceable fail-closes HERE (never run a
+  // session unisolated that asked for isolation).
+  const readIsolationGate = evaluateReadIsolationGate({
+    configured: cfg.readIsolation === true,
+    adapterSupports: cliAdapter.supportsReadIsolation === true,
+    wrapperCliSet: !!cfg.wrapperCli,
+    platform: process.platform,
+    sessionDataDirSet: !!process.env.SESSION_DATA_DIR,
+  });
+  if (readIsolationGate.failClosedReason) {
+    throw new Error(`[read-isolation] refusing to start session ${cfg.sessionId}: ${readIsolationGate.failClosedReason}`);
+  }
+  const willReadIsolate = readIsolationGate.enabled;
+  // Every bot — isolated OR not — gets its own BOT_HOME dir as a ready-made private-
+  // storage slot. An isolated sibling denies this path regardless of whether the owner
+  // is isolated (deny uses the full bots.json), so a non-isolated bot can drop private
+  // data here without any manual mkdir. Isolated bots additionally provision their CLI
+  // config/creds into it below.
+  const ownBotHome = process.env.SESSION_DATA_DIR
+    ? botHomePath(dirname(process.env.SESSION_DATA_DIR), cfg.larkAppId)
+    : undefined;
+  if (ownBotHome) {
+    try {
+      mkdirSync(ownBotHome, { recursive: true });
+    } catch (e) {
+      log(`[read-isolation] WARN could not create BOT_HOME ${ownBotHome}: ${(e as Error).message}`);
+    }
+  }
+  let isolationBotHome: string | undefined;
+  if (willReadIsolate) {
+    isolationBotHome = ownBotHome!;
+    const isClaudeFam = !!claudeDataDir;
+    if (isClaudeFam) claudeDataDir = join(isolationBotHome, 'claude');
+    // Provision the per-bot config dir (auth + onboarding/trust seed + hooks for claude;
+    // auth/config copy for codex) so the CLI starts fully set up under the Seatbelt wrapper.
+    provisionIsolatedBotHome(isolationBotHome, cfg.workingDir, isClaudeFam, cfg.cliId, cliAdapter.hookInstall, log);
+  }
+  // Predict reattach vs fresh BEFORE the resume pre-flight. On a persistent
+  // backend (tmux/herdr/zellij) a daemon restart finds the CLI process still
+  // alive in its pane, so the backend will `attach` to the live process and
+  // IGNORE the bin/args — there is no spawn, and the live process still holds
+  // the full in-memory conversation. In that case the resume-vs-fresh question
+  // is moot: we must NOT run the pre-flight fallback (which would drop --resume
+  // and post a misleading "started a fresh clean session — context lost" card
+  // on EVERY restart, e.g. for a sandboxed session whose transcript lives in
+  // an ephemeral overlay upper that the probe can't see). Computed here (not at
+  // the spawn site below) so the pre-flight can short-circuit on it.
+  const persistentSessionName = effectiveBackendType === 'tmux'
+    ? TmuxBackend.sessionName(cfg.sessionId)
+    : effectiveBackendType === 'herdr'
+      ? HerdrBackend.sessionName(cfg.sessionId)
+      : effectiveBackendType === 'zellij'
+        ? ZellijBackend.sessionName(cfg.sessionId)
+      : undefined;
+  // [read-isolation] Before we decide to reattach a persistent pane: a pane can
+  // survive a daemon restart still running a CLI that may NOT be isolated (e.g.
+  // spawned before isolation was enabled, or by an old build). Isolation is only
+  // injectable at spawn time, so reattaching such a pane would silently run
+  // unisolated. We stamp a boot-id marker when we spawn an isolated pane; if this
+  // isolated bot's existing pane is NOT stamped by THIS daemon lifetime, kill it
+  // so the probe below sees no pane and we cold-spawn fresh isolated. A pane from
+  // this lifetime (suspend→resume) keeps its marker → reattaches normally (it is
+  // still the isolated process). This lets isolated bots use tmux/zellij/herdr.
+  if (cfg.readIsolation === true && persistentSessionName && effectiveBackendType !== 'pty') {
+    const paneLive = effectiveBackendType === 'tmux'
+      ? TmuxBackend.hasSession(persistentSessionName)
+      : effectiveBackendType === 'zellij'
+        ? ZellijBackend.hasSession(persistentSessionName)
+        : HerdrBackend.hasSession(persistentSessionName);
+    if (paneLive) {
+      let marker: string | null = null;
+      try {
+        marker = readFileSync(
+          join(process.env.SESSION_DATA_DIR ?? '', 'read-isolation', `${cfg.sessionId}.boot`),
+          'utf-8',
+        );
+      } catch { /* no marker → pane was spawned WITHOUT isolation */ }
+      if (isolatedPaneReattachSafe(marker)) {
+        // Pane was spawned isolated (marker present) → still confined on the running
+        // process even across daemon restarts → warm reattach is safe and preserves
+        // resume/context + tmux idle-suspend.
+        log(`[read-isolation] reattaching isolated persistent pane (${cfg.sessionId})`);
+      } else {
+        // No marker → pane predates isolation (or an old build) → could be running
+        // UNISOLATED → kill it so the probe below cold-spawns fresh isolated.
+        log(`[read-isolation] unmarked persistent pane for ${cfg.sessionId} (not spawned isolated) — killing + cold-spawning isolated`);
+        try {
+          killPersistentSession(effectiveBackendType as PersistentBackendType, persistentSessionName);
+        } catch (e) {
+          throw new Error(`[read-isolation] refusing to start session ${cfg.sessionId}: could not kill stale persistent pane (${(e as Error).message})`);
+        }
+      }
+    }
+  }
+  const willReattachPersistent = persistentSessionName
+    ? effectiveBackendType === 'tmux'
+      ? TmuxBackend.hasSession(persistentSessionName)
+      : effectiveBackendType === 'zellij'
+        ? ZellijBackend.hasSession(persistentSessionName)
+        : HerdrBackend.hasSession(persistentSessionName)
+    : false;
+
+  // Re-arm the startup-commands one-shot ONLY for a genuinely fresh CLI process.
+  // A reattach to a LIVE persistent pane (daemon-restart recovery) is the SAME
+  // CLI with /effort etc. already applied — replaying would re-type them (and
+  // /clear,/compact would corrupt the recovered context). hasRun=true ⇒ skip.
+  // Fresh spawns (incl. resume that starts a new CLI, where hasSession is false)
+  // arm it. spawnCli is synchronous up to backend spawn, so this lands before
+  // any flushPending consumes the flag.
+  hasRunStartupCommands = !shouldRunStartupCommandsOnSpawn({ willReattachPersistent });
+  // Re-arm the bare-shell launch detector for this spawn (fresh OR reattach). It
+  // runs once on the first flush and only fires when the pane leaf is actually a
+  // bare shell, so a healthy reattach (leaf = the live CLI) self-excludes while a
+  // reattach onto a pane that has degraded to a bare shell still gets the
+  // diagnostic instead of having the prompt typed into it.
+  bareShellLaunchBlocked = false;
+  bareShellChecked = false;
+
   // ── Resume pre-flight check + two-tier fallback ──────────────────────────
   // Tier 1 (adapter probe): adapter.checkResumeTargetExists returns false
   // → skip --resume, spawn FRESH.
@@ -3502,13 +4391,14 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   //
   // User impact: losing context is better than a 4× daemon-side crash loop
   // that leaves the bot stuck in "crashed N times" state until the human
-  // re-closes the session.
+  // re-closes the session. Skipped entirely when reattaching to a live
+  // persistent pane (no spawn happens, no context is lost).
   let effectiveResume = cfg.resume ?? false;
   let effectiveCliSessionId = cfg.cliSessionId;
   let effectiveAdapterSessionId = adapterSessionId;
   const tier2ForceFresh = effectiveResume && consecutiveInWorkerRestarts >= 2;
   let tier1ProbeFalse = false;
-  if (effectiveResume && !tier2ForceFresh) {
+  if (effectiveResume && !tier2ForceFresh && !willReattachPersistent) {
     const probe = cliAdapter.checkResumeTargetExists?.({
       sessionId: effectiveAdapterSessionId,
       cliSessionId: effectiveCliSessionId,
@@ -3517,7 +4407,8 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
     });
     if (probe === false) tier1ProbeFalse = true;
   }
-  const fallBackToFresh = effectiveResume && (tier1ProbeFalse || tier2ForceFresh);
+  const fallBackToFresh =
+    effectiveResume && !willReattachPersistent && (tier1ProbeFalse || tier2ForceFresh);
   if (fallBackToFresh) {
     const reason = tier2ForceFresh
       ? `consecutive restart x${consecutiveInWorkerRestarts} — 2nd failed resume attempt`
@@ -3564,18 +4455,72 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   // `lastInitConfig.resume` (= true) and baseline an empty store, swallowing
   // the fresh session's first turn.
   lastSpawnEffectiveResume = effectiveResume;
+  lastSpawnEffectiveCliSessionId = effectiveCliSessionId;
 
+  // ttadk 网关：模型走 ttadk 自己的 `-m`（启动期注入到 ttadk 前缀，见下方 wrapperCli
+  // 分支），不能再把 cfg.model 透给底层适配器，否则真实 CLI 会再吃一个 --model 重复。
+  const ttadkGateway = isTtadkWrapper(cfg.wrapperCli);
+  // When a bot has startupCommands AND this CLI bakes the first prompt into
+  // launch args (passesInitialPromptViaArgs, e.g. Gemini -i), don't bake it —
+  // route it through the input queue instead so startupCommands run first
+  // (flushPending's hook can't precede an args-baked prompt). The init handler
+  // mirrors this when deciding whether to enqueue the prompt.
+  // Also defer on RESUME for adapters whose initial-prompt launch flag is
+  // silently ignored when continuing a session (OpenCode `--prompt` + `-s`):
+  // baking it into args would drop the message that triggered the resume.
+  const deferInitialPrompt = shouldDeferInitialPromptForStartup({
+    hasStartupCommands: !!cfg.startupCommands?.length,
+    adoptMode: cfg.adoptMode === true,
+    passesInitialPromptViaArgs: cliAdapter.passesInitialPromptViaArgs === true,
+  }) || (effectiveResume && cliAdapter.initialPromptArgsIgnoredOnResume === true);
+  // Per-bot local read isolation: assemble the Seatbelt profile context (the gate
+  // already fail-closed above — reaching here with willReadIsolate means it is
+  // enforceable). The worker is on the host (NOT sandboxed), so it holds the
+  // secret; only the spawned CLI child is confined. A reattach that reaches here
+  // is safe: the stale-pane guard above already killed any persistent pane not
+  // stamped as isolated, so `willReattachPersistent` can now only be true for a
+  // pane spawned isolated (still the confined process).
+  let readIsolationCtx: V2IsolationContext | undefined;
+  if (willReadIsolate) {
+    const sessionDataDir = process.env.SESSION_DATA_DIR!;
+    readIsolationCtx = {
+      homeDir: homedir(),
+      botmuxHome: dirname(sessionDataDir),
+      sessionDataDir,
+      currentAppId: cfg.larkAppId,
+      extraDenyPaths: cfg.readDenyExtraPaths,
+    };
+    // Write this bot's OWN send-credential into its BOT_HOME (the same per-bot
+    // private storage as its CLI data; siblings' BOT_HOMEs are whole-denied).
+    // `botmux send` reads the secret from here instead of bots.json — so the
+    // secret never travels via env/argv (no cross-bot `ps aux` leak) and the CLI
+    // never needs to escape the sandbox.
+    try {
+      const credPath = sendCredFilePath(sessionDataDir, cfg.larkAppId);
+      mkdirSync(dirname(credPath), { recursive: true });
+      writeFileSync(
+        credPath,
+        JSON.stringify({ larkAppId: cfg.larkAppId, larkAppSecret: cfg.larkAppSecret, brand: cfg.brand }),
+        { mode: 0o600 },
+      );
+    } catch (e) {
+      log(`[read-isolation] WARN could not write send-cred file: ${(e as Error).message}`);
+    }
+  }
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
     workingDir: cfg.workingDir,
     resumeSessionId: effectiveCliSessionId,
-    initialPrompt: cfg.prompt || undefined,
+    initialPrompt: deferInitialPrompt ? undefined : (cfg.prompt || undefined),
     botName: cfg.botName,
     botOpenId: cfg.botOpenId,
+    larkAppId: cfg.larkAppId,
     locale: cfg.locale,
-    model: cfg.model,
+    model: ttadkGateway ? undefined : cfg.model,
     disableCliBypass: cfg.disableCliBypass === true,
+    skillPluginDir: cfg.skillPluginDir,
+    readIsolation: willReadIsolate,
   });
 
   // Extra args from env (CLI_DISABLE_DEFAULT_ARGS is removed — adapters own their defaults)
@@ -3606,25 +4551,13 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
       ? process.env.CLAUDE_CODE_RESUME_TOKEN_THRESHOLD ?? '2147483647'
       : undefined;
 
-  // Predict reattach vs fresh so the log line tells the truth. When a bmx-*
-  // tmux session is still alive, TmuxBackend.spawn ignores the bin/args and
-  // just `tmux attach-session`s — logging `Spawning: <new bin>` in that case
-  // is misleading and has cost real debugging time. (CliId-mismatch reattach
-  // is now blocked upstream in restoreActiveSessions / killStalePids.)
-  const persistentSessionName = effectiveBackendType === 'tmux'
-    ? TmuxBackend.sessionName(cfg.sessionId)
-    : effectiveBackendType === 'herdr'
-      ? HerdrBackend.sessionName(cfg.sessionId)
-      : effectiveBackendType === 'zellij'
-        ? ZellijBackend.sessionName(cfg.sessionId)
-      : undefined;
-  const willReattachPersistent = persistentSessionName
-    ? effectiveBackendType === 'tmux'
-      ? TmuxBackend.hasSession(persistentSessionName)
-      : effectiveBackendType === 'zellij'
-        ? ZellijBackend.hasSession(persistentSessionName)
-        : HerdrBackend.hasSession(persistentSessionName)
-    : false;
+  // Reattach vs fresh was predicted above (see willReattachPersistent) so the
+  // resume pre-flight could short-circuit on it; reuse it here so the log line
+  // tells the truth. When a bmx-* tmux session is still alive, TmuxBackend.spawn
+  // ignores the bin/args and just `tmux attach-session`s — logging
+  // `Spawning: <new bin>` in that case is misleading and has cost real
+  // debugging time. (CliId-mismatch reattach is now blocked upstream in
+  // restoreActiveSessions / killStalePids.)
   if (willReattachPersistent) {
     log(`Re-attaching to existing ${effectiveBackendType} session: ${persistentSessionName} (requested CLI: ${cliAdapter.resolvedBin})`);
   } else {
@@ -3662,6 +4595,13 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   // namespaced BOTMUX_LARK_APP_ID injected below; the worker keeps its own
   // bare creds (forkWorker) for lark-upload. See utils/child-env.ts.
   const childEnv = redactChildEnv(process.env);
+  // Put the daemon-written wrapper dir (~/.botmux/bin/botmux = THIS build) ahead of any
+  // stale npm-global botmux in PATH, so the agent's `botmux` is always this build. Matters
+  // most under read isolation: only this build has the send-cred reader — a shadowing stale
+  // build can't read bots.json (Seatbelt-denied) → `botmux send` fails "Bot not registered".
+  // (The tmux backend re-prepends this in its pane script after rcfile load; this covers the
+  // pty/direct-spawn path, whose child inherits childEnv.PATH directly.)
+  childEnv.PATH = `${join(homedir(), '.botmux', 'bin')}:${childEnv.PATH ?? ''}`;
   // §5 of botmux ask v0.1.7 — `botmux ask buttons` reads these to find the
   // daemon socket, route the card back to this thread, and resolve the
   // approver allowlist against session.owner. Missing env → exit 2.
@@ -3669,6 +4609,18 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   childEnv.BOTMUX_CHAT_ID = cfg.chatId;
   childEnv.BOTMUX_LARK_APP_ID = cfg.larkAppId;
   childEnv.BOTMUX_ROOT_MESSAGE_ID = cfg.rootMessageId;
+  // NOTE: under read isolation `botmux send` gets this bot's secret from the worker-
+  // written cred FILE in its BOT_HOME (send-cred.json, see sendCredFilePath) located
+  // via the BOTMUX_LARK_APP_ID above — NOT from the env. The secret is deliberately kept OUT
+  // of the child env so a sibling bot cannot recover it via `ps eww` / process-info
+  // (Seatbelt denies file reads, not process-metadata enumeration). Non-isolated bots
+  // read bots.json unchanged (send fallback in cli.ts).
+  // Inject an explicit false when disabled so child `botmux bots list` cannot
+  // drift from the daemon because of stale rcfile/tmux environment.
+  const chatBotDiscovery = resolveChatBotDiscoveryConfig();
+  childEnv.BOTMUX_LARK_LIST_BOTS_API_ENABLED = chatBotDiscovery.listBotsApiEnabled ? 'true' : 'false';
+  childEnv.BOTMUX_LARK_LIST_BOTS_API_TIMEOUT_MS = String(chatBotDiscovery.listBotsApiTimeoutMs);
+  if (cliAdapter.injectsReadyHook) childEnv.BOTMUX_READY_COMMAND = sessionReadyHookCommand();
   // Initial value only; long-lived panes get the latest turn via the JSON pid marker.
   if (cfg.turnId) childEnv.BOTMUX_TURN_ID = cfg.turnId;
   if (injectClaudeSandbox) childEnv.IS_SANDBOX = '1';
@@ -3679,6 +4631,33 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   // them past the server's global env.
   if (cliAdapter.spawnEnv) Object.assign(childEnv, cliAdapter.spawnEnv);
 
+  // v2 read isolation: point the CLI at its PER-BOT config dir (set AFTER spawnEnv so
+  // it overrides any adapter default). claude → CLAUDE_CONFIG_DIR, codex → CODEX_HOME.
+  // Both are in BOTMUX_INJECTED_ENV_KEYS so the tmux backend forwards them into the
+  // pane; without this the CLI falls back to the global ~/.claude|~/.codex which the
+  // Seatbelt wrapper denies → it can't read its own data and won't start.
+  if (isolationBotHome) {
+    if (claudeDataDir) childEnv.CLAUDE_CONFIG_DIR = claudeDataDir; // = <BOT_HOME>/claude
+    else childEnv.CODEX_HOME = join(isolationBotHome, 'codex');
+  }
+
+  // Per-bot env (bots.json `env`): extra vars for THIS bot's CLI only — e.g.
+  // ANTHROPIC_BASE_URL/ANTHROPIC_AUTH_TOKEN to run a bot on GLM/a 3rd-party
+  // provider, an HTTPS_PROXY, or a CLI feature flag. Passed as injectEnv (NOT
+  // merged into childEnv) so the tmux/zellij backends inject it via the per-pane
+  // `/usr/bin/env` prefix and never into the shared backing-server global env,
+  // keeping it from leaking across bots. Re-sanitized here (crossed IPC).
+  const perBotInjectEnv = sanitizePerBotEnv(cfg.env);
+  const perBotInjectKeys = Object.keys(perBotInjectEnv);
+  if (perBotInjectKeys.length) log(`Injecting ${perBotInjectKeys.length} per-bot env var(s): ${perBotInjectKeys.join(', ')}`);
+  const hermesUsesBotmuxSessionProfile = basename(cfg.cliPathOverride ?? '') === 'hermes-botmux-session';
+  hermesBridgeDbPath = cfg.cliId === 'hermes'
+    ? resolveHermesStateDbPath(
+      { ...childEnv, ...perBotInjectEnv },
+      { botmuxSessionProfile: hermesUsesBotmuxSessionProfile },
+    )
+    : undefined;
+
   // ── File sandbox (oncall): wrap the CLI in bwrap so it can only touch a
   // per-session project copy + de-identified config. The agent's `botmux send`
   // routes through a daemon-side outbox watcher (creds never enter the sandbox).
@@ -3686,6 +4665,63 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   let spawnBin = cliAdapter.resolvedBin;
   let spawnArgs = args;
   let spawnCwd = cfg.workingDir;
+
+  // Read isolation: wrap the whole CLI process in a macOS Seatbelt sandbox that
+  // denies reads of the sensitive paths (blocklist). The CLI bypasses its OWN
+  // sandbox (see adapter) so the outer wrapper is the sole enforcer. Non-darwin
+  // platforms already fail-closed at the gate above (Linux bwrap is a TODO).
+  if (readIsolationCtx) {
+    // Seatbelt matches CANONICAL paths (it resolves symlinks), so realpath every
+    // deny/allow before emitting the profile — otherwise a sensitive root reached
+    // through a symlinked prefix (e.g. a symlinked home / SESSION_DATA_DIR) would
+    // silently fail-open (the /tmp→/private/tmp class of miss). realpath-if-exists:
+    // a non-existent path has nothing to read, so its literal form is harmless.
+    // The ROOT dirs are canonicalized FIRST (profileCtx) so the regex patterns —
+    // which can't be realpath'd as a result — are built on canonical prefixes too.
+    const canonical = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+    // v2 HYBRID model: whole-deny ~/.claude|~/.codex (F1 fix — own CLI data is redirected
+    // into BOT_HOME, readable) + surgical-deny only the cross-bot-SENSITIVE parts of the
+    // otherwise-readable ~/.botmux + system creds. Per-bot dirs (bots/, .lark-cli-bots/)
+    // are denied WHOLESALE and per-bot session files by filename PATTERN, so a newly-
+    // added bot is covered without cold-restarting this one and nothing enumerates
+    // sibling app ids; the own slice is re-opened via carve-outs — allow subpaths + a
+    // file-read-metadata traverse shim so Codex can realpath() its CODEX_HOME through
+    // the denied parent. Admin readDenyExtraPaths become FINAL denies (win over the
+    // own-allow).
+    const profileCtx: V2IsolationContext = {
+      ...readIsolationCtx,
+      homeDir: canonical(readIsolationCtx.homeDir),
+      botmuxHome: canonical(readIsolationCtx.botmuxHome),
+      sessionDataDir: canonical(readIsolationCtx.sessionDataDir),
+    };
+    const denyPaths = buildV2DenyPaths(profileCtx).map(canonical);
+    const denyRegexes = buildV2DenyRegexes(profileCtx);
+    const carve = buildV2CarveOuts(profileCtx);
+    const allowPaths = carve.allowPaths.map(canonical);
+    const finalDenyPaths = carve.finalDenyPaths.map(canonical);
+    const traverseDirs = carve.traverseDirs.map(canonical);
+    if (!locateOnPath('sandbox-exec')) {
+      throw new Error(`[read-isolation] refusing to start session ${cfg.sessionId}: sandbox-exec not found`);
+    }
+    const profileDir = join(process.env.SESSION_DATA_DIR!, 'read-isolation');
+    mkdirSync(profileDir, { recursive: true });
+    const profilePath = join(profileDir, `${cfg.sessionId}.sb`);
+    writeFileSync(profilePath, buildSeatbeltProfile(denyPaths, allowPaths, finalDenyPaths, traverseDirs, denyRegexes), { mode: 0o600 });
+    seatbeltProfilePath = profilePath;
+    spawnArgs = ['-f', profilePath, spawnBin, ...spawnArgs];
+    spawnBin = 'sandbox-exec';
+    log(`[read-isolation] wrapping ${cliAdapter.id} in Seatbelt: sandbox-exec -f ${profilePath}`);
+  }
+  // [read-isolation] Fresh isolated spawn on a persistent backend: stamp the pane
+  // with this daemon's boot id so a later suspend→resume reattach can be trusted
+  // (see the stale-pane guard above). pty needs no marker (never reattached).
+  if (readIsolationCtx && persistentSessionName && !willReattachPersistent) {
+    try {
+      const markerDir = join(process.env.SESSION_DATA_DIR!, 'read-isolation');
+      mkdirSync(markerDir, { recursive: true });
+      writeFileSync(join(markerDir, `${cfg.sessionId}.boot`), cfg.daemonBootId ?? '', { mode: 0o600 });
+    } catch { /* non-fatal: worst case a same-lifetime reattach cold-spawns instead */ }
+  }
   // Sandbox wraps the spawned binary in bwrap. Works for pty (PtyBackend runs
   // bwrap directly) and tmux (the tmux pane's command becomes `bwrap … -- cli`);
   // env is carried via bwrap --setenv (see prepareSandbox), not the backend.
@@ -3742,6 +4778,9 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
           hidePaths: cfg.sandboxHidePaths ?? [],
           authPaths: cliAdapter.authPaths,
           extraExecPaths: cliAdapter.sandboxExtraExecPaths?.(),
+          readonlyRoots: cfg.skillReadonlyRoots ?? [],
+          userReadonlyPaths: cfg.sandboxReadonlyPaths ?? [],
+          net: cfg.sandboxNetwork !== false,
         });
         if (sbx) {
           spawnBin = sbx.bin;
@@ -3774,15 +4813,46 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   // bin 走 PATH 解析），无需 wrapper 脚本、跨系统。aiden x claude 形态会剥掉 aiden 拒收的
   // --settings（见 buildWrappedLaunch）。与文件沙盒互斥：沙盒已把命令重写成 bwrap，叠加
   // 前缀会破坏隔离，故 sandboxOn 时跳过并告警（网关 + oncall 沙盒本就不是合理组合）。
+  // CJADK_INTERACTIVE is a cjadk-only knob we set on the cjadk wrapper branch
+  // below. Strip any value inherited from the daemon's own env first so a
+  // daemon launched under `cjadk feishu` (which exports it) can't leak it via
+  // the tmux env allowlist into EVERY bot's pane — only the cjadk branch should
+  // ever (re)set it. Harmless for non-cjadk CLIs (they don't read it), but this
+  // keeps the behaviour intentional rather than ambient. (Codex review note.)
+  delete (childEnv as Record<string, string>).CJADK_INTERACTIVE;
+
   if (cfg.wrapperCli && cfg.wrapperCli.trim()) {
     if (sandboxOn) {
       log(`wrapperCli="${cfg.wrapperCli}" ignored: file sandbox enabled and takes precedence (cannot combine launch prefix with bwrap)`);
     } else {
-      const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, (b) => locateOnPath(b) ?? b);
+      const launch = buildWrappedLaunch(cfg.wrapperCli, spawnArgs, (b) => locateOnPath(b) ?? b, {
+        ttadkModel: cfg.model,
+      });
       if (launch.bin) {
         spawnBin = launch.bin;
         spawnArgs = launch.args;
         log(`Launch prefix: spawning ${spawnBin} ${spawnArgs.slice(0, 2).join(' ')} … (cliId=${cfg.cliId})`);
+        // ttadk runs its launched agent through a gateway that pops an interactive
+        // model-picker unless `-m <model>` is given. buildWrappedLaunch injects
+        // `-m <bot.model || glm-5.1> --skip-check` into the ttadk prefix above
+        // (CoCo excluded — it takes no -m). The model is sourced from the bot's
+        // `model` config (editable in the dashboard), NOT baked into wrapperCli.
+        if (ttadkGateway) {
+          log(`ttadk launcher: model=${(cfg.model ?? '').trim() || 'glm-5.1 (default)'} injected as -m, suppressed on underlying ${cfg.cliId}`);
+        }
+        // cjadk runs its launched agent in an INTERACTIVE wrapper by default —
+        // a model/session selector at startup plus terminal quirks that fight
+        // botmux's automated input (the selector eats the first prompt; the
+        // pre-render lag fragments multi-line messages; follow-ups can stick in
+        // the input box). cjadk's own botmux integration (`cjadk feishu`, see its
+        // botmux-wrapper-writer) sets CJADK_INTERACTIVE=0 to disable all of that.
+        // We mirror it here so a `cjadk <agent>` wrapperCli is driven the way
+        // cjadk intends — no selector, clean soft-newline input. Keyed on the
+        // wrapper's leading token so only cjadk launches are affected.
+        if (parseWrapperCli(cfg.wrapperCli)[0] === 'cjadk') {
+          (childEnv as Record<string, string>).CJADK_INTERACTIVE = '0';
+          log('cjadk launcher: set CJADK_INTERACTIVE=0 (non-interactive, mirrors cjadk feishu wrapper)');
+        }
       }
     }
   }
@@ -3792,6 +4862,8 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
     cols: PTY_COLS,
     rows: PTY_ROWS,
     env: childEnv as Record<string, string>,
+    injectEnv: perBotInjectKeys.length ? perBotInjectEnv : undefined,
+    launchShell: lastInitConfig?.launchShell,
   });
 
   // Write CLI PID marker so agent-facing subcommands (`botmux send`, etc.)
@@ -3809,6 +4881,42 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
       log(`Failed to write CLI PID marker: ${err.message}`);
     }
   }
+
+  // wrapperCli launcher (e.g. `aiden x claude`): the pid wired above is the
+  // LAUNCHER's, but it forks the real CLI (real Claude Code, Codex, …) as a
+  // child — and it's THAT child, not the launcher, that writes
+  // ~/.claude/sessions/<pid>.json and owns the transcript jsonl. With the
+  // launcher pid, resolveJsonlFromPid / findOpenClaudeSessionIds (both keyed on
+  // bridgeCliPid / backend.cliPid) find nothing, so the bridge stays pinned to a
+  // path the real CLI never writes — the model's turns never drive working/idle
+  // transitions and `botmux send`-less turns aren't forwarded. This resolver
+  // BFS-finds the real descendant pid and rewires backend.cliPid + bridgeCliPid;
+  // the bridge's 1s pid-follow poller then re-points to the CLI's real jsonl.
+  // Invoked from BOTH the synchronous pid path (tmux/pty, below) and the late
+  // pid fallback (zellij, where getChildPid() is null at spawn) so every backend
+  // is covered. No-op without an effective wrapperCli, and under sandbox (where
+  // wrapperCli is ignored, so there is no launcher indirection). session-id
+  // MARKER inference is unaffected (the launcher-pid marker is still a valid
+  // ancestor of an in-CLI `botmux send`, and the env fallback covers it too).
+  const startWrapperRealPidResolve = (launcherPid: number): void => {
+    if (!cfg.wrapperCli || !cfg.wrapperCli.trim() || sandboxOn || !claudeDataDir) return;
+    const targetCliId = cfg.cliId as CliId;
+    scheduleWrapperRealCliPid(launcherPid, {
+      findRealPid: (lp) => findLaunchedCliPid(lp, targetCliId),
+      getBackend: () => backend,
+      getChildPid: () => backend?.getChildPid?.(),
+      applyRealPid: (realPid) => {
+        log(`wrapperCli "${cfg.wrapperCli}": resolved real CLI pid ${realPid} under launcher ${launcherPid} (cliId=${targetCliId}); rewiring session discovery + bridge`);
+        (backend as TmuxBackend | PtyBackend | ZellijBackend).cliPid = realPid;
+        // Per-tick maybeFollowSessionRotationViaPid (bridge 1s poller) reads the
+        // module-level bridgeCliPid and re-points to the real CLI's jsonl.
+        bridgeCliPid = realPid;
+      },
+      schedule: (fn, ms) => { setTimeout(fn, ms); },
+    });
+  };
+  if (cliPid) startWrapperRealPidResolve(cliPid);
+  if (cliPid) observeCursorCliSessionId(cliPid);
 
   // Wire pid + cwd so the claude-code adapter's writeInput can read
   // ~/.claude/sessions/<pid>.json — the spawn-time pid-state record. Its
@@ -3851,6 +4959,11 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
           (backend as TmuxBackend | PtyBackend | ZellijBackend).cliPid = pid;
           (backend as TmuxBackend | PtyBackend | ZellijBackend).cliCwd = cfg.workingDir;
         }
+        // wrapperCli under a late-pid backend (zellij): `pid` here is still the
+        // LAUNCHER. Kick the descendant resolver so the bridge gets the real CLI
+        // pid too (mirrors the synchronous path above). No-op for non-wrapperCli.
+        startWrapperRealPidResolve(pid);
+        observeCursorCliSessionId(pid, 'async');
         return;
       }
       if (++attempts < 25) setTimeout(resolveCliPidLate, 120); // ~3s budget
@@ -3882,6 +4995,11 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
       dataDir: claudeDataDir,
     });
   }
+
+  // (wrapperCli real-CLI-pid resolution is wired earlier — see
+  // startWrapperRealPidResolve, invoked from both the synchronous pid path and
+  // the zellij late-pid fallback — so the bridge above gets re-pointed to the
+  // launcher's real CLI child for every backend type.)
 
   // Structured transcript bridge fallback: if the model finishes without
   // calling `botmux send`, harvest the final answer from the CLI transcript
@@ -3936,6 +5054,19 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
     } else {
       codexBridgeStartTimer();
     }
+  } else if (cfg.cliId === 'pi') {
+    const piSessionId = effectiveCliSessionId ?? effectiveAdapterSessionId;
+    if (piSessionId) {
+      const transcriptPath = findPiTranscriptBySessionId(piSessionId, cfg.workingDir);
+      if (transcriptPath) {
+        codexBridgeAttach(transcriptPath, effectiveResume ? 'baseline-existing' : 'fresh-empty');
+      } else {
+        codexBridgePendingSessionId = piSessionId;
+        codexBridgeStartTimer();
+      }
+    } else {
+      codexBridgeStartTimer();
+    }
   }
 
   // Arm the ready-gate for FRESH Claude-family spawns (which inject the
@@ -3951,6 +5082,7 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   if (readySignalTimer) { clearTimeout(readySignalTimer); readySignalTimer = null; }
   if (readyFlushSettleTimer) { clearTimeout(readyFlushSettleTimer); readyFlushSettleTimer = null; }
   isSettlingFirstFlush = false;
+  promptReadyDetectedDuringSettle = false;
   // Reset quiescence baseline so the settle measures silence from THIS spawn.
   lastPtyOutputAtMs = Date.now();
   if (shouldArmReadyGate({
@@ -3969,7 +5101,7 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
 
   // Set up idle detection
   idleDetector = new IdleDetector(cliAdapter);
-  idleDetector.onIdle(() => {
+  idleDetector.onIdle(async () => {
     log('Prompt detected (idle)');
     // Bridge drain MUST run before markPromptReady() — the latter calls
     // flushPending() which can immediately fire the next queued message
@@ -3987,6 +5119,16 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
   backend.onData(onPtyData);
   backend.onExit((code, signal) => {
     log(`${cliName()} exited (code: ${code}, signal: ${signal})`);
+    const logTail = recentTerminalLogTail();
+    // Don't park a diagnostic shell here: most exits are immediately
+    // auto-restarted by the daemon, so an inline park would just be torn down
+    // again (a wasted tmux session + .ansi write on every restart). Instead
+    // report whether we COULD park; the daemon asks us to (park_diagnostic) only
+    // when it actually gives up restarting (crash loop). Stash the exit reason
+    // for that deferred park.
+    lastCliExitCode = code;
+    lastCliExitSignal = signal;
+    const canParkDiagnostic = !lastInitConfig?.adoptMode && effectiveBackendType === 'tmux' && !!sessionId;
     // Inputs written but not yet consumed (no idle since the write) die with
     // the CLI — codex crashing mid-submit never records them, and the fresh
     // respawn comes up empty. Stash them so the next spawnCli re-queues and
@@ -3997,42 +5139,67 @@ function spawnCli(cfg: Extract<DaemonToWorker, { type: 'init' }>): void {
     }
     backend = null;
     isPromptReady = false;
-    send({ type: 'claude_exit', code, signal });
+    send({ type: 'claude_exit', code, signal, logTail, canParkDiagnostic });
   });
 
   if (isPipeMode && backend && 'isReattach' in backend && backend.isReattach) {
     log(`Re-attached to existing ${effectiveBackendType} session via pipe backend: ${persistentSessionName}`);
     seedBackendScreen(`${effectiveBackendType} reattach`, backend);
+    scheduleReattachIdleProbe(`${effectiveBackendType} reattach`, backend);
   }
 
-  // Fallback: if the CLI takes too long to show its prompt (e.g. slow
-  // plugin init, or a spinner blocks the idle detector), unblock screen
-  // updates AND deliver any queued prompts so the first user message
-  // isn't stranded until the second message arrives. markNewTurn() sets a
-  // clean baseline at the current cursor position so only content written
-  // *after* this point appears in the card.
-  setTimeout(() => {
-    if (awaitingFirstPrompt) {
-      awaitingFirstPrompt = false;
-      renderer?.markNewTurn();
-      log('First prompt timeout — enabling screen updates and flushing queued messages');
-      // For type-ahead adapters (Codex/CoCo/TRAE/Claude) the TUI is booted
-      // enough to park input even if the idle detector hasn't fired yet.
-      // Directly invoking markPromptReady() would claim the CLI is idle
-      // while it's still mid-boot, so flushPending() alone is safer — it
-      // respects typeAheadAllowed and drains pendingMessages now.
-      if (cliAdapter?.supportsTypeAhead) flushPending();
+  // Fallback: if the CLI takes too long to show its prompt (e.g. slow plugin
+  // init, or a spinner blocks the idle detector), unblock screen updates AND
+  // deliver any queued prompts so the first user message isn't stranded until
+  // the second message arrives. Some adapters opt into deferring the soft
+  // fallback until readyPattern, but still get a hard cap below.
+  // markNewTurn() sets a clean baseline at the current cursor position so only
+  // content written *after* this point appears in the card.
+  const firstPromptBackend = backend;
+  const releaseFirstPromptTimeout = (elapsedMs: number, forced: boolean): void => {
+    if (!awaitingFirstPrompt || backend !== firstPromptBackend) return;
+    if (!shouldReleaseFirstPromptTimeout({
+      deferFirstPromptTimeoutUntilReady: cliAdapter?.deferFirstPromptTimeoutUntilReady === true,
+      hasReadyPattern: !!cliAdapter?.readyPattern,
+      elapsedMs,
+      hardTimeoutMs: FIRST_PROMPT_HARD_TIMEOUT_MS,
+    })) {
+      const hardWaitMs = Math.max(0, FIRST_PROMPT_HARD_TIMEOUT_MS - elapsedMs);
+      log(`First prompt timeout — ${cliName()} still waiting for readyPattern before flushing queued messages`);
+      const hardTimer = setTimeout(() => releaseFirstPromptTimeout(FIRST_PROMPT_HARD_TIMEOUT_MS, true), hardWaitMs);
+      hardTimer.unref?.();
+      return;
     }
-  }, 15_000);
+
+    awaitingFirstPrompt = false;
+    renderer?.markNewTurn();
+    log(forced
+      ? `WARN First prompt hard timeout — ${cliName()} readyPattern did not arrive; forcing queued message flush`
+      : 'First prompt timeout — enabling screen updates and flushing queued messages');
+    if (backend && cliAdapter?.busyPattern && probeBusyPatternIdle(`${cliName()} first-prompt-timeout`, backend)) {
+      return;
+    }
+    // For type-ahead adapters (Codex/CoCo/Claude/TraeX) the TUI is usually booted
+    // enough to park input even if the idle detector hasn't fired yet. Directly
+    // invoking markPromptReady() would claim the CLI is idle while it's still
+    // mid-boot, so flushPending() alone is safer — it respects typeAheadAllowed
+    // and drains pendingMessages now.
+    if (cliAdapter?.supportsTypeAhead) flushPending();
+  };
+  setTimeout(() => releaseFirstPromptTimeout(FIRST_PROMPT_TIMEOUT_MS, false), FIRST_PROMPT_TIMEOUT_MS);
 }
 
 function killCli(): void {
+  destroyCrashDiagnosticTerminal('killCli');
   idleDetector?.dispose();
   idleDetector = null;
+  stopReattachIdleProbe();
+  stopBusyPatternIdleProbe();
   // Cancel any pending ready-gate fallback / settle timers; spawnCli re-arms on respawn.
   if (readySignalTimer) { clearTimeout(readySignalTimer); readySignalTimer = null; }
   if (readyFlushSettleTimer) { clearTimeout(readyFlushSettleTimer); readyFlushSettleTimer = null; }
   isSettlingFirstFlush = false;
+  promptReadyDetectedDuringSettle = false;
   stopScreenAnalyzer();
   stopScreenUpdates();
   backend?.kill();
@@ -4079,9 +5246,12 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         res.end('Bad Request');
         return;
       }
-      const hasWrite = url.searchParams.get('token') === writeToken;
+      const tokenMatches = url.searchParams.get('token') === writeToken;
+      const { hasWrite, platformReadonly } = resolveTerminalWriteForReq(req, tokenMatches);
+      const loginHdr = req.headers['x-botmux-login-url'];
+      const loginUrl = typeof loginHdr === 'string' && /^https?:\/\/[^"'<>\s]+$/.test(loginHdr) ? loginHdr : '';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(getTerminalHtml(hasWrite));
+      res.end(getTerminalHtml(hasWrite, platformReadonly, loginUrl));
     });
 
     wss = new WebSocketServer({ server: httpServer });
@@ -4097,7 +5267,8 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         ws.close(1008, 'Bad Request');
         return;
       }
-      const hasWrite = url.searchParams.get('token') === writeToken;
+      const tokenMatches = url.searchParams.get('token') === writeToken;
+      const { hasWrite } = resolveTerminalWriteForReq(req, tokenMatches);
       if (hasWrite) authedClients.add(ws);
       log(`WS client connected (total: ${wsClients.size}, write: ${hasWrite})`);
 
@@ -4114,7 +5285,13 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         // byte-for-byte (empty, separators, etc.) are not retransmitted, so
         // the earlier frame "bleeds through" — visible as a second
         // banner/prompt stacked above the new layout when scrolling up.
-        const tmuxTarget = lastInitConfig?.adoptTmuxTarget ?? TmuxBackend.sessionName(sessionId);
+        // While a crash diagnostic shell is parked it lives under bmx-diag-<sid>
+        // (not the live CLI's bmx-<sid>), so attach there to surface the startup
+        // error; otherwise attach the normal backing session.
+        const tmuxTarget = lastInitConfig?.adoptTmuxTarget
+          ?? (crashDiagnosticTmuxParked
+            ? TmuxBackend.diagnosticSessionName(sessionId)
+            : TmuxBackend.sessionName(sessionId));
         let cp: pty.IPty | null = null;
         const pendingInput: string[] = [];
 
@@ -4182,7 +5359,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         // Each WS client gets its own `zellij attach` PTY sized to the browser.
         // zellij sizes the (shared) pane to the SMALLEST attached client, so
         // when the user's terminal is detached the web client governs the size
-        // → fully browser-responsive (申晗's insight, verified), never resizing
+        // → fully browser-responsive (browser-responsiveness insight, verified), never resizing
         // the user's terminal beyond min(theirs, browser). Locked-mode config
         // (cleared keybinds) makes every keystroke reach the codex pane instead
         // of being swallowed as a zellij shortcut. Bonus: raw byte stream — none
@@ -4262,7 +5439,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
         // ownsSession=false so resize() is a no-op; zellij drives via
         // dump-screen). The client's FitAddon sizes its xterm to the browser,
         // but the snapshot lines carry the PANE's width — any mismatch wraps the
-        // full-width TUI box lines and garbles the layout (the misalignment 申晗
+        // full-width TUI box lines and garbles the layout (the misalignment 示例用户
         // saw). Pin the client xterm to the pane's fixed size via a botmux OSC
         // (sent BEFORE the seed so the client resizes before rendering it).
         if (lastInitConfig?.adoptMode && isObserveBackend(backend)) {
@@ -4285,7 +5462,13 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
             if (msg.type === 'resize' && msg.cols > 0 && msg.rows > 0) {
               backend?.resize(msg.cols, msg.rows);
             } else if (msg.type === 'input' && typeof msg.data === 'string') {
-              if (!authedClients.has(ws)) return; // read-only
+              if (!authedClients.has(ws)) {
+                // Read-only: allow ONLY wheel scroll sequences (SGR buttons 64-67).
+                // Scrolling the CLI's own view is non-destructive and lets read-only
+                // viewers page back through an alt-screen TUI's history (Claude etc.,
+                // which has no local scrollback). Everything else is dropped.
+                if (!/^(\x1b\[<6[4-7];\d+;\d+M)+$/.test(msg.data)) return;
+              }
               backend?.write(msg.data);
             }
           } catch { /* ignore non-JSON or bad messages */ }
@@ -4307,7 +5490,7 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
   });
 }
 
-function getTerminalHtml(hasWrite: boolean): string {
+function getTerminalHtml(hasWrite: boolean, platformReadonly = false, loginUrl = ''): string {
   const label = sessionId.substring(0, 8);
   return `<!DOCTYPE html>
 <html>
@@ -4315,6 +5498,7 @@ function getTerminalHtml(hasWrite: boolean): string {
 <meta charset="utf-8">
 <meta id="vp" name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>${cliName()} - ${label}</title>
+<link rel="icon" type="image/png" href="${TERMINAL_FAVICON_DATA_URI}">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5/css/xterm.min.css">
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
@@ -4354,11 +5538,17 @@ body.touch #terminal .xterm-screen *{
   background:rgba(247,118,142,0.12);border:1px solid rgba(247,118,142,0.35);border-radius:4px;
   backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}
 #readonly-banner.show{display:inline-block}
+#login-banner{display:none;position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:50;
+  padding:4px 10px;font:12px monospace;color:#e0af68;white-space:nowrap;text-decoration:none;cursor:pointer;
+  background:rgba(224,175,104,0.12);border:1px solid rgba(224,175,104,0.35);border-radius:4px;
+  backdrop-filter:blur(4px);-webkit-backdrop-filter:blur(4px)}
+#login-banner.show{display:inline-block}
 </style>
 </head>
 <body>
 <div id="terminal"></div>
 <div id="readonly-banner">只读模式 · 无写入权限</div>
+${loginUrl ? `<a id="login-banner" href="${loginUrl}" target="_top" rel="noopener">owner 登录后可操作 →</a>` : '<div id="login-banner">owner 登录后可操作</div>'}
 <div id="toolbar">
   <button data-k="esc">Esc</button>
   <button data-k="ctrlc">^C</button>
@@ -4380,7 +5570,11 @@ body.touch #terminal .xterm-screen *{
 var isTouch='ontouchstart'in window||navigator.maxTouchPoints>0;
 if(isTouch){document.getElementById('vp').content='width=1100,viewport-fit=cover';document.body.classList.add('touch');}
 var hasToken=${hasWrite};
-if(!hasToken){var _rb=document.getElementById('readonly-banner');_rb.classList.add('show');_rb.addEventListener('click',function(){_rb.classList.remove('show')});}
+var platformReadonly=${platformReadonly};
+if(!hasToken){
+  if(platformReadonly){var _lb=document.getElementById('login-banner');_lb.classList.add('show');}
+  else{var _rb=document.getElementById('readonly-banner');_rb.classList.add('show');_rb.addEventListener('click',function(){_rb.classList.remove('show')});}
+}
 
 var term=new Terminal({
   theme:{background:'#1a1b26',foreground:'#a9b1d6',cursor:'#c0caf5',
@@ -4408,6 +5602,45 @@ try{
   try{term.loadAddon(new CanvasAddon.CanvasAddon())}catch(_e2){}
 }
 fit.fit();
+// xterm parses writes asynchronously.  On a brand-new page the first tmux /
+// zellij frame (or relay history seed) can therefore finish after the browser
+// has initialised the viewport scrollbar, leaving that viewport at scrollTop=0
+// even though the buffer already contains newer rows.  Follow only the initial
+// write burst and explicitly settle at the bottom.  Any deliberate user scroll
+// cancels this so loading a busy session never fights the reader.
+var _initialFollow=true,_initialFollowT=0;
+function _cancelInitialFollow(){
+  if(!_initialFollow)return;
+  _initialFollow=false;clearTimeout(_initialFollowT);
+}
+function _settleInitialBottom(){
+  if(!_initialFollow)return;
+  try{term.scrollToBottom()}catch(_e){}
+  clearTimeout(_initialFollowT);
+  _initialFollowT=setTimeout(function(){
+    if(!_initialFollow)return;
+    try{term.scrollToBottom()}catch(_e){}
+    _initialFollow=false;
+  },500);
+}
+var _initialViewport=term.element&&term.element.querySelector('.xterm-viewport');
+var _initialTerminalRoot=document.getElementById('terminal');
+if(_initialTerminalRoot){
+  // Listen above xterm's own root: its wheel handler can stop propagation at
+  // the target, while this ancestor still sees capture-phase user intent.
+  _initialTerminalRoot.addEventListener('wheel',_cancelInitialFollow,{capture:true,passive:true});
+  _initialTerminalRoot.addEventListener('touchstart',_cancelInitialFollow,{capture:true,passive:true});
+}
+if(_initialViewport){
+  _initialViewport.addEventListener('pointerdown',function(e){
+    // A pointer press on the native scrollbar targets the viewport itself;
+    // presses on terminal cells target the screen/canvas and keep following.
+    if(e.target===_initialViewport)_cancelInitialFollow();
+  },{capture:true});
+}
+window.addEventListener('keydown',function(e){
+  if(e.key==='PageUp'||e.key==='PageDown'||e.key==='Home'||e.key==='End')_cancelInitialFollow();
+},{capture:true});
 // ── OSC 52 clipboard ──
 var _clipBuf='';
 function _doCopy(text){
@@ -4461,7 +5694,7 @@ function sendResize(){
 // Debounce viewport resize: mobile fires a burst of window.resize as the address
 // bar / on-screen keyboard show & hide, and an un-debounced fit→resize on each
 // reflows the (shared) zellij pane every frame — the status bar toggles and the
-// text re-wraps, i.e. the flicker 申晗 saw. Coalesce to the settled size.
+// text re-wraps, i.e. the reported flicker. Coalesce to the settled size.
 function onViewportResize(){
   clearTimeout(_rzT);
   _rzT=setTimeout(function(){if(!fixedSize){try{fit.fit()}catch(e){}}sendResize()},250);
@@ -4493,18 +5726,74 @@ window.addEventListener('resize',onViewportResize);
     // Intercept OSC 52 clipboard sequence from tmux (set-clipboard on)
     var m=data.match(/\\x1b\\]52;[^;]*;([A-Za-z0-9+/=]+)(?:\\x07|\\x1b\\\\)/);
     if(m){try{_clipBuf=new TextDecoder().decode(Uint8Array.from(atob(m[1]),function(c){return c.charCodeAt(0)}));_doCopy(_clipBuf);_showCopied()}catch(ex){}}
-    term.write(data);
+    term.write(data,_settleInitialBottom);
   };
   ws.onclose=function(){ws_=null;el.textContent='disconnected';el.className='err';setTimeout(connect,2000)};
   ws.onerror=function(){ws.close()};
 })();
 
-// ── Read-only scroll handling ──
-if(!hasToken&&!${isTmuxMode && !isPipeMode}){
-  // Non-tmux read-only: CLI mouse mode blocks local scroll, override with scrollLines
+// ── Wheel / touch scroll handling ──
+// Alt-screen + mouse-mode CLIs (e.g. Claude Code) keep NO scrollback in xterm OR
+// tmux — their whole transcript is redrawn by the app inside the fixed alt-screen
+// grid, so term.scrollLines() reveals nothing. In the alternate buffer we forward
+// scrolling as SGR mouse-wheel events so the CLI scrolls its own transcript and
+// repaints (works in read-only too: the server only lets wheel sequences through).
+// Normal-buffer CLIs keep xterm's native scrollback scroll. Capture-phase +
+// stopPropagation pre-empts xterm's own handler. Skipped for pure tmux/zellij
+// ATTACH (gate), where the attach client owns scrolling via copy-mode.
+//
+// Accumulate intended scroll DISTANCE (px) and emit one wheel tick per STEP px —
+// decoupled from how many wheel/touch events the browser fires per gesture
+// (high-res trackpads fire dozens), so a small gesture stays a small scroll and
+// doesn't compound into a whole screen. px<0 = scroll up (toward history). The
+// per-call cap stops a single huge delta (page tick / fling) from over-firing.
+var _scrollAccum=0;var _SCROLL_STEP=33;
+// Map a viewport pixel (clientX/Y) to a 1-based terminal cell "col;row", clamped to
+// the grid. The forwarded SGR wheel event MUST carry the cell UNDER THE POINTER, the
+// way a physical terminal reports it: zone-routed alt-screen TUIs — OpenCode (Bubble
+// Tea + bubblezone) — only scroll when the wheel lands inside the messages viewport's
+// mouse zone. A fixed (1,1) is the top-left border, outside that zone, so every
+// forwarded wheel was dropped and OpenCode wouldn't scroll at all. Coordinate-agnostic
+// CLIs (Claude Code etc.) scroll regardless of coords, which is why ONLY OpenCode broke.
+// Fall back to the grid CENTRE (never 1,1) when the screen geometry can't be read.
+function _cellAt(clientX,clientY){
+  var col=(term.cols>>1)+1,row=(term.rows>>1)+1;
+  try{
+    var sc=term.element&&term.element.querySelector('.xterm-screen');
+    var r=sc&&sc.getBoundingClientRect();
+    if(r&&r.width>0&&r.height>0){
+      col=Math.floor((clientX-r.left)/(r.width/term.cols))+1;
+      row=Math.floor((clientY-r.top)/(r.height/term.rows))+1;
+    }
+  }catch(_e){}
+  if(col<1)col=1;else if(col>term.cols)col=term.cols;
+  if(row<1)row=1;else if(row>term.rows)row=term.rows;
+  return col+';'+row;
+}
+function _fwdScroll(px,coord){
+  if(!ws_||ws_.readyState!==1)return;
+  coord=coord||(((term.cols>>1)+1)+';'+((term.rows>>1)+1)); // never (1,1)
+  _scrollAccum+=px;var data='',n=0;
+  while(Math.abs(_scrollAccum)>=_SCROLL_STEP&&n<6){
+    var up=_scrollAccum<0; // px<0 → wheel-up (history)
+    data+='\\x1b[<'+(up?64:65)+';'+coord+'M';
+    _scrollAccum+=up?_SCROLL_STEP:-_SCROLL_STEP;n++;
+  }
+  if(data)ws_.send(JSON.stringify({type:'input',data:data}));
+}
+if(!${isTmuxMode && !isPipeMode}){
   document.getElementById('terminal').addEventListener('wheel',function(e){
-    e.preventDefault();term.scrollLines(e.deltaY>0?3:-3);
-  },{passive:false});
+    if(term.buffer.active.type!=='alternate'){
+      // Normal buffer: xterm scrolls its own scrollback natively. In read-only a
+      // mouse-mode CLI could swallow the wheel, so drive scrollback directly.
+      if(!hasToken){e.preventDefault();e.stopPropagation();term.scrollLines(e.deltaY>0?3:-3);}
+      return;
+    }
+    e.preventDefault();e.stopPropagation();
+    // Normalise deltaMode to px: line→~16px, page→~one screen.
+    var px=e.deltaMode===1?e.deltaY*16:e.deltaMode===2?e.deltaY*term.rows*16:e.deltaY;
+    _fwdScroll(px,_cellAt(e.clientX,e.clientY)); // report the cell under the pointer
+  },{capture:true,passive:false});
 }
 
 // ── Touch shortcut toolbar ──
@@ -4534,11 +5823,30 @@ if(isTouch&&hasToken){
   }
 }
 
-// Single-finger touch scrolling is handled natively by xterm's own Viewport
-// (handleTouchMove → scrollTop), so no custom handler here — a parallel one
-// would double-drive scrollTop and fight xterm.  overscroll-behavior:none on
-// .xterm-viewport (see <style>) kills the iOS rubber-band; the WebGL/Canvas
-// renderer above is what actually makes scrolling over text smooth.
+// Single-finger touch scrolling: normal-buffer CLIs use xterm's own Viewport
+// (handleTouchMove → scrollTop) natively. Alt-screen CLIs (Claude) have no xterm
+// scrollback, so native touch scroll does nothing — mirror the wheel fix and
+// forward the drag to the CLI as SGR wheel events so it scrolls its own
+// transcript. Only the alternate buffer is intercepted (capture + stopPropagation);
+// the normal buffer falls through to xterm untouched, so no double-drive of
+// scrollTop. overscroll-behavior:none (see <style>) kills the iOS rubber-band.
+if(!${isTmuxMode && !isPipeMode}){
+  var _tTerm=document.getElementById('terminal');
+  var _tLastY=null;
+  _tTerm.addEventListener('touchstart',function(e){
+    if(e.touches.length===1)_tLastY=e.touches[0].clientY;
+  },{capture:true,passive:true});
+  _tTerm.addEventListener('touchmove',function(e){
+    // Normal buffer / multi-touch / no start → let xterm (or the browser) handle it.
+    if(term.buffer.active.type!=='alternate'||_tLastY===null||e.touches.length!==1)return;
+    e.preventDefault();e.stopPropagation();
+    var y=e.touches[0].clientY;
+    // finger drags down (y grows) → px<0 → scroll up (history); report the touched cell
+    _fwdScroll(_tLastY-y,_cellAt(e.touches[0].clientX,y));
+    _tLastY=y;
+  },{capture:true,passive:false});
+  _tTerm.addEventListener('touchend',function(){_tLastY=null;},{capture:true,passive:true});
+}
 </script>
 </body>
 </html>`;
@@ -4547,10 +5855,13 @@ if(isTouch&&hasToken){
 // ─── IPC Communication ───────────────────────────────────────────────────────
 
 function send(msg: WorkerToDaemon): void {
-  if (isWorkflowWorker() && msg.type === 'final_output') {
+  const payload: WorkerToDaemon = msg.type === 'final_output' && sessionId
+    ? { ...msg, sessionId }
+    : msg;
+  if (isWorkflowWorker() && payload.type === 'final_output') {
     workflowFinalOutputSent = true;
   }
-  process.send?.(msg);
+  process.send?.(payload);
 }
 
 function log(msg: string): void {
@@ -4620,10 +5931,31 @@ process.on('message', async (raw: unknown) => {
 
         // Queue the initial prompt — flushed when CLI shows idle.
         // Adapters with passesInitialPromptViaArgs (e.g. Gemini -i) bake the
-        // prompt into CLI args, so we skip queuing to avoid double-send.
-        // Bridge mark is deferred to flushPending — see flushPending
-        // comment for why marking at enqueue is wrong.
-        if (msg.prompt && !cliAdapter?.passesInitialPromptViaArgs) {
+        // prompt into CLI args, so we normally skip queuing to avoid double-send.
+        // EXCEPTION: when this bot has startupCommands, spawnCli deliberately did
+        // NOT bake the prompt (deferInitialPrompt) so the commands can precede it
+        // — so we MUST queue it here. shouldDeferInitialPromptForStartup mirrors
+        // spawnCli's decision exactly. Bridge mark is deferred to flushPending.
+        // lastSpawnEffectiveResume was just written by spawnCli(msg) above, so
+        // this mirrors spawnCli's resume-defer condition exactly (incl. the
+        // Tier-1/Tier-2 fresh demotion, which clears the flag). Adopt spawns
+        // return from spawnCli before that write — exclude them explicitly so
+        // the stale module-level value can't leak in.
+        const deferInitialPrompt = shouldDeferInitialPromptForStartup({
+          hasStartupCommands: !!msg.startupCommands?.length,
+          adoptMode: msg.adoptMode === true,
+          passesInitialPromptViaArgs: cliAdapter?.passesInitialPromptViaArgs === true,
+        }) || (msg.adoptMode !== true && lastSpawnEffectiveResume && cliAdapter?.initialPromptArgsIgnoredOnResume === true);
+        if (msg.prompt && cliAdapter?.passesInitialPromptViaArgs && !deferInitialPrompt && codexBridgeFallbackActive()) {
+          // Args-baked first prompts (notably Pi) never pass through the normal
+          // 'message' IPC path, so the structured bridge would otherwise see the
+          // transcript final answer with no pending turn to attribute it to.
+          // Mark it here before the CLI starts processing; late-attach is fine
+          // because CodexBridgeQueue is path-agnostic until ingest discovers the
+          // transcript file.
+          codexBridgeMarkPendingTurn(msg.prompt, msg.turnId);
+        }
+        if (msg.prompt && (!cliAdapter?.passesInitialPromptViaArgs || deferInitialPrompt)) {
           pendingMessages.push({ content: msg.prompt, turnId: msg.turnId });
         }
 
@@ -4644,6 +5976,16 @@ process.on('message', async (raw: unknown) => {
       const content = msg.content;
       currentBotmuxTurnId = msg.turnId;
       writeCliPidMarker();
+      if (!backend && crashDiagnosticStopped && lastInitConfig && !lastInitConfig.adoptMode) {
+        log('Message received after crash-loop stop; retrying CLI start');
+        destroyCrashDiagnosticTerminal('retry after message');
+        stopScreenAnalyzer();
+        stopScreenUpdates();
+        awaitingFirstPrompt = true;
+        startScreenUpdates();
+        startScreenAnalyzer();
+        spawnCli({ ...lastInitConfig, resume: true, prompt: '' });
+      }
       if (lastInitConfig?.adoptMode) {
         // Bridge mode: capture transcript baseline BEFORE writing to the pane,
         // so any assistant uuids appended after this point are attributed to
@@ -4737,20 +6079,14 @@ process.on('message', async (raw: unknown) => {
       usageLimitTracker.beginTurn(currentUsageLimitSnapshot());
       if (tmuxScrolledHalfPages > 0) exitTmuxScrollMode();
       if (backend) {
-        if ('sendText' in backend && 'sendSpecialKeys' in backend) {
-          (backend as any).sendText(msg.content);
-          // Beat between text and Enter so the CLI's slash-command picker has
-          // time to register the match before submit. Without this, Codex
-          // (and likely other Ink-based TUIs) fires Enter while the picker
-          // is still building, dismisses the match, and submits the literal
-          // `/clear` as a regular user prompt — visible to the user as
-          // "/clear + 换行" stuck in conversation history. 200ms mirrors the
-          // codex adapter's own writeInput paste-detection delay.
-          await new Promise(r => setTimeout(r, 200));
-          (backend as any).sendSpecialKeys('Enter');
-        } else {
-          backend.write(msg.content + '\r');
-        }
+        // sendRawCommandLine: literal text → 200ms beat (so the CLI's slash-
+        // command picker registers the match before submit; without it Codex /
+        // other Ink TUIs fire Enter while the picker is still building, dismiss
+        // the match, and submit the literal `/clear` as a regular user prompt —
+        // visible to the user as "/clear + 换行" stuck in history; the 200ms
+        // mirrors the codex adapter's own writeInput paste-detection delay) →
+        // Enter. Shared with runStartupCommands so both stay in lockstep.
+        await sendRawCommandLine(backend, msg.content);
         isPromptReady = false;
         idleDetector?.reset();
         log(`Passthrough slash command: ${msg.content}`);
@@ -4763,6 +6099,17 @@ process.on('message', async (raw: unknown) => {
           log(`Enqueued follow-up after raw input (${msg.followUpContent.length} chars)`);
         }
       }
+      break;
+    }
+
+    case 'park_diagnostic': {
+      // The daemon gave up auto-restarting (crash loop) and wants the last
+      // terminal output preserved. Park the diagnostic shell now — deferred from
+      // onExit so transient (auto-restarted) exits never pay for it. Mark the
+      // stopped state even if the tmux park fails, so the next message still
+      // retries the CLI (no hang) rather than writing into a dead pane.
+      parkCrashDiagnosticTerminal(lastCliExitCode, lastCliExitSignal);
+      crashDiagnosticStopped = true;
       break;
     }
 
@@ -4790,16 +6137,27 @@ process.on('message', async (raw: unknown) => {
       // process would never actually restart. destroySession() tears the session
       // down so the respawn starts a fresh CLI. (PTY has no destroySession, so
       // the ?. no-ops and killCli()'s kill() does the teardown.)
-      backend?.destroySession?.();
-      killCli();
-      awaitingFirstPrompt = true;
-      setTimeout(() => {
-        if (lastInitConfig) {
-          startScreenUpdates();
-          startScreenAnalyzer();
-          spawnCli({ ...lastInitConfig, resume: true, prompt: '' });
-        }
-      }, 500);
+      const restart = () => {
+        tmuxRestartTimer = null;
+        backend?.destroySession?.();
+        killCli();
+        awaitingFirstPrompt = true;
+        setTimeout(() => {
+          if (lastInitConfig) {
+            startScreenUpdates();
+            startScreenAnalyzer();
+            spawnCli({ ...lastInitConfig, resume: true, prompt: '' });
+          }
+        }, 500);
+      };
+      if (effectiveBackendType === 'tmux') {
+        const delayMs = tmuxRestartJitterMs(lastInitConfig?.sessionId ?? '', consecutiveInWorkerRestarts);
+        log(`Staggering tmux teardown/restart by ${delayMs}ms to avoid shared-server probe storms`);
+        if (tmuxRestartTimer) clearTimeout(tmuxRestartTimer);
+        tmuxRestartTimer = setTimeout(restart, delayMs);
+      } else {
+        restart();
+      }
       break;
     }
 
@@ -4822,9 +6180,21 @@ process.on('message', async (raw: unknown) => {
       // Claude-family SessionStart hook fired (via `botmux session-ready` →
       // daemon). The CLI's input box is genuinely rendered — release the
       // ready-gate and deliver any held first prompt. Idempotent: a later
-      // duplicate (clear/compact source) or a post-timeout fire is a no-op.
+      // duplicate (clear/compact source) is a no-op.
       log(`SessionStart ready signal received (source=${msg.source ?? '?'})`);
-      releaseReadyGate('SessionStart hook');
+      // 先记下 gate 是否已被 45s fallback 释放：ReadyGate.receive() 是一次性
+      // 语义，fallback 抢先后 releaseReadyGate 会整块跳过迟到的真信号。
+      const lateAfterFallback = readyGate.isArmed && readyGate.isReceived;
+      releaseReadyGate('SessionStart hook', { promptReadyAfterSettle: true });
+      // 冷启动超过 READY_SIGNAL_TIMEOUT_MS 的 CLI（Hermes 常态是 2-3 分钟）恰好
+      // 总落在 fallback 之后：fallback 只开闸不投递（非 type-ahead 的
+      // flushPending 是 no-op），真信号依然是权威就绪，这里直接兑现。仅限首轮
+      // （awaitingFirstPrompt）——首条 prompt 交付后 clear/compact 来源的
+      // SessionStart 保持原有 no-op 语义，绝不在会话中途误标就绪。
+      if (lateAfterFallback && awaitingFirstPrompt && !isPromptReady) {
+        log('Late ready signal after timeout fallback — marking prompt ready now');
+        markPromptReady();
+      }
       break;
     }
 
@@ -4879,7 +6249,20 @@ process.on('message', async (raw: unknown) => {
       log('Suspend requested');
       stopScreenshotLoop();
       stopBridgeWatcher();
-      try { backend?.kill(); } catch { /* detach best-effort */ }
+      // A parked crash diagnostic shell has backend===null, so the
+      // destroySession/kill below is a no-op and would otherwise leak the
+      // bmx-diag-<sid> session. Tear it down explicitly. (The session then
+      // cold-resumes a FRESH CLI on the next message — bmx-<sid> is absent.)
+      destroyCrashDiagnosticTerminal('suspend');
+      // Free the CLI's memory, not just the worker's: destroySession kills the
+      // backing tmux/herdr/zellij session AND the CLI process inside it (kill()
+      // would only detach the pty viewer and leave the CLI running in the
+      // background — defeating the whole point of a session cap, since the CLI
+      // is the memory hog). On the next message the session cold-resumes via
+      // forkWorker(resume=true) → a fresh `new-session --resume <cliSessionId>`
+      // that rebuilds context from the on-disk transcript (same path the daemon
+      // uses to recover sessions after a reboot kills the tmux server).
+      try { (backend?.destroySession ?? backend?.kill)?.call(backend); } catch { /* best-effort */ }
       backend = null;
       isPromptReady = false;
       // Suspend INTENDS to resume later: preserve the sandbox overlay mount + the
@@ -4901,6 +6284,10 @@ process.on('message', async (raw: unknown) => {
 // ─── Cleanup ─────────────────────────────────────────────────────────────────
 
 function cleanup(): void {
+  if (tmuxRestartTimer) {
+    clearTimeout(tmuxRestartTimer);
+    tmuxRestartTimer = null;
+  }
   for (const [, cp] of clientPtys) {
     try { cp.kill(); } catch { /* already dead */ }
   }
@@ -4960,15 +6347,25 @@ function teardownSandboxBestEffort(): void {
   sandboxStopWatcher = null;
   try { sandboxCleanup?.(); } catch { /* */ }
   sandboxCleanup = null;
+  if (seatbeltProfilePath) { try { unlinkSync(seatbeltProfilePath); } catch { /* */ } seatbeltProfilePath = null; }
 }
+// Under pm2 the worker's stdout/stderr are pipes; a broken pipe (e.g. log
+// streaming detaches) would otherwise reach the uncaughtException handler below
+// and process.exit(1), killing a live session over a dropped log write. Install
+// the guard before any further stdout writes (log() writes to process.stdout).
+installStdioEpipeGuard();
 process.on('exit', () => { teardownSandboxBestEffort(); });
-process.on('uncaughtException', (err) => {
+process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
+  // A broken pipe on stdout/stderr (or any socket) must not tear down a live
+  // session — the stdio guard handles those it can; this is the backstop.
+  if (isIgnorableStreamError(err)) return;
   try { log(`Uncaught exception — tearing down sandbox before exit: ${err?.stack ?? err}`); } catch { /* */ }
   teardownSandboxBestEffort();
   try { cleanup(); } catch { /* */ }
   process.exit(1);
 });
 process.on('unhandledRejection', (reason: any) => {
+  if (isIgnorableStreamError(reason)) return;
   try { log(`Unhandled rejection — tearing down sandbox before exit: ${reason?.stack ?? reason}`); } catch { /* */ }
   teardownSandboxBestEffort();
   try { cleanup(); } catch { /* */ }

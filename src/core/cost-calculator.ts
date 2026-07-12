@@ -1,17 +1,16 @@
 /**
  * Session cost calculator — computes token usage from JSONL logs.
  */
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, type Stats } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { existsSync, readFileSync, statSync, type Stats } from 'node:fs';
 import { logger } from '../utils/logger.js';
-import { expandHome } from './working-dir.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { findAidenLatestCheckpointByBotmuxSessionId, findAidenLatestCheckpointBySessionId } from '../services/aiden-checkpoints.js';
-import { findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId } from '../services/codex-transcript.js';
-import { cocoEventsPathForSession } from '../services/coco-transcript.js';
-import { findCursorTranscriptByChatId } from '../services/cursor-transcript.js';
-import { findTraexRolloutBySessionId } from '../services/traex-transcript.js';
+import {
+  __resetTranscriptResolverCacheForTest,
+  cachedTranscriptPathLookup,
+  resolveSessionTranscriptPath,
+} from '../services/transcript-resolver.js';
+import { scanJsonlFromOffset } from '../services/jsonl-cursor.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -42,16 +41,7 @@ export interface SessionTokenUsageQuery {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 export function getSessionJsonlPath(sessionId: string, cwd: string): string | null {
-  return getClaudeSessionJsonlPath(sessionId, cwd, join(homedir(), '.claude'));
-}
-
-function getClaudeSessionJsonlPath(sessionId: string, cwd: string, dataDir: string): string | null {
-  const resolvedCwd = resolve(expandHome(cwd));
-  // Claude stores sessions at ~/.claude/projects/<project-key>/<sessionId>.jsonl
-  // where project-key = absolute path with non [A-Za-z0-9-] chars replaced by -
-  const projectKey = resolvedCwd.replace(/[^A-Za-z0-9-]/g, '-');
-  const jsonlPath = join(dataDir, 'projects', projectKey, `${sessionId}.jsonl`);
-  return existsSync(jsonlPath) ? jsonlPath : null;
+  return resolveSessionTranscriptPath({ cliId: 'claude-code', sessionId, cwd })?.path ?? null;
 }
 
 export function getSessionCost(sessionId: string, cwd: string): SessionCost | null {
@@ -74,6 +64,34 @@ function pickNum(obj: any, keys: readonly string[]): number {
     if (value) return value;
   }
   return 0;
+}
+
+interface PartitionedInputTokens {
+  rawInputTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheCreateTokens: number;
+}
+
+/** Partition a provider's cache-inclusive input total into mutually exclusive
+ *  accounting buckets. Cache read consumes the raw total first, then cache
+ *  creation consumes only the remainder; malformed counters cannot make the
+ *  three buckets exceed the provider's raw input total. */
+function partitionInclusiveInputTokens(
+  rawInput: number,
+  reportedCacheRead: number,
+  reportedCacheCreate: number,
+): PartitionedInputTokens {
+  const rawInputTokens = Math.max(0, rawInput);
+  const cacheReadTokens = Math.min(rawInputTokens, Math.max(0, reportedCacheRead));
+  const afterCacheRead = rawInputTokens - cacheReadTokens;
+  const cacheCreateTokens = Math.min(afterCacheRead, Math.max(0, reportedCacheCreate));
+  return {
+    rawInputTokens,
+    inputTokens: afterCacheRead - cacheCreateTokens,
+    cacheReadTokens,
+    cacheCreateTokens,
+  };
 }
 
 function extractNativeUsage(entry: any): { usage: any; model?: string } | null {
@@ -101,16 +119,23 @@ function extractCodexTokenCountUsage(entry: any): SessionTokenUsage | null {
   if (entry?.type !== 'event_msg' || entry?.payload?.type !== 'token_count') return null;
   const u = entry.payload?.info?.total_token_usage;
   if (!u || typeof u !== 'object') return null;
-  const inputTokens = pickNum(u, ['input_tokens', 'inputTokens']);
+  // Codex-compatible token_count snapshots define input_tokens as the whole
+  // prompt-side total: cached tokens are a subset, not an additional bucket.
+  // Keep the raw total in `in` for the dashboard, while the accounting fields
+  // are mutually exclusive so ledger consumers can safely sum them.
   const outputTokens = pickNum(u, ['output_tokens', 'outputTokens']);
-  const cacheReadTokens = pickNum(u, ['cached_input_tokens', 'cachedInputTokens']);
+  const { rawInputTokens, inputTokens, cacheReadTokens, cacheCreateTokens } = partitionInclusiveInputTokens(
+    pickNum(u, ['input_tokens', 'inputTokens']),
+    pickNum(u, ['cached_input_tokens', 'cachedInputTokens', 'cache_read_input_tokens', 'cacheReadInputTokens']),
+    pickNum(u, ['cache_creation_input_tokens', 'cacheCreationInputTokens', 'cache_write_input_tokens', 'cacheWriteInputTokens']),
+  );
   return {
-    in: inputTokens,
+    in: rawInputTokens,
     out: outputTokens,
     inputTokens,
     outputTokens,
     cacheReadTokens,
-    cacheCreateTokens: 0,
+    cacheCreateTokens,
     model: '',
     turns: 0,
   };
@@ -134,8 +159,15 @@ function usageKindForCli(cliId: SessionTokenUsageQuery['cliId']): UsageKind {
   switch (cliId) {
     case 'claude-code':
     case 'seed':
+    case 'relay':
       return 'claude';
     case 'codex':
+    // TRAE rollouts are byte-identical to Codex (see traex-transcript.ts):
+    // token_count events carry the cumulative totals, and the active model
+    // rides on turn_context/session_meta payloads. The generic fold picked up
+    // the tokens but never the model, so traex ledger records shipped with
+    // model "" (consumers like kaboo fall back to "unknown").
+    case 'traex':
       return 'codex';
     case 'coco':
       return 'coco';
@@ -243,13 +275,14 @@ function readTokenUsageAggregate(path: string, kind: UsageKind): TokenUsageAggre
   const seenMessageIds = new Set<string>();
 
   try {
-    const content = readFileSync(path, 'utf-8');
-    for (const line of content.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const entry = JSON.parse(line);
-        foldUsageLine(kind, agg, seenMessageIds, entry);
-      } catch { /* skip malformed lines */ }
+    let scanError: unknown = null;
+    const scanned = scanJsonlFromOffset(path, 0, {
+      onLine: (line) => foldUsageJsonLine(kind, agg, seenMessageIds, line),
+      onError: (error) => { scanError = error; },
+    });
+    if (!scanned) throw scanError instanceof Error ? scanError : new Error('scan failed');
+    if (scanned.pendingTail.trim()) {
+      foldUsageJsonLine(kind, agg, seenMessageIds, scanned.pendingTail);
     }
   } catch (err: any) {
     logger.error(`Failed to read session token usage JSONL (${kind}): ${err.message}`);
@@ -303,50 +336,19 @@ const USAGE_FILE_CACHE_MAX_ENTRIES = 512;
 /** While a transcript keeps changing, serve the cached value and reparse at
  *  most once per interval — keeps row composition off the disk. */
 const USAGE_REPARSE_MIN_INTERVAL_MS = 15_000;
+/** Token usage is advisory. Never let dashboard row rendering synchronously
+ *  scan pathological multi-GB transcripts. */
+export const MAX_USAGE_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
 
-const sessionPathCache = new Map<string, { path: string | null; atMs: number }>();
-const SESSION_PATH_CACHE_MAX_ENTRIES = 1024;
-/** A missed lookup (transcript not on disk yet) is retried only after this
- *  window — fresh sessions otherwise trigger a directory scan per row render. */
-const PATH_MISS_RETRY_MS = 30_000;
 /** Aiden checkpoint paths move as the session progresses (latest.json points
  *  at a new checkpoint id per turn), so positive hits expire quickly too. */
 const AIDEN_PATH_HIT_TTL_MS = 15_000;
+const warnedOversizedUsageFiles = new Set<string>();
 
 export function __resetSessionUsageCachesForTest(): void {
   usageFileCache.clear();
-  sessionPathCache.clear();
-}
-
-/** Memoize a transcript-path lookup. `hitTtlMs === null` means a found path
- *  is trusted forever (rollout/transcript files never move); misses are
- *  retried after PATH_MISS_RETRY_MS — or immediately when `retryMiss` is set
- *  (ledger reads must see lazily created transcripts at turn boundaries).
- *  `refreshHit` additionally re-resolves a cached positive hit — for sources
- *  whose path MOVES between turns (aiden checkpoints), a fresh ledger read
- *  must not settle for a stale path inside the hit TTL. */
-function cachedPathLookup(
-  key: string,
-  hitTtlMs: number | null,
-  lookup: () => string | null,
-  opts?: { retryMiss?: boolean; refreshHit?: boolean },
-): string | null {
-  const now = Date.now();
-  const cached = sessionPathCache.get(key);
-  if (cached) {
-    if (cached.path !== null) {
-      if (!opts?.refreshHit && (hitTtlMs === null || now - cached.atMs < hitTtlMs)) return cached.path;
-    } else if (!opts?.retryMiss && now - cached.atMs < PATH_MISS_RETRY_MS) {
-      return null;
-    }
-  }
-  if (sessionPathCache.size >= SESSION_PATH_CACHE_MAX_ENTRIES && !sessionPathCache.has(key)) {
-    const oldest = sessionPathCache.keys().next().value;
-    if (oldest !== undefined) sessionPathCache.delete(oldest);
-  }
-  const path = lookup();
-  sessionPathCache.set(key, { path, atMs: now });
-  return path;
+  warnedOversizedUsageFiles.clear();
+  __resetTranscriptResolverCacheForTest();
 }
 
 function cloneAggregate(agg: TokenUsageAggregate): TokenUsageAggregate {
@@ -362,25 +364,11 @@ function foldUsageText(kind: UsageKind, agg: TokenUsageAggregate, seenMessageIds
   }
 }
 
-function readFileSlice(path: string, start: number, length: number): Buffer | null {
+function foldUsageJsonLine(kind: UsageKind, agg: TokenUsageAggregate, seenMessageIds: Set<string>, line: string): void {
+  if (!line.trim()) return;
   try {
-    const fd = openSync(path, 'r');
-    const buf = Buffer.alloc(length);
-    let bytesRead = 0;
-    try {
-      while (bytesRead < length) {
-        const n = readSync(fd, buf, bytesRead, length - bytesRead, start + bytesRead);
-        if (n <= 0) break;
-        bytesRead += n;
-      }
-    } finally {
-      closeSync(fd);
-    }
-    return buf.subarray(0, bytesRead);
-  } catch (err: any) {
-    logger.error(`Failed to read transcript slice ${path}: ${err.message}`);
-    return null;
-  }
+    foldUsageLine(kind, agg, seenMessageIds, JSON.parse(line));
+  } catch { /* skip malformed lines */ }
 }
 
 interface UsageReadResult {
@@ -416,6 +404,20 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
     if (unchanged || throttled) {
       return { agg: cached.previewAgg, result: cached.result };
     }
+  }
+
+  if (st.size > MAX_USAGE_TRANSCRIPT_BYTES) {
+    // Warn once per transcript, not per observed size: an actively-growing
+    // oversized file would otherwise re-warn and leak a Set entry every reparse.
+    if (!warnedOversizedUsageFiles.has(key)) {
+      warnedOversizedUsageFiles.add(key);
+      logger.warn(
+        `Skipping token usage scan for oversized transcript ${path} ` +
+        `(${st.size} bytes > ${MAX_USAGE_TRANSCRIPT_BYTES} bytes)`,
+      );
+    }
+    if (cached) return { agg: cached.previewAgg, result: cached.result };
+    return { agg: newTokenUsageAggregate(), result: null };
   }
 
   if (usageFileCache.size >= USAGE_FILE_CACHE_MAX_ENTRIES && !usageFileCache.has(key)) {
@@ -454,22 +456,25 @@ function readSessionTokenAggregateCached(path: string, kind: CachedUsageKind, op
     baseOffset = 0;
   }
 
-  const chunk = readFileSlice(path, baseOffset, st.size - baseOffset);
-  if (!chunk) {
+  let scanError: unknown = null;
+  const scanned = scanJsonlFromOffset(path, baseOffset, {
+    endOffset: st.size,
+    onLine: (line) => foldUsageJsonLine(kind, state, seenMessageIds, line),
+    onError: (error) => { scanError = error; },
+  });
+  if (!scanned) {
+    logger.error(`Failed to read transcript slice ${path}: ${scanError instanceof Error ? scanError.message : String(scanError)}`);
     usageFileCache.delete(key);
     return null;
   }
-
-  const lastNewline = chunk.lastIndexOf(0x0a);
-  const completeBytes = lastNewline >= 0 ? lastNewline + 1 : 0;
-  foldUsageText(kind, state, seenMessageIds, chunk.toString('utf8', 0, completeBytes));
+  const completeBytes = scanned.newOffset - baseOffset;
 
   // The bytes after the last newline may still be a complete JSON record
   // (writer mid-flush). Fold them into a preview copy only — the durable
   // frontier stays at the newline, so the line is folded durably exactly
   // once when its terminator arrives.
   let previewAgg = state;
-  const tailText = chunk.toString('utf8', completeBytes).trim();
+  const tailText = scanned.pendingTail.trim();
   if (tailText) {
     previewAgg = cloneAggregate(state);
     foldUsageText(kind, previewAgg, new Set(seenMessageIds), tailText);
@@ -497,6 +502,7 @@ export function readSessionTokenUsageFile(path: string, kind: CachedUsageKind, o
 }
 
 function readTokenUsageFromAidenCheckpoint(path: string): SessionTokenUsage | null {
+  let rawInputTokens = 0;
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
@@ -514,16 +520,20 @@ function readTokenUsageFromAidenCheckpoint(path: string): SessionTokenUsage | nu
       if (msg?.type === 'human' || msg?.type === 'tool') continue;
       const u = msg?.usage_metadata ?? msg?.usage;
       if (!u || typeof u !== 'object') continue;
-      const input = pickNum(u, ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens']);
+      const rawInput = pickNum(u, ['input_tokens', 'inputTokens', 'prompt_tokens', 'promptTokens']);
       const output = pickNum(u, ['output_tokens', 'outputTokens', 'completion_tokens', 'completionTokens']);
-      inputTokens += input;
-      outputTokens += output;
-      cacheReadTokens +=
+      const reportedCacheRead =
         pickNum(u?.input_token_details, ['cache_read', 'cached_tokens', 'cacheRead']) +
         pickNum(u?.input_tokens_details, ['cache_read', 'cached_tokens', 'cacheRead']);
-      cacheCreateTokens +=
+      const reportedCacheCreate =
         pickNum(u?.input_token_details, ['cache_creation', 'cache_write', 'cacheCreate']) +
         pickNum(u?.input_tokens_details, ['cache_creation', 'cache_write', 'cacheCreate']);
+      const partitioned = partitionInclusiveInputTokens(rawInput, reportedCacheRead, reportedCacheCreate);
+      rawInputTokens += partitioned.rawInputTokens;
+      inputTokens += partitioned.inputTokens;
+      outputTokens += output;
+      cacheReadTokens += partitioned.cacheReadTokens;
+      cacheCreateTokens += partitioned.cacheCreateTokens;
       if (!model && typeof msg?.response_metadata?.model_name === 'string') model = msg.response_metadata.model_name;
       turns++;
     }
@@ -534,7 +544,7 @@ function readTokenUsageFromAidenCheckpoint(path: string): SessionTokenUsage | nu
 
   if (turns === 0) return null;
   return {
-    in: inputTokens,
+    in: rawInputTokens,
     out: outputTokens,
     inputTokens,
     outputTokens,
@@ -545,37 +555,10 @@ function readTokenUsageFromAidenCheckpoint(path: string): SessionTokenUsage | nu
   };
 }
 
-function tokenUsagePathForSession(q: SessionTokenUsageQuery): string | null {
-  const sid = q.cliSessionId || q.sessionId;
-  switch (q.cliId) {
-    case 'claude-code':
-      return q.cwd ? getClaudeSessionJsonlPath(sid, q.cwd, join(homedir(), '.claude')) : null;
-    case 'seed':
-      return q.cwd ? getClaudeSessionJsonlPath(sid, q.cwd, process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude-runtime')) : null;
-    case 'codex':
-      return cachedPathLookup(`codex:${q.sessionId}:${q.cliSessionId ?? ''}`, null, () => {
-        const codexSid = q.cliSessionId || findCodexSessionIdByBotmuxSessionId(q.sessionId) || q.sessionId;
-        return findCodexRolloutBySessionId(codexSid) ?? null;
-      }, { retryMiss: q.fresh });
-    case 'coco':
-      return cocoEventsPathForSession(sid);
-    case 'cursor':
-      return cachedPathLookup(`cursor:${sid}`, null, () => findCursorTranscriptByChatId(sid) ?? null, { retryMiss: q.fresh });
-    case 'traex':
-      return cachedPathLookup(`traex:${sid}`, null, () => findTraexRolloutBySessionId(sid) ?? null, { retryMiss: q.fresh });
-    case 'antigravity':
-      return q.cliSessionId
-        ? join(homedir(), '.gemini', 'antigravity-cli', 'brain', q.cliSessionId, '.system_generated', 'logs', 'transcript.jsonl')
-        : null;
-    default:
-      return null;
-  }
-}
-
 export function getSessionTokenUsage(q: SessionTokenUsageQuery): SessionTokenUsage | null {
   if (q.cliId === 'aiden') {
     const sid = q.cliSessionId || q.sessionId;
-    const checkpointPath = cachedPathLookup(
+    const checkpointPath = cachedTranscriptPathLookup(
       `aiden:${q.sessionId}:${sid}:${q.cwd ?? ''}`,
       AIDEN_PATH_HIT_TTL_MS,
       () =>
@@ -587,9 +570,9 @@ export function getSessionTokenUsage(q: SessionTokenUsageQuery): SessionTokenUsa
     if (!checkpointPath || !existsSync(checkpointPath)) return null;
     return readSessionTokenUsageFile(checkpointPath, 'aiden', { fresh: q.fresh });
   }
-  const path = tokenUsagePathForSession(q);
-  if (!path || !existsSync(path)) return null;
-  return readSessionTokenUsageFile(path, usageKindForCli(q.cliId), { fresh: q.fresh });
+  const resolved = resolveSessionTranscriptPath(q);
+  if (!resolved || !existsSync(resolved.path)) return null;
+  return readSessionTokenUsageFile(resolved.path, usageKindForCli(q.cliId), { fresh: q.fresh });
 }
 
 export function formatNumber(n: number): string {

@@ -3,7 +3,7 @@
  * Handles working directory resolution, attachment downloads, prompt building,
  * session restoration, and scheduled task execution.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { expandHome } from './working-dir.js';
 import { config } from '../config.js';
@@ -11,25 +11,46 @@ import * as sessionStore from '../services/session-store.js';
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import { logger } from '../utils/logger.js';
-import { forkWorker, forkAdoptWorker, killStalePids, getCurrentCliVersion, restoreUsageLimitRuntimeState, setActiveSessionSafe, isRelayableRealSession, closeSession } from './worker-pool.js';
+import { forkWorker, forkAdoptWorker, killStalePids, getCurrentCliVersion, restoreUsageLimitRuntimeState, setActiveSessionSafe, isRelayableRealSession, closeSession, getActiveSessionsRegistry } from './worker-pool.js';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
 import { buildBotmuxShellHints } from '../adapters/cli/shared-hints.js';
-import { getSessionPersistentBackendType, persistentSessionName, probePersistentSession, killPersistentSession } from './persistent-backend.js';
+import { assertSafeAppId } from '../adapters/cli/read-isolation.js';
+import {
+  resolveSkillInjectionModeForApp,
+  builtinSkillEntries,
+  buildBuiltinSkillCatalogBlock,
+  builtinSkillHelpPointer,
+} from '../skills/injection-mode.js';
+import { getSessionPersistentBackendType, persistentSessionName, probePersistentSession, probePersistentBackendServer, killPersistentSession, type PersistentBackendType } from './persistent-backend.js';
 import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.js';
-import { getBot, getAllBots } from '../bot-registry.js';
+import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
+import { dashboardEventBus } from './dashboard-events.js';
+import { composeRowFromActive } from './dashboard-rows.js';
+import {
+  composeSpawnUserContent,
+  deriveSessionTitleFromContent,
+  type CreateSessionColumn,
+  type SpawnRole,
+  type Coworker,
+} from './session-create.js';
 import { validateZellijAdoptTarget } from './zellij-adopt-discovery.js';
 import type { BackendType } from '../adapters/backend/types.js';
-import type { LarkAttachment, LarkMention, ScheduledTask } from '../types.js';
+import type { LarkAttachment, LarkMention, ScheduledTask, SubstituteTrigger } from '../types.js';
 import type { MessageResource } from '../im/lark/message-parser.js';
 import type { ResolvedSender } from '../im/lark/identity-cache.js';
 import { sessionKey, sessionAnchorId } from './types.js';
 import type { DaemonSession } from './types.js';
-import { markSessionActivity } from './session-activity.js';
+import { announceSessionRow, markSessionActivity, announcePendingRepoSession } from './session-activity.js';
+import { scanMultipleProjects } from '../services/project-scanner.js';
+import { buildRepoSelectCard } from '../im/lark/card-builder.js';
+import { repoPickerScanOptions } from '../global-config.js';
 import { usageLimitStateKey } from '../utils/cli-usage-limit.js';
-import { t, localeForBot, type Locale } from '../i18n/index.js';
+import { t, localeForBot, getDefaultLocale, type Locale } from '../i18n/index.js';
 import { parseWorkingDirList } from '../utils/working-dir.js';
-import { resolveRole } from './role-resolver.js';
+import { resolveRoleInjection } from './role-resolver.js';
+import { ensureDefaultWhiteboard, getWhiteboard, whiteboardEnabled } from '../services/whiteboard-store.js';
+import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 
 function sessionCreatedAtMs(session: { createdAt?: string }): number {
   return session.createdAt ? (Date.parse(session.createdAt) || Date.now()) : Date.now();
@@ -43,6 +64,73 @@ function sameUsageLimit(a: DaemonSession['usageLimit'], b: DaemonSession['usageL
   if (!a && !b) return true;
   if (!a || !b) return false;
   return usageLimitStateKey(a) === usageLimitStateKey(b) && a.retryReady === b.retryReady;
+}
+
+function sessionBotCliMismatch(ds: DaemonSession): { sessionCli: string; botCli: string } | null {
+  const sessionCliId = ds.session.cliId;
+  if (!sessionCliId) return null;
+  let botCfg: { cliId?: CliId; wrapperCli?: string };
+  try { botCfg = getBot(ds.larkAppId).config; } catch { return null; }
+  if (!botCfg.cliId) return null;
+  const sessionWrapper = ds.session.wrapperCli?.trim() || undefined;
+  const botWrapper = botCfg.wrapperCli?.trim() || undefined;
+  const describe = (cliId: CliId, wrapper: string | undefined) => (wrapper ? `${wrapper} (${cliId})` : cliId);
+  if (sessionCliId !== botCfg.cliId) {
+    return { sessionCli: describe(sessionCliId, sessionWrapper), botCli: describe(botCfg.cliId, botWrapper) };
+  }
+  // wrapper 轴：'aiden x claude' 与裸 claude-code 共享同一个 cliId，但是两种不同的
+  // 启动选择（selectionKeyForBot 以 cliId+wrapperCli 为键），wrapper 间切换同样不能
+  // 复活旧会话。仅 agentFrozen 的会话有可靠的 wrapper 快照——legacy 未冻结会话下次
+  // fork 会从 live bot 配置回填 wrapper，天然不会在这条轴上失配。
+  if (ds.session.agentFrozen && sessionWrapper !== botWrapper) {
+    return { sessionCli: describe(sessionCliId, sessionWrapper), botCli: describe(botCfg.cliId, botWrapper) };
+  }
+  return null;
+}
+
+async function closeActiveSessionIfCliMismatch(ds: DaemonSession): Promise<boolean> {
+  const mismatch = sessionBotCliMismatch(ds);
+  if (!mismatch) return false;
+
+  const tag = ds.session.sessionId.substring(0, 8);
+  const backendType = getSessionPersistentBackendType(ds);
+  // 仅在没有活 worker 时预杀 backing pane：restore 守卫处 ds 尚未进 registry，
+  // closeSession→killWorker 摸不到 pane，必须在这里亲手杀；而活 worker（运行时
+  // 热切场景）走 closeSession 的 close IPC 由 worker 侧优雅拆除 backing——先硬杀
+  // pane 会跟 worker 的退出处理赛跑。
+  if (backendType && (!ds.worker || ds.worker.killed)) {
+    const backendName = persistentSessionName(backendType, ds.session.sessionId);
+    logger.warn(`[${tag}] CLI mismatch (session=${mismatch.sessionCli}, bot=${mismatch.botCli}), closing active session and killing ${backendType} ${backendName}`);
+    killPersistentSession(backendType, backendName);
+  } else {
+    logger.warn(`[${tag}] CLI mismatch (session=${mismatch.sessionCli}, bot=${mismatch.botCli}), closing active session`);
+  }
+  await closeSession(ds.session.sessionId);
+  return true;
+}
+
+/**
+ * Runtime counterpart of the restore-time CLI-mismatch guard（#346 只堵了重启
+ * 路径）：bot 的启动选择（cliId / wrapperCli）在 daemon 运行中被热切后，存量会话
+ * 仍冻结着旧 CLI，下一条消息（或 terminal 唤醒）会把旧 CLI lazy resume 回来。
+ * 热切端点在改完配置后调用本函数，把该 bot 名下失配的活跃会话连同 backing pane
+ * 一起关掉。
+ *
+ * 豁免口径与 restoreActiveSessions 一致：queued（待办池）会话从没起过 CLI；
+ * adopt 会话接管的是用户自己的外部 CLI，其 cliId 与 bot 配置不同是合法状态。
+ */
+export async function closeCliMismatchedSessionsForBot(larkAppId: string): Promise<number> {
+  const registry = getActiveSessionsRegistry();
+  if (!registry) return 0;
+  let closed = 0;
+  // 先快照再遍历：closeSession 会在迭代途中从 registry 删项。
+  for (const ds of [...registry.values()]) {
+    if (ds.larkAppId !== larkAppId) continue;
+    if (ds.session.queued) continue;
+    if (ds.adoptedFrom || ds.session.adoptedFrom || ds.session.title?.startsWith('Adopt:')) continue;
+    if (await closeActiveSessionIfCliMismatch(ds)) closed++;
+  }
+  return closed;
 }
 
 // ─── Path helpers ────────────────────────────────────────────────────────────
@@ -103,15 +191,32 @@ export function getProjectScanDirs(ds?: DaemonSession): string[] {
 
 // ─── Attachment download ─────────────────────────────────────────────────────
 
-export function getAttachmentsDir(messageId: string): string {
-  return join(resolve(config.session.dataDir), 'attachments', messageId);
+export function getAttachmentsDir(larkAppId: string, messageId: string): string {
+  // Per-appId bucket (attachments/<appId>/<messageId>/): the read-isolation Seatbelt
+  // profile is static at CLI spawn time, so an isolated bot's own uploads can only be
+  // re-allowed by a spawn-time-known key — its appId (see buildV2CarveOuts). The
+  // attachments/ root stays wholesale-denied, covering every sibling's bucket AND the
+  // legacy per-messageId layout. assertSafeAppId keeps the segment traversal-safe —
+  // the same guarantee the carve-out path construction relies on.
+  return join(resolve(config.session.dataDir), 'attachments', assertSafeAppId(larkAppId), messageId);
 }
 
 export async function downloadResources(larkAppId: string, messageId: string, resources: MessageResource[]): Promise<{ attachments: LarkAttachment[]; needLogin: boolean }> {
   if (resources.length === 0) return { attachments: [], needLogin: false };
 
   const attachments: LarkAttachment[] = [];
-  const dir = getAttachmentsDir(messageId);
+  // Resolve the per-appId bucket up front. assertSafeAppId (inside getAttachmentsDir)
+  // throws on a path-unsafe appId (only reachable via a hand-edited bots.json — real
+  // Feishu ids always pass). SOFT-fail rather than let it propagate: an invalid appId
+  // must not sink the whole message (event-dispatcher would drop the text too). Log and
+  // return no attachments, same shape as a download failure — the text still processes.
+  let dir: string;
+  try {
+    dir = getAttachmentsDir(larkAppId, messageId);
+  } catch (err: any) {
+    logger.warn(`[${larkAppId}] skipping attachment download — unusable appId as path segment: ${err.message}`);
+    return { attachments: [], needLogin: false };
+  }
   let needLogin = false;
 
   for (const res of resources) {
@@ -224,6 +329,26 @@ export function renderBufferedSenderBlock(sender: ResolvedSender | undefined, cl
   return note ? `${tag}\n${note}` : tag;
 }
 
+function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
+  if (!trigger) return '';
+  const attrs: string[] = [];
+  if (trigger.target.name) attrs.push(`name="${xmlEscape(trigger.target.name)}"`);
+  if (trigger.target.openId) attrs.push(`open_id="${xmlEscape(trigger.target.openId)}"`);
+  if (trigger.target.userId) attrs.push(`user_id="${xmlEscape(trigger.target.userId)}"`);
+  if (trigger.target.unionId) attrs.push(`union_id="${xmlEscape(trigger.target.unionId)}"`);
+  const disclosure = trigger.disclosure ?? 'prefix';
+  const instruction = disclosure === 'none'
+    ? 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target when appropriate.'
+    : 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target and clearly disclose that you are answering for them.';
+  return [
+    '<substitute_trigger>',
+    `  <target ${attrs.join(' ')} />`,
+    `  <disclosure>${xmlEscape(disclosure)}</disclosure>`,
+    `  <instruction>${xmlEscape(instruction)}</instruction>`,
+    '</substitute_trigger>',
+  ].join('\n');
+}
+
 export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: Locale): string {
   if (!attachments || attachments.length === 0) return '';
   let imgN = 0, fileN = 0;
@@ -235,15 +360,94 @@ export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: L
   return `<attachments hint="${xmlEscape(t('ai.attach.hint', undefined, locale))}">\n${items.join('\n')}\n</attachments>`;
 }
 
-function renderRoleContextBlock(larkAppId: string | undefined, chatId: string | undefined): string {
+function renderRoleContextBlock(
+  larkAppId: string | undefined,
+  chatId: string | undefined,
+  opts?: { followUp?: boolean },
+): string {
   if (!larkAppId || !chatId) return '';
 
-  const { content: roleContent, source: roleSource } = resolveRole(larkAppId, chatId);
+  const { content: roleContent, source: roleSource, injectMode } = resolveRoleInjection(larkAppId, chatId);
   if (!roleContent) return '';
+
+  // "inject once" mode: emit the role only on the opening/refork turn (which
+  // rebuilds the CLI's full context) and skip it on follow-up messages, so a
+  // large persona isn't re-sent every round. Default 'every' keeps re-injecting.
+  if (opts?.followUp && injectMode === 'once') return '';
 
   const ctx = roleSource === 'team' ? 'team' : 'group';
   return `<role context="${ctx}" chat_id="${xmlEscape(chatId)}">\n${roleContent}\n</role>`;
 }
+
+export function ensureSessionWhiteboard(ds: DaemonSession): void {
+  if (!whiteboardEnabled()) return;
+  // Whiteboard is an optional, best-effort context enhancement. A failure here
+  // (file-lock timeout, disk error, corrupted index) must NOT propagate and
+  // break session creation / forking at the ~11 call sites in daemon.ts — the
+  // session is still fully usable without a board. Log and degrade gracefully.
+  try {
+    if (ds.session.whiteboardId && getWhiteboard(ds.session.whiteboardId)) return;
+    const meta = ensureDefaultWhiteboard({
+      larkAppId: ds.larkAppId,
+      chatId: ds.session.chatId,
+      workingDir: ds.session.workingDir ?? ds.workingDir,
+      sessionId: ds.session.sessionId,
+    });
+    ds.session.whiteboardId = meta.id;
+    sessionStore.updateSession(ds.session);
+  } catch (e) {
+    logger.warn(`[whiteboard] ensureSessionWhiteboard failed for session ${ds.session.sessionId}: ${(e as Error)?.message ?? e}`);
+  }
+}
+
+function renderWhiteboardBlock(opts?: { whiteboardId?: string }): string {
+  if (!whiteboardEnabled() || !opts?.whiteboardId) return '';
+  const meta = getWhiteboard(opts.whiteboardId);
+  if (!meta || meta.archived) return '';
+  const id = xmlEscape(meta.id);
+  return [
+    `<whiteboard id="${id}">`,
+    '本地项目上下文；读取：`botmux whiteboard read --id ' + id + ' --json`（拿到 content 与 updatedAt）。',
+    '更新状态：`botmux whiteboard update --id ' + id + ' --expected-updated-at <上次 read 的 updatedAt> <内容>`。',
+    '更新前先用 `read --json` 拿到当前内容与 updatedAt，融合新信息后整体重写为一份完整的当前状态（默认中文；代码标识/命令/错误信息可保留原文），并用 `--expected-updated-at` 回传 read 到的版本号做并发冲突检测。',
+    '若更新报 `whiteboard_cas_mismatch`，说明期间有其它 agent 改过白板——重新 `read --json` 拿最新内容与 updatedAt，再次融合重写。',
+    '不要直接读写本地文件；不要写密钥/隐私；用户可见结论仍必须 `botmux send`。',
+    '</whiteboard>',
+  ].join('\n');
+}
+
+function buildHermesBotmuxHints(locale?: Locale): string[] {
+  if (locale === 'en') {
+    return [
+      'You are running in a Feishu/Lark chat through botmux. For ordinary text replies, write the user-facing answer as your final assistant message; botmux automatically forwards that final output to Feishu/Lark.',
+      'Do not call `botmux send` for normal text answers. Use `botmux send` only for special delivery needs: files/images/videos, voice, cross-chat/top-level sends, or explicit mention routing to another person/bot.',
+      '`botmux send` / `botmux history` / `botmux quoted` / `botmux bots` are shell commands installed in $PATH; run them via Bash/terminal tools when needed.',
+      'If you already used `botmux send` for special delivery in this turn, do not put a second copy of the answer, messageId, or send-success receipt in the final assistant message.',
+    ];
+  }
+  return [
+    '你运行在飞书（Lark）聊天中。普通文字回复请直接写在 assistant final 里，botmux 会自动把 final_output 转发到飞书。',
+    '普通文本答案不要调用 `botmux send`。只有需要图片/文件/视频/语音、跨群或顶层发送、显式 @ 某人/某 bot 等特殊投递能力时，才使用 `botmux send`。',
+    '`botmux send` / `botmux history` / `botmux quoted` / `botmux bots` 是已安装在 $PATH 的 shell 命令；需要时通过 Bash/terminal 工具执行。',
+    '如果本轮已经为了特殊投递调用过 `botmux send`，final 里不要再写第二份正文、messageId 或“发送成功/已处理”回执。',
+  ];
+}
+
+function hermesFollowupReminder(locale?: Locale): string {
+  if (locale === 'en') {
+    return 'For ordinary text replies, do not call `botmux send`; put the user-facing answer in final and botmux will forward it to Feishu/Lark. Use `botmux send` only for special delivery such as files/images/videos, voice, cross-chat/top-level sends, or explicit mention routing. If already used, do not add a second answer or send-success receipt in final.';
+  }
+  return '普通文字回复不要调用 `botmux send`；直接把给用户看的答案写在 final，botmux 会自动转发到飞书。只有图片/文件/视频/语音、跨群/顶层发送、特殊 @ 路由等特殊投递才用 `botmux send`；如果本轮已经用过，不要在 final 里再写第二份答案或发送成功回执。';
+}
+
+/**
+ * Peer count at/below which the `<available_bots>` block inlines the full
+ * roster (name + open_id). Above it the block collapses to a one-line pointer
+ * that lists names only and defers open_ids to `botmux bots list`, so a
+ * many-bot group doesn't spend a long open_id list on the first message of a
+ * topic that never collaborates.
+ */
+const AVAILABLE_BOTS_INLINE_MAX = 3;
 
 export function buildNewTopicPrompt(
   userMessage: string,
@@ -257,18 +461,38 @@ export function buildNewTopicPrompt(
   botIdentity?: { name?: string; openId?: string },
   locale?: Locale,
   sender?: ResolvedSender,
-  opts?: { larkAppId?: string; chatId?: string },
+  opts?: { larkAppId?: string; chatId?: string; whiteboardId?: string; substituteTrigger?: SubstituteTrigger },
 ): string {
   const adapter = createCliAdapterSync(cliId, cliPathOverride);
   // Non-Claude CLIs receive the botmux routing hints inline via the prompt
   // (Claude Code builds its own via --append-system-prompt). Source hints
   // freshly from i18n so they respect the resolved locale instead of the
   // static `adapter.systemHints` array that was baked at module load.
-  const hints = adapter.injectsSessionContext ? [] : buildBotmuxShellHints(locale);
+  const hints = adapter.injectsSessionContext ? [] : (cliId === 'hermes' ? buildHermesBotmuxHints(locale) : buildBotmuxShellHints(locale));
 
   const routingBlock = hints.length > 0
     ? `<botmux_routing>\n${hints.join('\n')}\n</botmux_routing>`
     : '';
+
+  // Built-in skill delivery for CLIs without a per-session skill channel
+  // (codex/gemini/opencode/… — those with a global `skillsDir`). In `prompt`
+  // mode we inline a compact skill catalog here instead of installing files
+  // into the CLI's shared global dir; in `off` mode we only point at the CLI
+  // help. `global` mode installs files (worker-pool ensureCliSkills) and adds
+  // nothing to the prompt. Claude-family (injectsSessionContext) inject skills
+  // via --plugin-dir, so they're excluded.
+  let skillBlock = '';
+  if (!adapter.injectsSessionContext && adapter.skillsDir) {
+    const mode = resolveSkillInjectionModeForApp(opts?.larkAppId);
+    if (mode === 'prompt') {
+      // excludeRoutingCovered: send/history/quoted/bots live in <botmux_routing>
+      // already, so the catalog carries only the additional task capabilities.
+      const entries = builtinSkillEntries({ asksViaHook: adapter.asksViaHook, whiteboardEnabled: whiteboardEnabled(), excludeRoutingCovered: true });
+      skillBlock = buildBuiltinSkillCatalogBlock(entries, locale);
+    } else if (mode === 'off') {
+      skillBlock = builtinSkillHelpPointer(locale);
+    }
+  }
 
   const unknown = t('ai.identity.unknown', undefined, locale);
   let identityBlock = '';
@@ -283,6 +507,7 @@ export function buildNewTopicPrompt(
   }
 
   const roleBlock = renderRoleContextBlock(opts?.larkAppId, opts?.chatId);
+  const whiteboardBlock = renderWhiteboardBlock({ whiteboardId: opts?.whiteboardId });
 
   let mentionBlock = '';
   if (mentions && mentions.length > 0) {
@@ -298,10 +523,27 @@ export function buildNewTopicPrompt(
     const mentionedOpenIds = new Set(mentions?.map(m => m.openId).filter(Boolean));
     const unmentionedBots = availableBots.filter(b => !mentionedOpenIds.has(b.openId));
     if (unmentionedBots.length > 0) {
-      const items = unmentionedBots.map(
-        b => `  <bot name="${xmlEscape(b.displayName)}" open_id="${xmlEscape(b.openId)}" />`,
-      );
-      botBlock = `<available_bots hint="${xmlEscape(t('ai.available_bots.hint', undefined, locale))}">\n${items.join('\n')}\n</available_bots>`;
+      // ≤ threshold peers: inline the full roster with open_ids so any
+      // cross-bot message (a question, collaboration, or full handoff) needs
+      // zero round-trip. Above it: collapse to a one-line pointer — names only
+      // for awareness, open_ids deferred to an on-demand `botmux bots list` —
+      // so a many-bot group doesn't pay a long open_id list on every solo
+      // topic. Either way this block is emitted once, on the first message.
+      if (unmentionedBots.length <= AVAILABLE_BOTS_INLINE_MAX) {
+        const items = unmentionedBots.map(
+          b => `  <bot name="${xmlEscape(b.displayName)}" open_id="${xmlEscape(b.openId)}" />`,
+        );
+        botBlock = `<available_bots hint="${xmlEscape(t('ai.available_bots.hint', undefined, locale))}">\n${items.join('\n')}\n</available_bots>`;
+      } else {
+        // Resolve the locale the same way t() does (explicit arg → process
+        // default) so the separator matches the rendered sentence's language —
+        // otherwise an undefined `locale` under an 'en' default would produce an
+        // English sentence joined with the Chinese enumeration comma.
+        const sep = (locale ?? getDefaultLocale()) === 'en' ? ', ' : '、';
+        const names = unmentionedBots.map(b => b.displayName).join(sep);
+        const line = t('ai.available_bots.collapsed_line', { count: unmentionedBots.length, names }, locale);
+        botBlock = `<available_bots hint="${xmlEscape(t('ai.available_bots.hint_collapsed', undefined, locale))}" count="${unmentionedBots.length}">\n${xmlEscape(line)}\n</available_bots>`;
+      }
     }
   }
 
@@ -319,18 +561,26 @@ export function buildNewTopicPrompt(
 
   // Put stable, instruction-like context before the user's first turn. This
   // improves salience without moving per-turn attribution (sender/mentions)
-  // into the prompt-cache prefix.
+  // into the prompt-cache prefix. The whiteboard block is per-turn available
+  // context (a tool/usage hint for this round), so it goes before the user's
+  // message — same position as in follow-ups — not after it, where it could be
+  // misread as part of the user's text.
   if (!adapter.injectsSessionContext) {
     if (routingBlock) parts.push(routingBlock);
+    if (skillBlock) parts.push(skillBlock);
     if (identityBlock) parts.push(identityBlock);
     parts.push(`<session_id>${xmlEscape(sessionId)}</session_id>`);
   }
   if (roleBlock) parts.push(roleBlock);
+  if (whiteboardBlock) parts.push(whiteboardBlock);
 
   parts.push(userBlock);
 
   const senderBlock = renderSenderTag(sender);
   if (senderBlock) parts.push(senderBlock);
+
+  const substituteBlock = renderSubstituteTrigger(opts?.substituteTrigger);
+  if (substituteBlock) parts.push(substituteBlock);
 
   const senderNote = renderCursorSenderNote(cliId, !!senderBlock, locale);
   if (senderNote) parts.push(senderNote);
@@ -342,6 +592,9 @@ export function buildNewTopicPrompt(
   // and session ID via system prompt, so skip those blocks here.
   if (mentionBlock) parts.push(mentionBlock);
   if (botBlock) parts.push(botBlock);
+  // The per-session skill catalog block is appended later in the worker-pool
+  // fork path (prepareSessionSkillPrompt), which also writes the manifest and
+  // resolves delivery — keeping a single injection site avoids double-rendering.
 
   return parts.join('\n\n');
 }
@@ -354,27 +607,37 @@ export function buildNewTopicPrompt(
 export function buildFollowUpContent(
   content: string,
   sessionId: string,
-  opts?: { attachments?: LarkAttachment[]; mentions?: LarkMention[]; isAdoptMode?: boolean; cliId?: CliId; cliPathOverride?: string; locale?: Locale; sender?: ResolvedSender; larkAppId?: string; chatId?: string },
+  opts?: { attachments?: LarkAttachment[]; mentions?: LarkMention[]; isAdoptMode?: boolean; cliId?: CliId; cliPathOverride?: string; locale?: Locale; sender?: ResolvedSender; larkAppId?: string; chatId?: string; whiteboardId?: string; substituteTrigger?: SubstituteTrigger },
 ): string {
   const parts: string[] = [];
-  const roleBlock = renderRoleContextBlock(opts?.larkAppId, opts?.chatId);
+  const roleBlock = renderRoleContextBlock(opts?.larkAppId, opts?.chatId, { followUp: true });
+  const whiteboardBlock = renderWhiteboardBlock({ whiteboardId: opts?.whiteboardId });
   const skipSessionId = opts?.isAdoptMode || (opts?.cliId
     ? createCliAdapterSync(opts.cliId, opts.cliPathOverride).injectsSessionContext
     : false);
 
   // Put stable context before the user's turn. Follow the new-topic order for
-  // shared blocks: session id first, then role. Keep per-turn attribution and
-  // attachments after <user_message>.
+  // shared blocks: session id first, then role. The whiteboard block is
+  // per-turn available context, so place it right after <botmux_reminder> and
+  // before <user_message> — consistent with new-topic/refork — not after the
+  // user's text. Per-turn attribution (sender/attachments/mentions) stays after.
   if (!skipSessionId) parts.push(`<session_id>${xmlEscape(sessionId)}</session_id>`);
   if (roleBlock) parts.push(roleBlock);
   if (opts?.cliId !== 'mira') {
-    parts.push(`<botmux_reminder>${t('ai.followup.reminder', undefined, opts?.locale)}</botmux_reminder>`);
+    const reminder = opts?.cliId === 'hermes'
+      ? hermesFollowupReminder(opts?.locale)
+      : t('ai.followup.reminder', undefined, opts?.locale);
+    parts.push(`<botmux_reminder>${reminder}</botmux_reminder>`);
   }
+  if (whiteboardBlock) parts.push(whiteboardBlock);
 
   parts.push(`<user_message>\n${content}\n</user_message>`);
 
   const senderBlock = renderSenderTag(opts?.sender);
   if (senderBlock) parts.push(senderBlock);
+
+  const substituteBlock = renderSubstituteTrigger(opts?.substituteTrigger);
+  if (substituteBlock) parts.push(substituteBlock);
 
   const senderNote = renderCursorSenderNote(opts?.cliId, !!senderBlock, opts?.locale);
   if (senderNote) parts.push(senderNote);
@@ -528,6 +791,7 @@ export function buildReforkPrompt(
     sender: opts?.sender,
     larkAppId: ds.larkAppId,
     chatId: ds.session.chatId,
+    whiteboardId: ds.session.whiteboardId,
   });
 }
 
@@ -550,10 +814,7 @@ export function persistStreamCardState(ds: DaemonSession): void {
     s.lastUserPrompt === ds.lastUserPrompt &&
     s.lastCliInput === ds.lastCliInput &&
     JSON.stringify(s.replyThreadAliases ?? {}) === JSON.stringify(ds.replyThreadAliases ?? {}) &&
-    JSON.stringify(s.currentReplyTarget ?? null) === JSON.stringify(ds.currentReplyTarget ?? null) &&
-    s.pendingResponseCardId === ds.pendingResponseCardId &&
-    s.pendingResponseCardState === ds.pendingResponseCardState &&
-    s.lastPatchedResponseCardId === ds.lastPatchedResponseCardId
+    JSON.stringify(s.currentReplyTarget ?? null) === JSON.stringify(ds.currentReplyTarget ?? null)
   ) return;
   s.streamCardId = cardId;
   s.streamCardNonce = ds.streamCardNonce;
@@ -565,9 +826,6 @@ export function persistStreamCardState(ds: DaemonSession): void {
   s.lastCliInput = ds.lastCliInput;
   s.replyThreadAliases = ds.replyThreadAliases;
   s.currentReplyTarget = ds.currentReplyTarget;
-  s.pendingResponseCardId = ds.pendingResponseCardId;
-  s.pendingResponseCardState = ds.pendingResponseCardState;
-  s.lastPatchedResponseCardId = ds.lastPatchedResponseCardId;
   // Clear legacy field so it doesn't drift
   s.streamExpanded = undefined;
   sessionStore.updateSession(s);
@@ -698,9 +956,6 @@ export async function restoreActiveSessions(activeSessions: Map<string, DaemonSe
         lastCliInput: session.lastCliInput,
         replyThreadAliases: session.replyThreadAliases,
         currentReplyTarget: session.currentReplyTarget,
-        pendingResponseCardId: session.pendingResponseCardId,
-        pendingResponseCardState: session.pendingResponseCardState,
-        lastPatchedResponseCardId: session.lastPatchedResponseCardId,
         // Restart stays silent for adopt sessions too: forkAdoptWorker shares
         // setupWorkerHandlers, so the recovery ready/screen_update would post a
         // card without this. Cleared on the first real CLI input.
@@ -715,6 +970,7 @@ export async function restoreActiveSessions(activeSessions: Map<string, DaemonSe
       // relayed real session from a prior buggy run), close the loser
       // rather than silently overwriting it.
       await setActiveSessionSafe(activeSessions, sessionKey(anchor, larkAppId), ds);
+      announceSessionRow(ds);
       forkAdoptWorker(ds, { restoredFromMetadata: true });
       logger.info(`[${session.sessionId.substring(0, 8)}] Restored adopt session (target: ${adoptTargetLabel(adopted)}, scope: ${scope})`);
       continue;
@@ -723,6 +979,39 @@ export async function restoreActiveSessions(activeSessions: Map<string, DaemonSe
     if (session.title?.startsWith('Adopt:')) {
       logger.debug(`Closing adopt session ${session.sessionId} (no persisted metadata)`);
       sessionStore.closeSession(session.sessionId);
+      continue;
+    }
+
+    // Queued（待办池）会话：CLI 从没起过，restore 必须保持 parked（hasHistory:false +
+    // queued），绝不能走下面 hasHistory:true 的通用分支——否则下一条消息会 --resume 一个
+    // 不存在的 CLI 会话。pendingPrompt 从持久化的 queuedPrompt 恢复，供激活时发首轮。
+    if (session.queued) {
+      const larkAppId = session.larkAppId ?? getAllBots()[0]?.config.larkAppId ?? '';
+      const ds: DaemonSession = {
+        session,
+        worker: null,
+        workerPort: null,
+        workerToken: null,
+        larkAppId,
+        chatId: session.chatId,
+        chatType: session.chatType ?? 'group',
+        scope,
+        spawnedAt: sessionCreatedAtMs(session),
+        cliVersion: getCurrentCliVersion(),
+        lastMessageAt: sessionLastMessageAtMs(session),
+        hasHistory: false,
+        workingDir: session.workingDir,
+        ownerOpenId: session.ownerOpenId,
+        pendingPrompt: session.queuedPrompt,
+        currentTurnTitle: session.currentTurnTitle ?? session.title,
+      };
+      const anchor = sessionAnchorId(ds);
+      messageQueue.ensureQueue(anchor);
+      await setActiveSessionSafe(activeSessions, sessionKey(anchor, larkAppId), ds);
+      // 重启后把待办池卡片重新广播给 dashboard，否则会从看板消失（#277 同款修复，
+      // 我这条 queued 分支提前 continue 绕过了下面的 announceSessionRow，要自己补）。
+      announceSessionRow(ds);
+      logger.info(`[${session.sessionId.substring(0, 8)}] Restored queued (待办池) session (scope: ${scope})`);
       continue;
     }
 
@@ -756,18 +1045,17 @@ export async function restoreActiveSessions(activeSessions: Map<string, DaemonSe
       lastCliInput: session.lastCliInput,
       replyThreadAliases: session.replyThreadAliases,
       currentReplyTarget: session.currentReplyTarget,
-      pendingResponseCardId: session.pendingResponseCardId,
-      pendingResponseCardState: session.pendingResponseCardState,
-      lastPatchedResponseCardId: session.lastPatchedResponseCardId,
       // Restart stays silent in the group: the recovery re-fork won't post or
       // patch a streaming card. Cleared on the first real CLI input.
       suppressRecoveryCard: true,
     };
+    if (await closeActiveSessionIfCliMismatch(ds)) continue;
     const anchor = sessionAnchorId(ds);
     messageQueue.ensureQueue(anchor);
     if (ds.usageLimit) restoreUsageLimitRuntimeState(ds);
     // Same-key collision guard — see adopt-branch comment above.
     await setActiveSessionSafe(activeSessions, sessionKey(anchor, larkAppId), ds);
+    announceSessionRow(ds);
 
     logger.debug(`Registered session ${session.sessionId} (scope: ${scope}, anchor: ${anchor})`);
   }
@@ -777,7 +1065,20 @@ export async function restoreActiveSessions(activeSessions: Map<string, DaemonSe
   // actual re-fork is deferred into `toReattach` and staggered below so a box
   // with dozens of surviving sessions doesn't spike on restart.
   const toReattach: DaemonSession[] = [];
+  // Server-liveness is sampled ONCE per backend type (cached): a single
+  // `tmux list-sessions` answers for all of that backend's sessions, and a
+  // consistent snapshot avoids a mid-loop race where an early lazy fork could
+  // flip the answer partway through (the loop itself starts no workers).
+  const serverStateCache = new Map<PersistentBackendType, 'running' | 'down' | 'unknown'>();
+  const backendServerState = (bt: PersistentBackendType) => {
+    let s = serverStateCache.get(bt);
+    if (s === undefined) { s = probePersistentBackendServer(bt); serverStateCache.set(bt, s); }
+    return s;
+  };
   for (const [, ds] of activeSessions) {
+    // Queued（待办池）会话从没起过 CLI，没有任何后端会话——别去探它，否则 tmux 后端
+    // 会把「找不到 backing」误判成僵尸而关掉它。
+    if (ds.session.queued) continue;
     const backendType = getSessionPersistentBackendType(ds);
     if (!backendType) continue;
     if (!shouldAutoForkOnRestore(backendType)) continue;
@@ -785,10 +1086,30 @@ export async function restoreActiveSessions(activeSessions: Map<string, DaemonSe
     const backendName = persistentSessionName(backendType, ds.session.sessionId);
     const probe = probePersistentSession(backendType, backendName);
     if (probe === 'missing') {
-      // Probe succeeded and authoritatively says the backing pane/agent is gone
-      // — this is a true zombie. Close it (evicts the active record + marks the
-      // store row closed) so the next message starts a clean session.
       const tag = ds.session.sessionId.substring(0, 8);
+      // Intentionally cold-resume-suspended (idle-worker sweeper killed the
+      // backing session + CLI to reclaim memory over the per-bot live cap). The
+      // 'missing' backing is EXPECTED here, not a zombie — keep the worker-less
+      // active record so the next message cold-resumes from the transcript
+      // (forkWorker(resume=true) clears the marker once the worker is back).
+      if (ds.session.suspendedColdResume) {
+        logger.info(`[${tag}] ${backendType} session was cap-suspended — keeping active for lazy cold-resume`);
+        continue;
+      }
+      // 'missing' is ambiguous: it means EITHER this one pane is gone while the
+      // server runs (a true solo zombie) OR the whole multiplexer server is down
+      // (e.g. machine reboot) and every pane vanished at once. Only the former is
+      // a zombie to close. On a reboot the CLI transcript on disk is still
+      // resumable, so keep the worker-less active record and let it lazily resume
+      // on the next message (exactly like a pty session) instead of mass-closing
+      // every session — the bug that wiped a full dashboard after a host reboot.
+      if (backendServerState(backendType) === 'down') {
+        logger.warn(`[${tag}] ${backendType} server is down (host reboot?) — keeping "${backendName}" active for lazy resume instead of closing`);
+        continue;
+      }
+      // Server is up (or its state is inconclusive) and this specific pane is
+      // gone — a true zombie. Close it (evicts the active record + marks the
+      // store row closed) so the next message starts a clean session.
       logger.warn(`[${tag}] ${backendType} backing session "${backendName}" is gone — closing zombie active session`);
       await closeSession(ds.session.sessionId);
       continue;
@@ -805,21 +1126,14 @@ export async function restoreActiveSessions(activeSessions: Map<string, DaemonSe
       continue;
     }
 
-    // Guard against re-attaching to a persistent session that was started with a
-    // different CLI than the bot is currently configured for. Persistent backend
-    // reattach ignores the bin/args handed to backend.spawn(), so changing a
-    // bot's cliId in bots.json should kill the stale backing session instead of
-    // silently resurrecting the old CLI on restart.
-    const tag = ds.session.sessionId.substring(0, 8);
-    const sessionCliId = ds.session.cliId;
-    let botCliId: CliId | undefined;
-    try { botCliId = getBot(ds.larkAppId).config.cliId; } catch { /* bot deregistered */ }
-    if (sessionCliId && botCliId && sessionCliId !== botCliId) {
-      logger.warn(`[${tag}] CLI mismatch (session=${sessionCliId}, bot=${botCliId}), killing stale ${backendType} ${backendName}`);
-      killPersistentSession(backendType, backendName);
-      continue;
-    }
+    // Belt-and-suspenders: the early per-session guard above already closes
+    // mismatched sessions before they are ever registered, but keep the same
+    // check on the reattach path too — persistent-backend reattach ignores the
+    // bin/args handed to backend.spawn(), so anything that slips through here
+    // would silently resurrect the old frozen CLI.
+    if (await closeActiveSessionIfCliMismatch(ds)) continue;
 
+    const tag = ds.session.sessionId.substring(0, 8);
     logger.info(`[${tag}] ${backendType} session alive, queued for re-attach`);
     toReattach.push(ds);
   }
@@ -1014,9 +1328,6 @@ export async function resumeSession(
     lastCliInput: session.lastCliInput,
     replyThreadAliases: session.replyThreadAliases,
     currentReplyTarget: session.currentReplyTarget,
-    pendingResponseCardId: session.pendingResponseCardId,
-    pendingResponseCardState: session.pendingResponseCardState,
-    lastPatchedResponseCardId: session.lastPatchedResponseCardId,
   };
 
   messageQueue.ensureQueue(anchor);
@@ -1076,7 +1387,15 @@ export async function executeScheduledTask(
   let anchor: string;
   let isContinuation = false;
 
-  if (scope === 'chat') {
+  if (task.deliver === 'new-topic') {
+    // Every fire opens a brand-new topic and runs in a fresh session. A
+    // top-level sendMessage in a topic group creates a new topic; in a plain
+    // group it's just a new top-level message. Either way we never reply
+    // in-thread and never reuse a prior session, so successive runs stay fully
+    // isolated. The returned message_id becomes this run's thread anchor.
+    anchor = await sendMessage(larkAppId, task.chatId, t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)));
+    isContinuation = false;
+  } else if (scope === 'chat') {
     // A group may have been converted from 普通群 to 话题群 after the schedule
     // was created. In topic mode, a top-level sendMessage creates a new topic;
     // keep scheduled continuations in the original thread when we have one.
@@ -1158,8 +1477,18 @@ export async function executeScheduledTask(
   if (isContinuation && existing?.worker && !existing.worker.killed) {
     markSessionActivity(existing);
     try {
-      rememberLastCliInput(existing, task.prompt, task.prompt);
-      existing.worker.send({ type: 'message', content: task.prompt });
+      ensureSessionWhiteboard(existing);
+      const content = buildFollowUpContent(task.prompt, existing.session.sessionId, {
+        isAdoptMode: false,
+        cliId: bot.config.cliId,
+        cliPathOverride: bot.config.cliPathOverride,
+        locale: localeForBot(larkAppId),
+        larkAppId,
+        chatId: task.chatId,
+        whiteboardId: existing.session.whiteboardId,
+      });
+      rememberLastCliInput(existing, task.prompt, content);
+      existing.worker.send({ type: 'message', content });
       logger.info(`[scheduler] Task "${task.name}" injected into live session ${existing.session.sessionId}`);
       return;
     } catch (err: any) {
@@ -1172,16 +1501,17 @@ export async function executeScheduledTask(
   // chatId-as-seed for audit (sessionAnchorId() returns chatId via scope). If a
   // formerly chat-scope task was redirected into a converted topic chat, promote
   // the runtime session to thread-scope so follow-up replies stay in-thread.
-  const runtimeScope: 'thread' | 'chat' = scope === 'chat' && anchor !== task.chatId ? 'thread' : scope;
-  const session = sessionStore.createSession(task.chatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`);
+  const runtimeScope: 'thread' | 'chat' =
+    task.deliver === 'new-topic' ? 'thread'
+      : scope === 'chat' && anchor !== task.chatId ? 'thread'
+        : scope;
+  const session = sessionStore.createSession(task.chatId, anchor, `${t('schedule.title_prefix', undefined, localeForBot(larkAppId))} ${task.name}`, task.chatType === 'p2p' ? 'p2p' : 'group');
   const now = Date.now();
   session.larkAppId = larkAppId;
   session.scope = runtimeScope;
   session.lastMessageAt = new Date(now).toISOString();
   sessionStore.updateSession(session);
   messageQueue.ensureQueue(anchor);
-
-  const prompt = buildNewTopicPrompt(task.prompt, session.sessionId, bot.config.cliId, bot.config.cliPathOverride, undefined, undefined, undefined, undefined, { name: bot.botName, openId: bot.botOpenId }, localeForBot(larkAppId), undefined, { larkAppId, chatId: task.chatId });
 
   const ds: DaemonSession = {
     session,
@@ -1198,9 +1528,258 @@ export async function executeScheduledTask(
     hasHistory: isContinuation,
     workingDir: task.workingDir,
   };
+  ensureSessionWhiteboard(ds);
+  const prompt = buildNewTopicPrompt(task.prompt, session.sessionId, bot.config.cliId, bot.config.cliPathOverride, undefined, undefined, undefined, undefined, { name: bot.botName, openId: bot.botOpenId }, localeForBot(larkAppId), undefined, { larkAppId, chatId: task.chatId, whiteboardId: ds.session.whiteboardId });
   activeSessions.set(sessionKey(anchor, larkAppId), ds);
   rememberLastCliInput(ds, task.prompt, prompt);
   forkWorker(ds, prompt);
 
   logger.info(`[scheduler] Task "${task.name}" spawned (session: ${session.sessionId}, scope: ${scope}, anchor: ${anchor}, continuation: ${isContinuation})`);
+}
+
+// ─── Dashboard「创建会话」spawn / activate ───────────────────────────────────
+
+/** 解析 dashboard 创建会话的 pinned workingDir：本群 oncall 绑定优先（弹框填了工作目录会
+ *  建群时绑 oncall），其次 bot 的 effectiveDefaultWorkingDir（defaultWorkingDir，或 Oncall
+ *  模式下的 defaultOncall 目录；校验是真目录）。都没有 → undefined，表示「不钉目录」，交给
+ *  forkOrShowRepoCard 弹 /repo 卡片让用户在群里选。与普通新话题的 resolvePinnedWorkingDir
+ *  同口径（少了 sibling 继承那层，新群无 sibling 可继承）。*/
+function resolveDashboardSpawnWorkingDir(larkAppId: string, chatId: string): string | undefined {
+  const oncall = findOncallChat(larkAppId, chatId)?.workingDir;
+  if (oncall) return oncall;
+  const raw = effectiveDefaultWorkingDir(getBot(larkAppId).config);
+  if (!raw) return undefined;
+  const resolved = expandHome(raw);
+  try {
+    if (statSync(resolved).isDirectory()) return resolved;
+  } catch { /* not a dir → 当作没配 */ }
+  return undefined;
+}
+
+/** 起会话或弹 /repo 选择卡片——复用普通新话题那套仓库选择逻辑：
+ *  - ds.workingDir 已钉（oncall / bot 默认）→ 直接 forkWorker。
+ *  - 没钉但扫到可选项目 → 设 pendingRepo + 把 userContent 暂存进 pendingPrompt + 在群里发
+ *    buildRepoSelectCard（含 worktree）。用户点卡片由 card-handler 的 pendingRepo 分支起 CLI。
+ *  - 没钉也没项目 → 回退用 bot 默认 cwd 直接起。
+ *  userContent 是已按角色包装好的首轮内容（lead 前言等），不论哪条路都原样带过去。 */
+async function forkOrShowRepoCard(ds: DaemonSession, userContent: string): Promise<void> {
+  const larkAppId = ds.larkAppId;
+  const bot = getBot(larkAppId);
+  const locale = localeForBot(larkAppId);
+
+  // 仅默认目录 + auto-worktree：ds.workingDir 命中本 bot 自己的默认目录（且非本群 oncall 绑定）时，
+  // 走 pendingRepo 挂起 + 异步提交：把会话置 pendingRepo（入站路由 buffer 并发消息、不抢 fork），
+  // 在关键路径之外经 runAutoWorktreeCommit 建 worktree 并 commitRepoSelection 提交+fork（detach，
+  // 立即返回，不阻塞 dashboard 建会话 IPC 响应）。dashboard「建会话」立即开跑 / 待办池激活都走这里。
+  // 非 git 仓库 / 建失败 → 回退默认目录（提示经 notify 发）。registry 拿不到时兜底走原同步路径。
+  const registry = getActiveSessionsRegistry();
+  if (registry && ds.workingDir && !ds.worktreeCreating && botAutoWorktreeEnabled(larkAppId)) {
+    const isBotDefaultDir = !findOncallChat(larkAppId, ds.chatId)?.workingDir
+      && ds.workingDir === expandHome(effectiveDefaultWorkingDir(bot.config) ?? '');
+    if (isBotDefaultDir) {
+      const baseDir = ds.workingDir;
+      ds.pendingRepo = true;         // router buffers concurrent msgs; commit clears it
+      ds.pendingPrompt = userContent; // folded into the first turn by commitRepoSelection
+      // (The pending dashboard row is announced inside runAutoWorktreeCommit so all
+      // three spawn callers get it from one place — no publish needed here.)
+      const { runAutoWorktreeCommit } = await import('../im/lark/card-handler.js');
+      const { sendMessage } = await import('../im/lark/client.js');
+      void runAutoWorktreeCommit({
+        ds, anchor: ds.chatId, larkAppId, baseDir,
+        title: ds.session.title, prompt: userContent,
+        operatorOpenId: ds.session.ownerOpenId, activeSessions: registry,
+        notify: (m) => sendMessage(larkAppId, ds.chatId, m),
+      });
+      logger.info(`[createSession] session ${ds.session.sessionId.substring(0, 8)} → pending, building worktree off ${baseDir}`);
+      return;
+    }
+  }
+
+  const buildPrompt = () => buildNewTopicPrompt(
+    userContent, ds.session.sessionId, bot.config.cliId, bot.config.cliPathOverride,
+    undefined, undefined, undefined, undefined,
+    { name: bot.botName, openId: bot.botOpenId }, locale, undefined,
+    { larkAppId, chatId: ds.chatId, whiteboardId: ds.session.whiteboardId },
+  );
+
+  if (!ds.workingDir) {
+    // 没钉目录 → 复用 /repo 选择卡片让用户在群里选仓库。
+    const scanDirs = getProjectScanDirs(ds).filter(d => existsSync(d));
+    const projects = scanDirs.length > 0 ? scanMultipleProjects(scanDirs, 3, repoPickerScanOptions()) : [];
+    if (projects.length > 0) {
+      try {
+        const card = buildRepoSelectCard(projects, getSessionWorkingDir(ds), ds.chatId, locale, bot.config.worktreeMultiPicker);
+        const { sendMessage } = await import('../im/lark/client.js');
+        ds.pendingRepo = true;
+        ds.pendingPrompt = userContent;
+        ds.repoCardMessageId = await sendMessage(larkAppId, ds.chatId, card, 'interactive');
+        announcePendingRepoSession(ds);
+        // 弹卡片这条路不经 forkWorker，session.spawned 不会自动发——手动 upsert 一条，
+        // 让 dashboard 显示这条「待选仓库」会话（in_progress 首次 spawn 走这里才会出现）。
+        dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromActive(ds) } });
+        logger.info(`[createSession] repo select card posted for session ${ds.session.sessionId.substring(0, 8)} (${projects.length} projects)`);
+        return;
+      } catch (err) {
+        // 发卡失败：退回直接起，别把会话卡死在 pendingRepo。
+        ds.pendingRepo = false;
+        ds.pendingPrompt = undefined;
+        ds.repoCardMessageId = undefined;
+        logger.warn(`[createSession] repo card failed (${(err as Error)?.message ?? err}); forking with default cwd`);
+      }
+    }
+  }
+
+  ensureSessionWhiteboard(ds);
+  const prompt = buildPrompt();
+  rememberLastCliInput(ds, userContent, prompt);
+  forkWorker(ds, prompt);
+}
+
+export interface SpawnDashboardSessionArgs {
+  larkAppId: string;
+  /** 新建的飞书群（chat-scope 锚点）。 */
+  chatId: string;
+  /** 用户在弹框里写的原始任务内容。 */
+  content: string;
+  /** in_progress=立即开跑；backlog=入待办池（parked，不起 CLI）。 */
+  column: CreateSessionColumn;
+  /** 本 bot 在群里的角色，决定首轮 prompt 怎么包（lead 编排 / collab 并列 / solo）。 */
+  role: SpawnRole;
+  /** 群里其它可协作的 bot（lead 用来列 sub bot、collab 用来提示同伴）。 */
+  coworkers?: Coworker[];
+  /** 会话标题，缺省取内容首行。 */
+  title?: string;
+  /** 是否在群里发一条可见的任务横幅（只由 creator/lead 那一次 spawn 发，避免 N 个 bot 重复刷屏）。 */
+  postBanner?: boolean;
+  /** 会话归属人 open_id（本 bot 作用域）；缺省回退本 bot 首个 allowedUser。 */
+  ownerOpenId?: string;
+  ownerUnionId?: string;
+}
+
+/** 在新建的飞书群里为某个 bot 拉起一条 chat-scope 会话（dashboard「创建会话」用）。
+ *  column='in_progress' → 立即 forkWorker 把内容当首轮发给 CLI；
+ *  column='backlog'     → 入待办池（parked：worker:null + session.queued + queuedPrompt），
+ *                          等被激活（拖到进行中 / 点开始 / 群里来消息）再起 CLI。
+ *  与调度器 new-topic spawn 同构，差别只在「可暂存不起」与角色包装。 */
+export async function spawnDashboardSession(
+  activeSessions: Map<string, DaemonSession>,
+  refreshCliVersion: ((...args: any[]) => boolean) | undefined,
+  args: SpawnDashboardSessionArgs,
+): Promise<{ ok: true; sessionId: string } | { ok: false; error: string }> {
+  const { larkAppId, chatId, content, column, role } = args;
+  let bot: ReturnType<typeof getBot>;
+  try { bot = getBot(larkAppId); } catch { return { ok: false, error: 'bot_not_found' }; }
+  const locale = localeForBot(larkAppId);
+
+  // chat-scope：锚点就是 chatId。先挡掉「同群同 bot 已有真会话」的撞键（会被
+  // Map.set 覆盖而泄漏 worker）。queued 占位 / 纯 scratch 不算冲突。
+  const anchor = chatId;
+  const existing = activeSessions.get(sessionKey(anchor, larkAppId));
+  if (existing && (existing.worker || existing.session.queued || isRelayableRealSession(existing))) {
+    return { ok: false, error: 'session_exists' };
+  }
+
+  refreshCliVersion?.(bot.config.cliId, bot.config.cliPathOverride);
+
+  // 可见任务横幅：只由 creator/lead 那次 spawn 发一条，给群成员交代这群是干嘛的。
+  // 纯文本、不 @ 任何 bot，不会误触发其它 bot。rootMessageId 存它仅为留痕（chat-scope
+  // 路由不看 rootMessageId）。失败不致命。横幅发完整内容——之前 slice(0,300) 会把超
+  // 300 字的任务在群里截断（用户看着像"内容丢了"，其实会话拿到的是全文，只是横幅被切）。
+  let bannerMessageId: string | undefined;
+  if (args.postBanner) {
+    try {
+      const { sendMessage } = await import('../im/lark/client.js');
+      bannerMessageId = await sendMessage(larkAppId, chatId, t('cmd.createSession.banner', { content }, locale));
+    } catch (err: any) {
+      logger.warn(`[createSession] banner send failed in ${chatId}: ${err?.message ?? err}`);
+    }
+  }
+
+  // 按角色把原始 content 包成「首轮用户内容」（lead 前置编排前言 / collab 前置协作
+  // 提示 / solo 原样）。park 与 in_progress 共用同一份——存进 queuedPrompt 的就是
+  // 这份已包装内容，激活时直接喂给 buildNewTopicPrompt，保证待办池里起来的 lead
+  // 也带编排上下文（coworkers 只有此刻可靠，激活时已无从重算）。
+  const userContent = composeSpawnUserContent({ content, role, coworkers: args.coworkers, locale });
+
+  const resolvedTitle = args.title || deriveSessionTitleFromContent(content);
+  const session = sessionStore.createSession(chatId, bannerMessageId ?? chatId, resolvedTitle, 'group');
+  const now = Date.now();
+  session.larkAppId = larkAppId;
+  session.scope = 'chat';
+  session.ownerOpenId = args.ownerOpenId ?? getOwnerOpenId(larkAppId);
+  session.creatorOpenId = session.ownerOpenId;
+  if (args.ownerUnionId) session.ownerUnionId = args.ownerUnionId;
+  session.lastMessageAt = new Date(now).toISOString();
+  if (column === 'backlog') {
+    session.queued = true;
+    session.queuedPrompt = userContent;
+    session.kanbanColumn = 'backlog';
+  }
+
+  // 钉 workingDir：oncall 绑定（弹框填了目录）/ bot 默认。都没有 → undefined，激活/开跑时
+  // 会弹 /repo 卡片让用户在群里选仓库（复用普通新话题逻辑）。
+  const workingDir = resolveDashboardSpawnWorkingDir(larkAppId, chatId);
+  if (workingDir) session.workingDir = workingDir;
+  sessionStore.updateSession(session);
+  messageQueue.ensureQueue(anchor);
+
+  const ds: DaemonSession = {
+    session,
+    worker: null,
+    workerPort: null,
+    workerToken: null,
+    larkAppId,
+    chatId,
+    chatType: 'group',
+    scope: 'chat',
+    spawnedAt: sessionCreatedAtMs(session),
+    cliVersion: getCurrentCliVersion(),
+    lastMessageAt: now,
+    hasHistory: false,
+    workingDir,
+    ownerOpenId: session.ownerOpenId,
+    currentTurnTitle: resolvedTitle,
+  };
+  activeSessions.set(sessionKey(anchor, larkAppId), ds);
+
+  if (column === 'backlog') {
+    // Parked：不起 CLI。手动广播 session.spawned，让 dashboard 立刻显示待办池卡片
+    // （forkWorker 才会自动发这个事件，parked 路径要自己发）。
+    ds.pendingPrompt = userContent;
+    dashboardEventBus.publish({ type: 'session.spawned', body: { session: composeRowFromActive(ds) } });
+    logger.info(`[createSession] queued session ${session.sessionId.substring(0, 8)} (bot=${larkAppId}, chat=${chatId}, role=${role})`);
+    return { ok: true, sessionId: session.sessionId };
+  }
+
+  // in_progress：立即开跑或弹 /repo 卡片（没钉目录时）。userContent 已按角色包装好。
+  await forkOrShowRepoCard(ds, userContent);
+  logger.info(`[createSession] spawned session ${session.sessionId.substring(0, 8)} (bot=${larkAppId}, chat=${chatId}, role=${role}, pendingRepo=${!!ds.pendingRepo})`);
+  return { ok: true, sessionId: session.sessionId };
+}
+
+/** 激活一条 parked（待办池）会话：把暂存的 queuedPrompt 当首轮发给 CLI，清掉 queued
+ *  标记。供「拖到进行中」「点开始」「群里来第一条消息」三个入口复用。已起过的会话
+ *  （worker 在或 hasHistory）直接返回 already_active，幂等。 */
+export async function activateQueuedSession(ds: DaemonSession): Promise<{ ok: boolean; error?: string }> {
+  if (!ds.session.queued) {
+    return (ds.worker && !ds.worker.killed) ? { ok: true } : { ok: false, error: 'not_queued' };
+  }
+  if (ds.worker && !ds.worker.killed) {
+    // 不该发生（queued 一定 worker:null），但保险：清标记即可。
+    ds.session.queued = false;
+    ds.session.queuedPrompt = undefined;
+    sessionStore.updateSession(ds.session);
+    return { ok: true };
+  }
+  const content = ds.session.queuedPrompt ?? ds.pendingPrompt ?? '';
+  ds.session.queued = false;
+  ds.session.queuedPrompt = undefined;
+  ds.pendingPrompt = undefined;
+  // 激活即视为开始：从待办池挪到进行中，让卡片归位。
+  if (ds.session.kanbanColumn === 'backlog') ds.session.kanbanColumn = 'in_progress';
+  sessionStore.updateSession(ds.session);
+  // 起会话或弹 /repo 卡片（没钉目录时）。content 已是包装好的首轮内容。
+  await forkOrShowRepoCard(ds, content);
+  logger.info(`[createSession] activated queued session ${ds.session.sessionId.substring(0, 8)} (bot=${ds.larkAppId}, pendingRepo=${!!ds.pendingRepo})`);
+  return { ok: true };
 }

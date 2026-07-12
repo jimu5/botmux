@@ -6,7 +6,7 @@
  */
 import { getOwnerOpenId, getBotOpenId, getBot } from '../../bot-registry.js';
 import { isBotMentioned, extractMessageTextForRouting } from './event-dispatcher.js';
-import { stripLeadingMentions } from './message-parser.js';
+import { stripLeadingMentions, mentionOpenId } from './message-parser.js';
 import { buildGrantCard } from './card-builder.js';
 import { openPendingMulti } from './grant-pending.js';
 import { revokeGrant, addAllowedChatGroup, removeAllowedChatGroup } from '../../services/grant-store.js';
@@ -21,7 +21,7 @@ import { logger } from '../../utils/logger.js';
  *  **只取「命令词 /grant|/revoke 之后」出现的 @**：命令词之前的 @ 是「点名让哪个 bot 执行」
  *  （`@OperatorBot /grant @Grantee`），不是 grantee。否则 owner 一条 `@Claude @Codex /grant`
  *  把两个操作 bot 都前导 @ 了，每个 daemon 会把「另一个 bot」当成目标 → 两 bot 互相授权
- *  （申晗实测 bug）。位置过滤仅在能拿到位置信息（text 形态的 key / post 的节点序）时生效；
+ *  （实测 bug）。位置过滤仅在能拿到位置信息（text 形态的 key / post 的节点序）时生效；
  *  纯 mentions 的合成消息（无 content.text）退回历史「全部非本 bot」行为。 */
 export function parseGrantTargets(message: any, botOpenId: string | undefined): Array<{ openId: string; name: string }> {
   let content: any;
@@ -42,7 +42,7 @@ export function parseGrantTargets(message: any, botOpenId: string | undefined): 
   const seen = new Set<string>();
   const out: Array<{ openId: string; name: string }> = [];
   for (const x of (message?.mentions ?? [])) {
-    const oid = x?.id?.open_id;
+    const oid = mentionOpenId(x);
     if (!oid || oid === botOpenId || seen.has(oid)) continue;
     seen.add(oid);
     out.push({ openId: oid, name: x.name ?? oid });
@@ -60,7 +60,7 @@ function parseTextTargetsAfterCommand(
   const seen = new Set<string>();
   const out: Array<{ openId: string; name: string }> = [];
   for (const m of mentions) {
-    const oid = m?.id?.open_id;
+    const oid = mentionOpenId(m);
     if (!oid || oid === botOpenId || seen.has(oid)) continue;
     const key = m?.key;
     if (cmdIdx >= 0 && typeof key === 'string' && key.length > 0) {
@@ -155,7 +155,7 @@ export function isGrantTargetOnly(message: any, botOpenId: string | undefined): 
   try { content = JSON.parse(message?.content ?? '{}'); } catch { return false; }
 
   if (typeof content?.text === 'string') {
-    const key = (message?.mentions ?? []).find((m: any) => m?.id?.open_id === botOpenId)?.key;
+    const key = (message?.mentions ?? []).find((m: any) => mentionOpenId(m) === botOpenId)?.key;
     if (!key) return false;
     const cmdIdx = content.text.search(/\/(?:grant|revoke)\b/i);
     const keyMatch = new RegExp(`${escapeRe(key)}(?!\\d)`).exec(content.text);

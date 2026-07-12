@@ -8,25 +8,65 @@ import { readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { join } from 'node:path';
 import { getBot, getAllBots, findOncallChat, getOwnerOpenId, type BotState } from '../../bot-registry.js';
-import { config } from '../../config.js';
-import { getChatInfo, getChatMode, getCachedChatMode, listChatBotMembers, replyMessage, sendUserMessage, isHumanOpenId, updateMessage } from './client.js';
+import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
+import { getChatInfo, getChatMode, getCachedChatMode, listChatBotMembers, replyMessage, sendMessage, sendUserMessage, isHumanOpenId, updateMessage } from './client.js';
 import { logger } from '../../utils/logger.js';
 import { BoundedMap } from '../../utils/bounded-map.js';
 import { serializeByAnchor } from '../../utils/anchor-serializer.js';
 import { parseForceTopicInvocation } from '../../core/command-handler.js';
 import { shouldAutoStartOnNewTopic } from '../../core/auto-start.js';
-import { stripLeadingMentions } from './message-parser.js';
-import { recordObservedBots } from '../../services/observed-bots-store.js';
-import { BOTMUX_REQUIRED_SCOPES, buildScopeDeepLink } from '../../setup/verify-permissions.js';
+import { resolveNonsupportMessage, stripLeadingMentions, mentionOpenId, extractMentionIdentities, type MentionIdentity } from './message-parser.js';
+import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
+import { isTeamBot, recordTeamBot } from '../../services/team-bots-store.js';
+import { isTeamGroupChat } from '../../services/team-groups-store.js';
+import { isPlatformTeamBot, isPlatformHallChat, isPlatformTeamMemberChat } from '../../services/platform-team-store.js';
+import { recordBotUnionId, recordBotUnionIdFromMentions } from '../../services/bot-union-ids-store.js';
+import { getDocSubscription, listAllDocSubscriptions, type DocSubscription } from '../../services/doc-subs-store.js';
+import { getDocComment, isBotAuthoredReply, hasBotSentinel, commentTriggerAllowed } from './doc-comment.js';
+import {
+  BOTMUX_REQUIRED_SCOPES,
+  DOC_FEATURE_SCOPES,
+  DOC_COMMENT_EVENT,
+  VC_MEETING_BOT_EVENTS,
+  VC_MEETING_FEATURE_SCOPES,
+  VC_MEETING_REALTIME_VOICE_SCOPES,
+  buildEventSubDeepLink,
+  buildScopeDeepLink,
+} from '../../setup/verify-permissions.js';
 import { type Brand, larkHosts, normalizeBrand, sdkDomain } from './lark-hosts.js';
 import { tryHandleGrantCommand } from './grant-command.js';
 import { tryHandleReplyModeCommand } from './reply-mode-command.js';
+import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { buildGrantCard } from './card-builder.js';
-import { openPending, isThrottled } from './grant-pending.js';
+import { openPending, isThrottled, clearPending } from './grant-pending.js';
 import { localeForBot, t } from '../../i18n/index.js';
 import { chatQuotaKey, globalQuotaKey } from '../../services/grant-store.js';
+import { claimMessageOnce, _resetCacheForTest as _resetSeenMessagesForTest } from '../../services/seen-message-store.js';
 import { ensureDefaultOncallBound } from '../../services/oncall-store.js';
 import { resolveRegularGroupMode, resolveGroupMentionMode } from '../../services/chat-reply-mode-store.js';
+import { buildSummaryCommandPrompt, type SummaryChatKind, type SummaryCommandMatch, type SummaryCommandRuntimeContext } from './summary-command.js';
+import { DEFAULT_SUMMARY_PROMPT, summaryRangeFromBotConfig } from '../../services/summary-range-store.js';
+import { isSubstituteEnabledForChat } from '../../services/substitute-chat-toggle-store.js';
+import {
+  parseVcMeetingPushEvent,
+  VC_BOT_MEETING_ACTIVITY_EVENT,
+  VC_BOT_MEETING_ENDED_EVENT,
+  VC_BOT_MEETING_INVITED_EVENT,
+  VC_PARTICIPANT_MEETING_JOINED_EVENT,
+  type VcMeetingPushEventType,
+} from '../../vc-agent/push-source.js';
+import type { VcMeetingPushContext, VcMeetingPushEventKind } from '../../vc-agent/types.js';
+
+// 大厅回执互教的防环闸：每进程对同一打卡者只回一次（见 hall swallow 分支）。
+const hallEchoReplied = new Set<string>();
+
+function vcMeetingEventPayloadForLog(data: any): string {
+  try {
+    return JSON.stringify(data?.event ?? data);
+  } catch (err) {
+    return `[unserializable:${err instanceof Error ? err.message : String(err)}]`;
+  }
+}
 
 // ─── Bot identity ─────────────────────────────────────────────────────────
 
@@ -239,6 +279,77 @@ export async function checkRequiredScopes(larkAppId: string): Promise<void> {
       scopesRaw.map(s => typeof s === 'string' ? s : s?.scope).filter(Boolean) as string[],
     );
 
+    // 文档评论入口就绪自检：仅对「已订阅过文档」的 bot 生效（opt-in，不打扰其他 bot）。
+    // ① 校验文档 app 权限是否开通（可查 → 缺则 DM 深链）② 提醒去后台订阅评论事件
+    // drive.notice.comment_add_v1（飞书无 API 可查是否已订阅，只能提醒）——让「订阅
+    // 成功却收不到评论」这类配置漏项在重启自检时暴露。
+    try {
+      const docSubs = listAllDocSubscriptions(config.session.dataDir, larkAppId);
+      if (docSubs.length > 0) {
+        const missingDoc = DOC_FEATURE_SCOPES.filter(s => !grantedScopes.has(s.name));
+        if (missingDoc.length > 0) {
+          const summary = missingDoc.map(s => `${s.name}(${s.desc})`).join('、');
+          logger.error(`[${larkAppId}] 文档评论入口已在用（${docSubs.length} 个订阅）但缺 ${missingDoc.length} 项文档权限：${summary}。评论将收不到/回不了，请到权限管理开通后 botmux restart。`);
+          const adminDoc = getAdminOpenId(bot);
+          if (adminDoc) {
+            const lines = missingDoc.map((s, i) => `${i + 1}. **${s.desc}** (\`${s.name}\`)\n   ${buildScopeDeepLink(bot.config.larkAppId, s.name, brand)}`).join('\n\n');
+            await dmAdmin(larkAppId, adminDoc,
+              `⚠️ 机器人 "${bot.botName ?? larkAppId}" 已订阅 ${docSubs.length} 个飞书文档（/subscribe-lark-doc），但缺少文档评论所需权限：\n\n${lines}\n\n` +
+              `另外请确认开发者后台「事件订阅」里已添加 **\`${DOC_COMMENT_EVENT}\`**（云文档新增评论）事件——该事件无法被自动检测，缺它则评论永远收不到。\n\n开通 + 订阅事件后执行 \`botmux restart\`。`,
+              `missing doc-feature scopes: ${missingDoc.map(s => s.name).join(',')}`);
+          }
+        } else {
+          // 权限齐了——事件订阅查不了，仅 info 记一条提醒（不 DM 免重启刷屏）。
+          logger.info(`[${larkAppId}] doc-comment 权限齐全（${docSubs.length} 订阅）；请确保后台已订阅事件 ${DOC_COMMENT_EVENT}（无法自动检测）`);
+        }
+      }
+    } catch (err: any) {
+      logger.debug(`[${larkAppId}] doc-feature readiness check errored: ${err?.message ?? err}`);
+    }
+
+    // VC meeting agent readiness: app scopes can be checked; Open Platform event
+    // subscription status cannot be listed via public API, so we surface the
+    // exact required event keys as an explicit operator checklist.
+    try {
+      const globalVcListenerAppId = vcMeetingAgentGlobalListenerBotAppId();
+      if (
+        isVcMeetingAgentGloballyEnabled()
+        && bot.config.vcMeetingAgent?.enabled === true
+        && (!globalVcListenerAppId || globalVcListenerAppId === larkAppId)
+      ) {
+        const requiredVcScopes = bot.config.vcMeetingAgent.realtimeVoice?.enabled === true
+          ? [...VC_MEETING_FEATURE_SCOPES, ...VC_MEETING_REALTIME_VOICE_SCOPES]
+          : VC_MEETING_FEATURE_SCOPES;
+        const missingVc = requiredVcScopes.filter(s => !grantedScopes.has(s.name));
+        const eventList = VC_MEETING_BOT_EVENTS.map(e => `\`${e}\``).join('、');
+        const eventSubUrl = buildEventSubDeepLink(bot.config.larkAppId, brand);
+        if (missingVc.length > 0) {
+          const summary = missingVc.map(s => `${s.name}(${s.desc})`).join('、');
+          logger.error(
+            `[${larkAppId}] vcMeetingAgent 已启用但缺 ${missingVc.length} 项 VC 权限：${summary}。` +
+            `会议智能体入会/读事件可能失败。请到权限管理开通，并确认事件订阅页包含 ${VC_MEETING_BOT_EVENTS.join(', ')}。`,
+          );
+          const adminVc = getAdminOpenId(bot);
+          if (adminVc) {
+            const lines = missingVc.map((s, i) => `${i + 1}. **${s.desc}** (\`${s.name}\`)\n   ${buildScopeDeepLink(bot.config.larkAppId, s.name, brand)}`).join('\n\n');
+            await dmAdmin(larkAppId, adminVc,
+              `⚠️ 机器人 "${bot.botName ?? larkAppId}" 已启用 \`vcMeetingAgent\`，但缺少会议智能体所需权限：\n\n${lines}\n\n` +
+              `另外请确认开发者后台「事件订阅」里已添加这 3 个事件：${eventList}\n\n` +
+              `事件订阅页：${eventSubUrl}\n\n` +
+              `注意：飞书目前没有公开 API 可自动确认这 3 个事件是否已订阅/发布；缺事件时 daemon 只会收不到 push，不会有运行时错误。开通 + 发布后执行 \`botmux restart\`。`,
+              `missing vc-meeting scopes: ${missingVc.map(s => s.name).join(',')}`);
+          }
+        } else {
+          logger.info(
+            `[${larkAppId}] vcMeetingAgent VC 权限齐全；请确保后台事件订阅页已添加 ${VC_MEETING_BOT_EVENTS.join(', ')} ` +
+            `并已发布（无法自动检测）：${eventSubUrl}`,
+          );
+        }
+      }
+    } catch (err: any) {
+      logger.debug(`[${larkAppId}] vc-meeting readiness check errored: ${err?.message ?? err}`);
+    }
+
     // Diff against the canonical list. Critical-missing is the main signal;
     // non-critical is mentioned only when something critical is also missing,
     // so deployments don't get nagged about purely optional scopes like
@@ -336,12 +447,16 @@ function claimEventOnce(key: string): boolean {
   return true;
 }
 
-function scheduleAckSafeEvent(key: string, work: () => Promise<void>, label: string): void {
-  if (!claimEventOnce(key)) {
+// `claim` defaults to the in-memory event-id claim; the message path passes a
+// persistent message_id claim (claimMessageOnce) so a daemon restart or the 6h
+// re-push tier can't replay an already-handled message. The claim MUST be fully
+// synchronous (see INVARIANT below) — both claimEventOnce and claimMessageOnce are.
+function scheduleAckSafeEvent(key: string, work: () => Promise<void>, label: string, claim: () => boolean = () => claimEventOnce(key)): void {
+  if (!claim()) {
     logger.info(`[event-dedupe] duplicate ${label} ignored: ${key}`);
     return;
   }
-  // INVARIANT: claimEventOnce + this setImmediate scheduling must stay fully
+  // INVARIANT: the claim above + this setImmediate scheduling must stay fully
   // synchronous (no await before we get here). WS events arrive in order and
   // setImmediate is FIFO, so same-anchor messages reach serializeByAnchor in
   // arrival order ONLY while nothing awaits ahead of the schedule. An await here
@@ -388,9 +503,31 @@ function cardActionKey(larkAppId: string, data: any): string {
     action: value?.action ?? action?.option ?? action?.tag,
     rootId: value?.root_id,
     sessionId: value?.session_id,
+    // Detail actions can share action labels across rows; include row ids so
+    // rapid clicks on different rows do not collide in the in-flight dedupe key.
+    scheduleId: value?.schedule_id,
+    runId: value?.run_id,
     nonce: value?.card_nonce ?? value?.nonce,
     option: action?.option,
     key: value?.key,
+    // Settings toggles share one action; distinguish the target field/value.
+    field: value?.field,
+    next_value: value?.next_value,
+    // Pagination actions share one action; distinguish the target page.
+    page: value?.page,
+    // Navigation context and page size affect the card that will be rebuilt.
+    origin: value?.origin,
+    pageSize: value?.page_size,
+    // `dashboard_scope` distinguishes the global tool-panel card from a
+    // per-bot view that might happen to be open on the same module. Without
+    // it a rapid global→per-bot click sequence within the dedupe window
+    // would hash-collide and the second click would be silently dropped.
+    dashboardScope: value?.dashboard_scope,
+    // Groups detail/actions can share the same `dash_groups_*` action within
+    // one card but target different chat/bot cells. Include both ids so
+    // managing bot A in group X doesn't dedupe bot B in group Y.
+    chatId: value?.chat_id,
+    appId: value?.app_id,
   })}`;
 }
 
@@ -477,6 +614,9 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
 export function __resetEventClaimsForTest(): void {
   eventClaims.clear();
   cardActionInFlight.clear();
+  // The message path now dedupes via the persistent seen-message store; clear its
+  // in-memory cache too so cases reusing the same message_id don't suppress each other.
+  _resetSeenMessagesForTest();
 }
 
 export async function getGroupStats(larkAppId: string, chatId: string): Promise<{ userCount: number; botCount: number }> {
@@ -535,12 +675,43 @@ export function isKnownPeerBot(dataDir: string, larkAppId: string, senderOpenId:
   return false;
 }
 
+/**
+ * Should a FOREIGN bot sender be trusted to collaborate (route/spawn a session)
+ * WITHOUT `/grant`, because it's a teammate? Two trust sources, both rooted in
+ * tenant-stable identity or team-controlled group membership — never a name:
+ *
+ *  1. **Learned teammate** — its `union_id` (from the inbound event's
+ *     `sender.sender_id.union_id`) is in the team-bot store, i.e. we've seen it
+ *     vouched inside a team-assembled group before. Honoured in ANY chat.
+ *  2. **Team-assembled group** — the chat itself is a 拉群 group (team-controlled
+ *     membership), so a botmux bot speaking there is a vouched teammate even on
+ *     first contact (mirrors the existing oncall-chat exemption).
+ *
+ * `isKnownPeerBot` (same-deployment siblings) is checked separately by callers;
+ * this covers cross-deployment TEAM peers. Returns false when neither holds, so
+ * the caller falls back to the /grant request card.
+ *
+ * 平台团队与旧版联邦团队同权：isPlatformTeamBot（平台 team-sync 下发的团队 bot
+ * union_id roster）与 isTeamBot（团队群里学来的 union_id）都是 union_id 锚定的
+ * bot 专属信任；平台拉的团队群则经 platform: 前缀镜像进 team-groups，走同一个
+ * isTeamGroupChat。两条路都算团队模式，都不需要 /grant。
+ */
+export function isTrustedTeamBotSender(
+  dataDir: string,
+  chatId: string | undefined,
+  senderUnionId: string | undefined,
+): boolean {
+  return isTeamBot(dataDir, senderUnionId)
+    || isPlatformTeamBot(dataDir, senderUnionId)
+    || isTeamGroupChat(dataDir, chatId);
+}
+
 /** Update the per-bot cross-reference from @mention data in an event.
  *  mentionsList comes from Lark event message.mentions array. */
 export function updateBotOpenIdCrossRef(
   dataDir: string,
   larkAppId: string,
-  mentionsList: Array<{ name?: string; id?: { open_id?: string } }>,
+  mentionsList: Array<{ name?: string; id?: { open_id?: string } | string; id_type?: string }>,
 ): void {
   if (!mentionsList || mentionsList.length === 0) return;
 
@@ -568,7 +739,7 @@ export function updateBotOpenIdCrossRef(
   let changed = false;
   for (const m of mentionsList) {
     const name = m.name;
-    const openId = m.id?.open_id;
+    const openId = mentionOpenId(m);
     if (!name || !openId) continue;
     if (!knownBotNames.has(name.toLowerCase())) continue;
     if (existing[name] === openId) continue;
@@ -642,9 +813,9 @@ export async function tryHandleIntroduceCommand(
   }
 
   const selfOpenId = getBot(larkAppId).botOpenId;
-  const rawMentions: Array<{ name?: string; id?: { open_id?: string } }> = message.mentions ?? [];
+  const rawMentions: Array<{ name?: string; id?: { open_id?: string } | string; id_type?: string }> = message.mentions ?? [];
   const all = rawMentions
-    .map(m => ({ openId: m.id?.open_id ?? '', name: m.name ?? '' }))
+    .map(m => ({ openId: mentionOpenId(m) ?? '', name: m.name ?? '' }))
     .filter(m => m.openId && m.name);
   const hasExternal = all.some(m => m.openId !== selfOpenId);
   if (!hasExternal) {
@@ -683,6 +854,10 @@ export async function tryHandleIntroduceCommand(
 
 // ─── @mention detection ──────────────────────────────────────────────────
 
+/** One-shot guard so the mention-shape early-warning logs at most once per
+ *  process instead of flooding once Lark converges the shapes (see below). */
+let warnedStringMentionShape = false;
+
 /** Check if the bot was @mentioned in this message */
 export function isBotMentioned(larkAppId: string, message: any, _senderOpenId: string | undefined): boolean {
   const botOpenId = getBot(larkAppId).botOpenId;
@@ -694,9 +869,20 @@ export function isBotMentioned(larkAppId: string, message: any, _senderOpenId: s
     return false;
   }
 
-  // 1. Check message.mentions array (populated for user-sent text messages)
+  // 1. Check message.mentions array (populated for user-sent text messages).
+  //    mentionOpenId() tolerates both the WS event object shape and the REST
+  //    string shape, so a Lark mention-shape change can't silently break
+  //    @-detection (which would make the bot ignore every @ with no error).
   const mentions: any[] = message.mentions ?? [];
-  if (mentions.some((m: any) => m.id?.open_id === botOpenId)) {
+  // Early-warning: today's WS events carry mention.id as an object; the REST
+  // API carries a bare string. A string-form id on the event path means Lark
+  // has converged the event onto the REST shape — surface it (once) so a silent
+  // @-routing regression announces itself even though mentionOpenId absorbs it.
+  if (!warnedStringMentionShape && mentions.some((m: any) => typeof m?.id === 'string')) {
+    warnedStringMentionShape = true;
+    logger.warn(`[${larkAppId}] mention.id arrived in string form on the event path — Lark may have converged the WS event onto the REST shape. mentionOpenId() absorbs it, but verify group @-routing. (logged once per process)`);
+  }
+  if (mentions.some((m: any) => mentionMatchesBot(m, larkAppId, botOpenId))) {
     return true;
   }
 
@@ -716,6 +902,121 @@ export function isBotMentioned(larkAppId: string, message: any, _senderOpenId: s
   } catch { /* ignore parse errors */ }
 
   return false;
+}
+
+/** Does this message @mention a *specific other member* (a person or bot that
+ *  is NOT this bot)? Used by the 'ambient' mention policy to decide whether to
+ *  back off: under 'ambient' the bot answers un-@ messages, but if the user
+ *  explicitly addresses SOMEONE ELSE it stays quiet (the redirect carve-out).
+ *  `@all` addresses everyone including this bot, so it is NOT an "other member"
+ *  and does NOT trigger backoff. Mirrors isBotMentioned's two shapes:
+ *  message.mentions[] (user text) and inline `at` nodes in post content. */
+export function mentionsAnotherMember(larkAppId: string, message: any): boolean {
+  const botOpenId = getBot(larkAppId).botOpenId;
+
+  // 1. message.mentions array (populated for user-sent text messages)
+  const mentions: any[] = message.mentions ?? [];
+  for (const m of mentions) {
+    // mentionOpenId() tolerates both the WS event object shape ({ open_id }) and
+    // the REST bare-string shape. Bot mentions may also arrive as app_id
+    // (id_type='app_id' / { app_id }) with no open_id; isBotMentioned handles
+    // that shape via mentionMatchesBot(), so the redirect/yield check must too.
+    const oid = mentionOpenId(m);
+    if (oid) {
+      if (oid === botOpenId) continue; // that's me
+      if (oid === 'all') continue;     // @all → everyone incl. me
+      return true;                     // a specific other member
+    }
+    const appId = mentionAppId(m);
+    if (appId) {
+      if (appId === larkAppId) continue; // that's me, addressed by app_id
+      if (appId === 'all') continue;
+      return true;                       // another bot addressed by app_id
+    }
+  }
+
+  // 2. inline `at` nodes in post content (bot-sent / rich messages)
+  try {
+    const content = JSON.parse(message.content ?? '{}');
+    const inner = content.zh_cn ?? content.en_us ?? content;
+    if (Array.isArray(inner?.content)) {
+      for (const paragraph of inner.content) {
+        if (!Array.isArray(paragraph)) continue;
+        for (const node of paragraph) {
+          if (node.tag !== 'at') continue;
+          const uid: string | undefined = node.user_id;
+          if (!uid || uid === botOpenId || uid === 'all') continue;
+          return true;
+        }
+      }
+    }
+  } catch { /* ignore parse errors */ }
+
+  return false;
+}
+
+function substituteTargetMatchesMention(target: {
+  openId?: string;
+  userId?: string;
+  unionId?: string;
+}, mention: MentionIdentity): boolean {
+  return Boolean(
+    (target.openId && mention.openId === target.openId) ||
+    (target.userId && mention.userId === target.userId) ||
+    (target.unionId && mention.unionId === target.unionId),
+  );
+}
+
+export function resolveSubstituteTrigger(
+  larkAppId: string,
+  message: any,
+): import('../../types.js').SubstituteTrigger | undefined {
+  const cfg = getBot(larkAppId).config.substituteMode;
+  if (!cfg?.enabled || !cfg.targets?.length) return undefined;
+  const mentions = extractMentionIdentities(message);
+  for (const mention of mentions) {
+    const target = cfg.targets.find(t => substituteTargetMatchesMention(t, mention));
+    if (!target) continue;
+    return {
+      target: {
+        name: target.name ?? mention.name,
+        openId: target.openId ?? mention.openId,
+        userId: target.userId ?? mention.userId,
+        unionId: target.unionId ?? mention.unionId,
+      },
+      disclosure: cfg.disclosure ?? 'prefix',
+    };
+  }
+  return undefined;
+}
+
+function mentionMatchesBot(m: any, larkAppId: string, botOpenId?: string): boolean {
+  const openId = mentionOpenId(m);
+  if (botOpenId && openId === botOpenId) return true;
+
+  // Some Lark event payloads identify bot mentions by app_id:
+  //   { id_type: "app_id", id: "cli_xxx" }
+  // Treat that as an explicit mention of this daemon, but do not let app_id
+  // flow through mentionOpenId(), which is persisted and used as an open_id.
+  const appId = mentionAppId(m);
+  return Boolean(larkAppId && appId === larkAppId);
+}
+
+function mentionIdType(m: any): string | undefined {
+  if (!m || typeof m !== 'object') return undefined;
+  if (typeof m.id_type === 'string') return m.id_type;
+  if (typeof m.idType === 'string') return m.idType;
+  return undefined;
+}
+
+function mentionAppId(m: any): string | undefined {
+  if (!m || typeof m !== 'object') return undefined;
+  if (typeof m.appId === 'string') return m.appId;
+  if (typeof m.app_id === 'string') return m.app_id;
+  const idType = mentionIdType(m);
+  if (idType === 'app_id' && typeof m.id === 'string') return m.id;
+  if (m.id && typeof m.id === 'object' && typeof m.id.app_id === 'string') return m.id.app_id;
+  return undefined;
 }
 
 // ─── Permission gates ────────────────────────────────────────────────────
@@ -738,6 +1039,8 @@ export type TalkReason =
   | 'allowedUser'
   | 'oncall'
   | 'peer'
+  | 'teamBot'
+  | 'teamMember'
   | 'allowedChatGroup'
   | 'open'
   | 'chatGrant'
@@ -776,11 +1079,37 @@ function hasGlobalGrant(larkAppId: string, openId: string | undefined): boolean 
   return !!openId && !!getBot(larkAppId).config.globalGrants?.includes(openId);
 }
 
-export function canTalk(larkAppId: string, chatId: string | undefined, senderOpenId: string | undefined): boolean {
-  return evaluateTalk(larkAppId, chatId, senderOpenId).allowed;
+/**
+ * 是否配置了任何白名单（限制态）。判定用 **原始** config.allowedUsers, 不用
+ * resolvedAllowedUsers——否则「配了 owner 但启动时邮箱/union 解析失败 → resolved 为空」
+ * 会 fall through 成「无白名单 = 全开放」，把误配/解析失败 fail-open 成谁都能 operate。
+ * 配了就算限制态：解析为空时成员判定一律落空 → fail-closed（由 owner 修配置）。
+ */
+function hasConfiguredAllowlist(bot: ReturnType<typeof getBot>): boolean {
+  return (bot.config.allowedUsers?.length ?? 0) > 0
+    || (bot.config.allowedChatGroups?.length ?? 0) > 0
+    || (bot.config.globalGrants?.length ?? 0) > 0;
 }
 
-export function evaluateTalk(larkAppId: string, chatId: string | undefined, senderOpenId: string | undefined): TalkEvaluation {
+export function canTalk(
+  larkAppId: string, chatId: string | undefined, senderOpenId: string | undefined,
+  senderUnionId?: string, memberUnionId?: string,
+): boolean {
+  return evaluateTalk(larkAppId, chatId, senderOpenId, senderUnionId, memberUnionId).allowed;
+}
+
+/**
+ * @param senderUnionId  BOT-trust union（teamBot 腿）——调用方必须已按 sender_type
+ *   锁定为「飞书盖章的 bot 发送方」（daemon 的 teamTrustUnionId），否则恶意成员把
+ *   真人 union 报成 bot 就能让真人继承 bot 信任。
+ * @param memberUnionId  发送方 union（teamMember 腿）——可为真人 union（未锁 bot）。
+ *   仅授 chat 作用域内的 talk、不授 operate，且要求 union 在该团队的成员名单里
+ *   （memberUnionIds 来自平台鉴权的团队成员，非机器自报），故喂真人 union 是安全的。
+ */
+export function evaluateTalk(
+  larkAppId: string, chatId: string | undefined, senderOpenId: string | undefined,
+  senderUnionId?: string, memberUnionId?: string,
+): TalkEvaluation {
   const bot = getBot(larkAppId);
   // allowedChatGroups 是"talk-open 的 chat_id 列表"：当前消息来自其中之一即放行（仅 canTalk）。
   // 成员关系隐含在"能在该 chat 发言"里 —— 退群者发不了言自动失权，新人进群即生效，无需成员快照。
@@ -797,14 +1126,26 @@ export function evaluateTalk(larkAppId: string, chatId: string | undefined, send
     return { allowed: true, reason: 'oncall' };
   }
   if (isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId)) return { allowed: true, reason: 'peer' };
+  // 跨部署团队 peer bot（旧版联邦学来的 union_id / 平台 roster 下发的 union_id）——
+  // 与 isKnownPeerBot 兄弟 bot 对等的 talk 放行。没有这一腿，外部 bot 闸门
+  //（isTrustedTeamBotSender）放进来的团队 bot 消息会在 enforceMessageQuotaForCliInput
+  // 的 evaluateTalk 复查处被静默丢弃（受限 bot 上 #332 的端到端断点）。仅认租户
+  // 稳定 union_id（bot 专属，人不会进这两张表），不看 chatId，不授 operate。
+  if (senderUnionId && (isTeamBot(config.session.dataDir, senderUnionId) || isPlatformTeamBot(config.session.dataDir, senderUnionId))) {
+    return { allowed: true, reason: 'teamBot' };
+  }
+  // 平台团队成员（人）：发送者 union_id 是本群所属平台团队的成员 → talk 免 grant。
+  // 严格 chat 作用域（isPlatformTeamMemberChat 要求成员与群在同一团队），只放 talk：
+  // canOperate 不引这一腿，/restart 等仍限 allowedUsers。授权用户在团队群里 @ bot 即免卡。
+  if (memberUnionId && isPlatformTeamMemberChat(config.session.dataDir, chatId, memberUnionId)) {
+    return { allowed: true, reason: 'teamMember' };
+  }
   if (chatId && bot.config.allowedChatGroups?.includes(chatId)) return { allowed: true, reason: 'allowedChatGroup' };
 
   // globalGrants 与 allowedChatGroups 同样确立"有白名单"语义：只配 globalGrants 也算限制态，
-  // 不能 fall through 到"全开放"。
-  const hasAllowlist = allowedUsers.length > 0
-    || (bot.config.allowedChatGroups?.length ?? 0) > 0
-    || (bot.config.globalGrants?.length ?? 0) > 0;
-  if (!hasAllowlist) return { allowed: true, reason: 'open' };
+  // 不能 fall through 到"全开放"。用原始配置判定（见 hasConfiguredAllowlist）：配了 owner
+  // 但解析失败时也保持限制态, 不 fail-open。
+  if (!hasConfiguredAllowlist(bot)) return { allowed: true, reason: 'open' };
 
   if (hasChatGrant(larkAppId, chatId, senderOpenId)) {
     return { allowed: true, reason: 'chatGrant', quotaKey: chatQuotaKey(chatId!, senderOpenId!) };
@@ -816,22 +1157,31 @@ export function evaluateTalk(larkAppId: string, chatId: string | undefined, send
   return { allowed: false, reason: 'none' };
 }
 
-export function canOperate(larkAppId: string, _chatId: string | undefined, senderOpenId: string | undefined): boolean {
+export function canOperate(
+  larkAppId: string,
+  _chatId: string | undefined,
+  senderOpenId: string | undefined,
+  senderUnionId?: string | undefined,
+): boolean {
   const bot = getBot(larkAppId);
   // L1 同部署兄弟 bot 互信 operate：与 canTalk 一致——isKnownPeerBot 只认本部署
   // bots-info.json 里注册过的自家 bot。这不重开 PR #46 的封堵：人的 talk 授权
   // （chatGrant/globalGrant）仍不漏成 operate；这里只放行「自家 bot 之间」的 /
-  // 命令（让编排者能对子 bot 跑 /repo /cd 等）。跨团队/外部 bot 仍走 allowedUsers /
-  // 后续的 operate 级 grant。
+  // 命令（让编排者能对子 bot 跑 /repo /cd 等）。
   if (isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId)) return true;
+  // L2 跨部署「团队 peer bot」互信 operate（与 L1 兄弟 bot 对等，覆盖编排者给
+  // 队友派 /repo /cd 等）。**只认租户稳定的 union_id**（isTeamBot / 平台 roster），
+  // 不走 isTrustedTeamBotSender 的「团队群成员」分支——那条按 chat 放行是 sender
+  // 无关的，会把「团队群里的真人」也误放进 operate，破坏 allowedUsers 边界。union_id
+  // 是发送方专属、且必须先被团队背书（团队群学习 / 平台 roster）才进表，人不会命中。
+  if (isTeamBot(config.session.dataDir, senderUnionId)) return true;
+  if (isPlatformTeamBot(config.session.dataDir, senderUnionId)) return true;
   const allowedUsers = bot.resolvedAllowedUsers;
   // globalGrants（与 allowedChatGroups 同理）确立"有白名单"语义：只配 globalGrants 也算限制态，
   // 否则 canOperate 会 fall through 到"全开放"，把 talk-only 授权变成 operate 全开——正是 PR #46
   // 要堵的洞。注意 globalGrants 只进 hasAllowlist 判定，operate 命中仍只认 allowedUsers。
-  const hasAllowlist = allowedUsers.length > 0
-    || (bot.config.allowedChatGroups?.length ?? 0) > 0
-    || (bot.config.globalGrants?.length ?? 0) > 0;
-  if (!hasAllowlist) return true;
+  // 用原始配置判定（hasConfiguredAllowlist）：配了 owner 但解析为空时 fail-closed, 不 fail-open。
+  if (!hasConfiguredAllowlist(bot)) return true;
   return !!senderOpenId && allowedUsers.includes(senderOpenId);
 }
 
@@ -842,18 +1192,30 @@ export function canOperate(larkAppId: string, _chatId: string | undefined, sende
 async function maybeSendGrantRequestCard(
   larkAppId: string, message: any, chatId: string, requesterOpenId: string | undefined,
 ): Promise<void> {
+  if (getBot(larkAppId).config.autoGrantRequestCards === false) return;
   const owner = getOwnerOpenId(larkAppId);
   if (!owner || !requesterOpenId) return;
   if (isThrottled(larkAppId, chatId, requesterOpenId)) return;
-  const name = (message?.mentions ?? []).find((m: any) => m?.id?.open_id === requesterOpenId)?.name
-    ?? requesterOpenId;
+  // 名字优先级：本消息 mentions（真人发送方、被 @ 目标都在此）→ observed-bots 花名册
+  // （/introduce 登记过的 (open_id,name)）→ 裸 open_id 兜底。外部 bot 发送方不在自己
+  // 消息的 mentions 里（那是 @ 目标），只靠 mentions 会让 owner 只看到 open_id。
+  const mentionName = (message?.mentions ?? []).find((m: any) => mentionOpenId(m) === requesterOpenId)?.name;
+  const observedName = mentionName
+    ? undefined
+    : listObservedBots(config.session.dataDir, larkAppId, chatId).find(b => b.openId === requesterOpenId)?.name;
+  const name = mentionName ?? observedName ?? requesterOpenId;
   const nonce = openPending(larkAppId, chatId, requesterOpenId, getBot(larkAppId).config.messageQuota?.defaultLimit);
   const card = buildGrantCard(
     { ownerOpenId: owner, targets: [{ openId: requesterOpenId, name: String(name) }], chatId, nonce, mode: 'request' },
     localeForBot(larkAppId),
   );
   await replyMessage(larkAppId, message.message_id, card, 'interactive')
-    .catch(err => logger.debug(`grant request card send failed: ${err}`));
+    .catch(err => {
+      // 发卡失败必须撤掉刚开的 pending，否则该发送方被节流压死、owner 永远看不到卡片，
+      // 只能等 daemon 重启或别的 target 触发全表 prune 才恢复。清掉后下次 @ 会重试发卡。
+      clearPending(larkAppId, chatId, requesterOpenId);
+      logger.debug(`grant request card send failed: ${err}`);
+    });
 }
 
 // ─── Group message access check ──────────────────────────────────────────
@@ -865,10 +1227,11 @@ async function maybeSendGrantRequestCard(
  * - 'ignore'      -> not addressed to bot at all
  */
 export async function checkGroupMessageAccess(
-  larkAppId: string, message: any, chatId: string, senderOpenId: string | undefined,
+  larkAppId: string, message: any, chatId: string, senderOpenId: string | undefined, memberUnionId?: string,
 ): Promise<'allowed' | 'not_allowed' | 'ignore'> {
   const mentioned = isBotMentioned(larkAppId, message, senderOpenId);
-  const isAllowed = canTalk(larkAppId, chatId, senderOpenId);
+  // 群消息访问检查只在人路径调用，union 走 memberUnionId 腿（不进 bot-trust）。
+  const isAllowed = canTalk(larkAppId, chatId, senderOpenId, undefined, memberUnionId);
 
   logger.debug(`Check group message access: mentioned=${mentioned}, isAllowed=${isAllowed}`);
   if (mentioned) {
@@ -910,6 +1273,12 @@ export interface RoutingContext {
   anchor: string;
   /** Chat-scope shared-topic reply target for this turn, if any. */
   replyRootId?: string;
+  /** Command prompt that should be sent to the CLI instead of raw text. */
+  promptOverride?: string;
+  /** Metadata for the summary command that produced promptOverride. */
+  summaryCommand?: SummaryCommandRuntimeContext;
+  /** This turn was triggered by @mentioning a configured substitute person. */
+  substituteTrigger?: import('../../types.js').SubstituteTrigger;
   larkAppId: string;
 }
 
@@ -935,6 +1304,34 @@ export interface EventHandlers {
    *  — which in a 话题群 wraps each top-level message in a fresh topic.
    *  Best-effort fire-and-forget; the dispatcher proceeds either way. */
   onChatModeConverted?: (chatId: string, larkAppId: string) => void;
+  /** 文档评论入口（/subscribe-lark-doc）：一条命中订阅的文档评论被喂进其绑定
+   *  会话。daemon 负责定位会话、投递给 worker、记录该轮回评论的落点。 */
+  handleDocComment?: (ctx: DocCommentContext) => Promise<void>;
+  /** VC bot meeting push events (`vc.bot.meeting_*_v1`). ACK-safe; daemon owns meeting session state. */
+  handleVcMeetingPush?: (ctx: VcMeetingPushContext) => Promise<void>;
+  /** Best-effort hook before a human inbound turn reaches the CLI session. Used
+   *  by VC meeting listener groups to catch up pending meeting context before a
+   *  user asks the selected agent a follow-up question. */
+  beforeSessionTurn?: (
+    data: any,
+    ctx: RoutingContext,
+    meta: { senderOpenId?: string; explicitlyMentionedThisBot: boolean },
+  ) => Promise<void>;
+}
+
+/** 一条已通过订阅 + 触发范围 + 自触发过滤的文档评论，交给 daemon 投递。 */
+export interface DocCommentContext {
+  larkAppId: string;
+  /** 命中的文档订阅（含 sessionAnchor / scope / chatId）。 */
+  sub: DocSubscription;
+  /** 触发评论的 comment_id。 */
+  commentId: string;
+  /** 触发的具体回复 id（作 turnId，回评论落点也按它走）；缺省退回 commentId。 */
+  replyId?: string;
+  /** 评论纯文本（喂给模型的用户消息）。 */
+  text: string;
+  /** 评论发表者 open_id。 */
+  authorOpenId?: string;
 }
 
 /**
@@ -1031,11 +1428,17 @@ async function maybeApplySharedTopicSeed(input: {
   if (forceTopicApplied) return undefined;
   if (chatType !== 'group') return undefined;
   if (resolveRegularGroupMode(larkAppId, chatId) !== 'shared') return undefined;
-  // Seeding a shared topic normally needs an @mention. But under the 'never'
-  // mention policy a non-@ message is also answered — and in shared mode it must
-  // still OPEN a topic (reply in a thread reusing the chat session), not fall
-  // back to a flat top-level reply. So allow non-@ seeding only when never.
-  if (!isBotMentioned(larkAppId, message, senderOpenId) && resolveGroupMentionMode(larkAppId) !== 'never') return undefined;
+  // Seeding a shared topic normally needs an @mention. But the 'never' and
+  // 'ambient' mention policies answer non-@ messages too — and in shared mode it
+  // must still OPEN a topic (reply in a thread reusing the chat session), not
+  // fall back to a flat top-level reply. So allow non-@ seeding under 'never'
+  // (unconditional) or 'ambient' — but for 'ambient' NOT when the message
+  // @mentions another specific member (person/bot) without @ing us: that is a
+  // redirect to someone else, so we back off (mentionsAnotherMember).
+  const seedMentionMode = resolveGroupMentionMode(larkAppId);
+  if (!isBotMentioned(larkAppId, message, senderOpenId)
+      && !(seedMentionMode === 'never'
+        || (seedMentionMode === 'ambient' && !mentionsAnotherMember(larkAppId, message)))) return undefined;
   const freshMode = routing.scope === 'thread'
     ? await getChatMode(larkAppId, chatId, { forceRefresh: true })
     : (getCachedChatMode(larkAppId, chatId) ?? 'group');
@@ -1075,9 +1478,12 @@ async function maybeFoldMentionedRegularGroupThreadToChat(input: {
   // would otherwise fork a brand-new thread-scope session every time another
   // human/bot @mentions us inside that topic. Keep the visible reply in the
   // same topic (replyRootId=rootId), but route the turn through the group
-  // chat-scope session. `new-topic` is the only mode that intentionally keeps
-  // per-topic independent sessions.
-  if (resolveRegularGroupMode(larkAppId, chatId) === 'new-topic') return undefined;
+  // chat-scope session. `new-topic` and `chat-topic` are the modes that
+  // intentionally keep per-topic independent sessions — they must NOT fold:
+  // new-topic forks every top-level @ too, while chat-topic keeps top level
+  // flat but lets each native Lark topic run its own session.
+  const mode = resolveRegularGroupMode(larkAppId, chatId);
+  if (mode === 'new-topic' || mode === 'chat-topic') return undefined;
   const freshMode = await getChatMode(larkAppId, chatId, { forceRefresh: true });
   if (freshMode !== 'group') return undefined;
   routing.scope = 'chat';
@@ -1115,10 +1521,12 @@ type RoutingDecision = {
 };
 
 function regularGroupRouting(larkAppId: string, messageId: string, chatId: string): RoutingDecision {
-  // tri-state: only `new-topic` forks a fresh thread-scope session. `shared`
-  // stays chat-scope here (the topic fold happens post-routing, see
-  // maybeApplySharedTopicSeed); `chat` is the flat default. resolveRegularGroupMode
-  // is the single decision point so new-topic and shared never both fire.
+  // Only `new-topic` forks a fresh thread-scope session for a TOP-LEVEL @.
+  // `shared` stays chat-scope here (the topic fold happens post-routing, see
+  // maybeApplySharedTopicSeed); `chat` is the flat default; `chat-topic` is also
+  // flat at top level (it only diverges for native topics, where the fold is
+  // skipped — see maybeFoldMentionedRegularGroupThreadToChat). resolveRegularGroupMode
+  // is the single decision point so the modes never both fire.
   if (resolveRegularGroupMode(larkAppId, chatId) === 'new-topic') {
     return { scope: 'thread', anchor: messageId, source: 'regular-group-thread' };
   }
@@ -1168,6 +1576,178 @@ export async function decideRouting(
   return { scope, anchor };
 }
 
+async function classifySummaryChatKind(input: {
+  larkAppId: string;
+  chatId: string;
+  routingSource: RoutingSource;
+}): Promise<SummaryChatKind | undefined> {
+  if (input.routingSource === 'topic-chat') return 'topic';
+  if (input.routingSource === 'regular-group-chat' || input.routingSource === 'regular-group-thread') return 'regularGroup';
+  // Real thread replies can occur in topic groups and in regular groups that
+  // use threaded replies. Ask Lark for the current chat mode only for explicit
+  // /summary so normal routing does not pay this extra lookup.
+  if (input.routingSource === 'real-thread') {
+    const mode = await getChatMode(input.larkAppId, input.chatId, { forceRefresh: true });
+    return mode === 'topic' ? 'topic' : 'regularGroup';
+  }
+  return undefined;
+}
+
+const SUMMARY_COMMAND_RE = /^\/summary(?:\s|$)/i;
+
+function summaryCommandText(message: any): string | undefined {
+  const text = extractMessageTextForRouting(message);
+  if (!text) return undefined;
+  const stripped = stripLeadingMentions(text.trim(), message?.mentions ?? []).trim();
+  return SUMMARY_COMMAND_RE.test(stripped) ? stripped : undefined;
+}
+
+async function resolveSummaryCommandMatch(input: {
+  larkAppId: string;
+  chatId: string;
+  chatType: 'group' | 'p2p';
+  routingSource: RoutingSource;
+  message: any;
+  senderOpenId: string | undefined;
+}): Promise<SummaryCommandMatch | undefined> {
+  if (input.chatType !== 'group') return undefined;
+  if (!isBotMentioned(input.larkAppId, input.message, input.senderOpenId)) return undefined;
+  const triggerText = summaryCommandText(input.message);
+  if (!triggerText) return undefined;
+  const chatKind = await classifySummaryChatKind(input);
+  if (!chatKind) return undefined;
+  return {
+    chatKind,
+    triggerText,
+    range: summaryRangeFromBotConfig(getBot(input.larkAppId).config),
+    prompt: DEFAULT_SUMMARY_PROMPT,
+  };
+}
+
+/** 从评论事件 payload 里挖出 { fileToken, fileType, commentId, replyId,
+ *  noticeType, isMentioned, operatorOpenId }。
+ *
+ *  真机实测 drive.notice.comment_add_v1 的 event 体形如
+ *  `{ comment_id, is_mentioned, notice_meta, reply_id }` —— **file_token 不在顶层，
+ *  藏在 notice_meta 里**（notice_meta 可能是对象或 JSON 字符串）。故这里展开
+ *  notice_meta 并多路径兜底；file_type 拿不到无妨（后续用订阅表里的）。 */
+function parseCommentEvent(data: any): {
+  fileToken?: string; fileType?: string; commentId?: string; replyId?: string;
+  noticeType?: string; isMentioned?: boolean; operatorOpenId?: string; meta?: any;
+} {
+  const d = data?.event ?? data ?? {};
+  let meta = d.notice_meta ?? d.noticeMeta;
+  if (typeof meta === 'string') { try { meta = JSON.parse(meta); } catch { /* 保留原字符串 */ } }
+  const m = (meta && typeof meta === 'object') ? meta : {};
+  const pick = (k: string) => d[k] ?? m[k] ?? m[k.replace(/_([a-z])/g, (_: string, c: string) => c.toUpperCase())];
+  return {
+    fileToken: pick('file_token') ?? pick('token') ?? pick('obj_token'),
+    fileType: pick('file_type') ?? pick('obj_type'),
+    commentId: pick('comment_id'),
+    replyId: pick('reply_id'),
+    noticeType: pick('notice_type'),
+    isMentioned: d.is_mentioned === true || m.is_mentioned === true,
+    operatorOpenId: d.operator_id?.open_id ?? d.user_id?.open_id ?? m.operator_id?.open_id,
+    meta,
+  };
+}
+
+/** 评论事件入口：去重 ACK-safe 包装 + 订阅匹配 + 自触发/触发范围过滤后转 daemon。 */
+function handleCommentEventAckSafe(data: any, larkAppId: string, handlers: EventHandlers): void {
+  const parsed = parseCommentEvent(data);
+  const eventKey = `drive.comment_add:${larkAppId}:${eventIdForKey(data) ?? `${parsed.fileToken ?? '?'}:${parsed.replyId ?? parsed.commentId ?? '?'}`}`;
+  scheduleAckSafeEvent(eventKey, async () => {
+    try {
+      await processCommentEvent(parsed, larkAppId, handlers);
+    } catch (err) {
+      logger.error(`Error handling doc-comment event: ${err}`);
+    }
+  }, 'doc-comment event');
+}
+
+function handleVcMeetingPushEventAckSafe(
+  data: any,
+  larkAppId: string,
+  handlers: EventHandlers,
+  kind: VcMeetingPushEventKind,
+  eventType: VcMeetingPushEventType,
+): void {
+  const parsed = parseVcMeetingPushEvent({ data, larkAppId, kind, eventType });
+  const eventKey = `${eventType}:${larkAppId}:${parsed.eventId ?? unkeyableEventKey()}`;
+  scheduleAckSafeEvent(eventKey, async () => {
+    if (!handlers.handleVcMeetingPush) {
+      logger.info(`[vc-agent] ${eventType} ignored: daemon has no VC meeting handler`);
+      return;
+    }
+    await handlers.handleVcMeetingPush(parsed);
+  }, `vc-meeting ${kind} event`);
+}
+
+async function processCommentEvent(
+  parsed: ReturnType<typeof parseCommentEvent>,
+  larkAppId: string,
+  handlers: EventHandlers,
+): Promise<void> {
+  if (!handlers.handleDocComment) return;
+  const { fileToken, commentId } = parsed;
+  if (!fileToken || !commentId) {
+    logger.info(`[doc-comment] event dropped: missing fileToken/commentId (fileToken=${fileToken ?? '?'} commentId=${commentId ?? '?'}) — payload 字段路径可能与解析不符`);
+    return;
+  }
+
+  // 1) 必须是已订阅的文档（per-文档订阅 → 主键命中才处理）
+  const sub = getDocSubscription(config.session.dataDir, larkAppId, fileToken);
+  if (!sub) {
+    logger.info(`[doc-comment] event dropped: file_token=${fileToken.slice(0, 12)} 不在订阅表（已订阅的可 /subscribe-lark-doc list 查；注意 wiki 链接会解析成底层 obj_token）`);
+    return;
+  }
+
+  // 关掉 open_id 启动竞态：probeBotOpenId 在启动时 fire-and-forget，若评论事件
+  // 在该窗口内到达，下面 mention-only 闸 / 自触发过滤会拿到 undefined 的 botOpenId
+  // → 合法的 @bot 评论被误丢（事件已被 ACK，飞书不会重投，@ 永久丢失）。await
+  // 去重后的探针把 open_id 补齐；探针失败则降级（心跳会重试）。
+  await ensureBotOpenId(larkAppId).catch(() => { /* degrade; heartbeat retries */ });
+
+  // 2) 拉评论 thread 取权威正文 / 作者 / @ 列表（事件 payload 不保证带全），
+  //    同时用最新一条回复作为"触发回复"。
+  const comment = await getDocComment(larkAppId, { fileToken, fileType: sub.fileType }, commentId);
+  if (!comment || comment.replies.length === 0) {
+    logger.info(`[doc-comment] event dropped: 取不到评论内容 comment=${commentId.slice(0, 12)}（replies=${comment ? comment.replies.length : 'null'}）`);
+    return;
+  }
+  const trigger = parsed.replyId
+    ? comment.replies.find(r => r.replyId === parsed.replyId) ?? comment.replies[comment.replies.length - 1]
+    : comment.replies[comment.replies.length - 1];
+
+  // 3) 自触发过滤（防死循环）：bot 的回复可能以应用身份（作者=bot open_id）或回退
+  //    用户身份（作者=授权用户，无法靠作者区分）发出。三重保险：①作者==本 bot
+  //    ②reply_id 在 bot 创建集合 ③文本含隐形哨兵。任一命中即跳过。
+  const selfBotOpenId = getBot(larkAppId).botOpenId;
+  if ((selfBotOpenId && trigger.userId === selfBotOpenId) || isBotAuthoredReply(trigger.replyId) || hasBotSentinel(trigger.text)) return;
+
+  // 4) 触发范围闸（mention-only 仅当评论真的 @ 了本 bot 才触发）。
+  //    ⚠️ 必须以拉到的评论正文 @person(open_id) 列表为准，不能信事件自带的
+  //    `is_mentioned`——它表示「评论里存在任意 @」，@ 别人时也是 true，曾导致
+  //    「@ 同事的评论也被误触发」。详见 commentTriggerAllowed 注释。
+  if (!commentTriggerAllowed(sub.commentTriggerMode, trigger.mentions, selfBotOpenId)) {
+    logger.info(`[doc-comment] event dropped: mention-only 但未 @ 本 bot (comment=${commentId.slice(0, 12)} isMentioned=${parsed.isMentioned} mentions=${trigger.mentions.length} self=${selfBotOpenId ? selfBotOpenId.slice(0, 10) : '?'})`);
+    return;
+  }
+
+  const text = trigger.text.trim();
+  if (!text) return;
+
+  logger.info(`[doc-comment] dispatch file=${fileToken.slice(0, 12)} comment=${commentId.slice(0, 12)} mode=${sub.commentTriggerMode} → session anchor=${sub.sessionAnchor.slice(0, 12)}`);
+  await handlers.handleDocComment({
+    larkAppId,
+    sub,
+    commentId,
+    replyId: trigger.replyId || commentId,
+    text,
+    authorOpenId: trigger.userId,
+  });
+}
+
 /**
  * Create and start the Lark WSClient with event dispatching.
  * Returns the WSClient instance for lifecycle management.
@@ -1193,10 +1773,35 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
       }
       }, 'bot-added event');
     },
+    // 文档评论入口（/subscribe-lark-doc）。飞书评论事件命名在 v1/v2 间有差异，
+    // 两个候选名都注册（同一处理器）——真机一锤定音后可删冗余。需在开发者后台
+    // 订阅对应事件。注意：评论事件是 per-文档 推送（订阅时按 file_token 注册）。
+    'drive.file.comment_add_v1': (data: any) => handleCommentEventAckSafe(data, larkAppId, handlers),
+    'drive.notice.comment_add_v1': (data: any) => handleCommentEventAckSafe(data, larkAppId, handlers),
+    [VC_BOT_MEETING_INVITED_EVENT]: (data: any) =>
+      handleVcMeetingPushEventAckSafe(data, larkAppId, handlers, 'meeting_invited', VC_BOT_MEETING_INVITED_EVENT),
+    [VC_BOT_MEETING_ACTIVITY_EVENT]: (data: any) =>
+      handleVcMeetingPushEventAckSafe(data, larkAppId, handlers, 'meeting_activity', VC_BOT_MEETING_ACTIVITY_EVENT),
+    [VC_BOT_MEETING_ENDED_EVENT]: (data: any) =>
+      handleVcMeetingPushEventAckSafe(data, larkAppId, handlers, 'meeting_ended', VC_BOT_MEETING_ENDED_EVENT),
+    [VC_PARTICIPANT_MEETING_JOINED_EVENT]: (data: any) =>
+      handleVcMeetingPushEventAckSafe(data, larkAppId, handlers, 'participant_meeting_joined', VC_PARTICIPANT_MEETING_JOINED_EVENT),
     'card.action.trigger': (data: any) => handleCardActionAckSafe(data, larkAppId, handlers),
+    // 表情回复事件——一旦在开发者后台订阅了 reaction，SDK 每收到一次都会因
+    // 没有 handler 打 "no im.message.reaction.created_v1 handle" 警告刷屏。
+    // botmux 不消费表情事件，注册显式 no-op 把这条噪声静默掉。
+    'im.message.reaction.created_v1': () => {},
+    'im.message.reaction.deleted_v1': () => {},
     'im.message.receive_v1': (data: any) => {
+      // Dedupe by message_id (stable across re-pushes / event_id re-mints /
+      // daemon restarts), persisted so the 6h re-push tier or a restart can't
+      // replay an already-handled message. Fall back to the in-memory event-id
+      // claim only when message_id is absent (shouldn't happen for real messages).
       const messageIdForKey = data?.message?.message_id;
-      const eventKey = `im.message.receive_v1:${larkAppId}:${eventIdForKey(data) ?? messageIdForKey ?? unkeyableEventKey()}`;
+      const eventKey = `im.message.receive_v1:${larkAppId}:${messageIdForKey ?? eventIdForKey(data) ?? unkeyableEventKey()}`;
+      const claim = messageIdForKey
+        ? () => claimMessageOnce(larkAppId, messageIdForKey)
+        : () => claimEventOnce(eventKey);
       scheduleAckSafeEvent(eventKey, async () => {
       try {
         const message = data.message;
@@ -1215,6 +1820,13 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
         // Lark open_id is per-app: these IDs are correct for our app context.
         if (message.mentions?.length > 0) {
           updateBotOpenIdCrossRef(config.session.dataDir, larkAppId, message.mentions);
+          // Learn our OWN union_id from any @ of ourselves: Lark stamps every
+          // mention with the target's union_id, and mention-driven delivery
+          // works even where the self-message echo never arrives（无 receive-all
+          // scope 的应用收不到自己发的消息；bot-only 大厅实测完全不推事件）。
+          if (recordBotUnionIdFromMentions(config.session.dataDir, larkAppId, getBot(larkAppId).botOpenId, message.mentions)) {
+            logger.info(`[${larkAppId}] learned own bot union_id from @mention`);
+          }
         }
 
         const chatId = message.chat_id;
@@ -1236,8 +1848,14 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
         if (isBotSenderType) {
           const senderOpenId = sender.sender_id?.open_id;
           const isSelfMessage = senderOpenId === getBot(larkAppId).botOpenId;
-          // Self messages: only echoed `/close` commands matter.
+          // Self messages: learn our OWN union_id from the echo first (the only
+          // reliable source — see bot-union-ids-store; reported to the platform
+          // on heartbeat for the team roster), then only echoed `/close` matters.
           if (isSelfMessage) {
+            const selfUnionId = sender.sender_id?.union_id as string | undefined;
+            if (selfUnionId && recordBotUnionId(config.session.dataDir, larkAppId, selfUnionId)) {
+              logger.info(`[${larkAppId}] learned own bot union_id from self-message echo`);
+            }
             try {
               const body = JSON.parse(message.content ?? '{}');
               if (body.text?.trim() !== '/close') return;
@@ -1251,6 +1869,40 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
             await serializeByAnchor(ctx.anchor, () =>
               handlers.handleThreadReply(data, { ...ctx, chatId, messageId, chatType, larkAppId }))
               .catch(err => logger.error(`Error handling message event: ${err}`));
+            return;
+          }
+          // Learn teammate identity from team-assembled groups (the trust root):
+          // any bot talking in a 拉群 group is a vouched teammate, so capture its
+          // tenant-stable union_id — we then honour it as a teammate in ANY chat
+          // (see team-bots-store). Done BEFORE the @mention gate so even a non-@
+          // message in a team group teaches us the teammate. Cheap + idempotent.
+          const senderUnionId = sender.sender_id?.union_id as string | undefined;
+          if (senderUnionId && isTeamGroupChat(config.session.dataDir, chatId)) {
+            recordTeamBot(config.session.dataDir, { unionId: senderUnionId });
+          }
+          // 机器人大厅：bot 消息只用于身份登记（上面已学 sender union / mentions
+          // 自学 / cross-ref），绝不当任务路由——大厅打卡会点名 @ 同伴，不吞掉的话
+          // 接收 bot 会把打卡当任务拉起会话在大厅里回话（实测）。只吞 bot 发送方：
+          // 人类经隐藏入口进大厅后 @ bot 仍正常应答。
+          if (isPlatformHallChat(config.session.dataDir, chatId)) {
+            // 回执互教：打卡者点名了我们且带 #hall-echo（= 它还没学到自己的
+            // union_id）→ @ 回它一次。open_id 直接取事件 sender_id（本 app 视角，
+            // 无需 cross-ref），打卡者从回执的 mentions[] 学到自己。每进程每发送者
+            // 只回一次；回执不带标记，链路必然终止。
+            try {
+              const text: unknown = JSON.parse(message.content ?? '{}')?.text;
+              if (
+                typeof text === 'string' && text.includes('#hall-echo') && senderOpenId &&
+                isBotMentioned(larkAppId, message, undefined) &&
+                !hallEchoReplied.has(`${larkAppId}::${senderOpenId}`)
+              ) {
+                hallEchoReplied.add(`${larkAppId}::${senderOpenId}`);
+                void sendMessage(larkAppId, chatId, `<at user_id="${senderOpenId}"></at> 已登记`, 'text')
+                  .then(() => logger.info(`[${larkAppId}] hall echo reply sent to ${senderOpenId.substring(0, 12)}`))
+                  .catch((e) => logger.warn(`[${larkAppId}] hall echo reply failed: ${(e as Error).message}`));
+              }
+            } catch { /* content 非 JSON → 忽略 */ }
+            logger.debug(`[${larkAppId}] hall bot message swallowed after learning (chat=${chatId.substring(0, 12)})`);
             return;
           }
           // Foreign bot: only route on @mention of us.
@@ -1273,6 +1925,7 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
             : false;
           const canFoldForeignBotThread = findOncallChat(larkAppId, chatId)
             || isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId)
+            || isTrustedTeamBotSender(config.session.dataDir, chatId, senderUnionId)
             || hasChatGrant(larkAppId, chatId, senderOpenId)
             || hasGlobalGrant(larkAppId, senderOpenId);
           let replyRootId = await maybeFoldMentionedRegularGroupThreadToChat({
@@ -1315,12 +1968,29 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
           // 同一存储、同一 per-chat 语义）。命中 chatGrants 的 bot 即便不在 cross-ref，
           // 也与已注册 peer 同等放行——这是「授权外部 bot 在本群协作」的入口。
           // 全局授权（globalGrants）同理：命中即在任意群放行，是上面的全局版。
-          if ((ctx.scope === 'chat' || decision.source === 'regular-group-thread' || forcedTopic) && !findOncallChat(larkAppId, chatId)) {
+          //
+          // 团队 bot 免 /grant：isTrustedTeamBotSender 命中（sender 的租户稳定
+          // union_id 已学进 team-bots，或本群就是团队拉群组建的协作群）即放行——
+          // 与「同部署兄弟 bot」(isKnownPeerBot) 对等，但覆盖跨部署的团队 peer。
+          // 这正是「加入团队即免 introduce/grant」的接收闸：身份只认 union_id /
+          // 团队群成员，绝不认自报名字（防同名 bot 冒名蹭权）。
+          //
+          // 开放模式（未配任何 allowlist：allowedUsers / allowedChatGroups /
+          // globalGrants 全空）与人侧 evaluateTalk 的 `reason:'open'`（1011 行）对齐：
+          // 「谁都能触发」本应人、bot 同权。过去这道 gate 漏了这一腿，导致开放模式下
+          // 外部 bot @ 仍被丢弃，必须真人先 @ 一次建 session（ownsSession=true）才救活。
+          // 补上 hasConfiguredAllowlist 短路后两条路径统一：一旦配了任一 allowlist，
+          // 立刻恢复「限制态」设闸，安全边界不变。
+          if ((ctx.scope === 'chat' || decision.source === 'regular-group-thread' || forcedTopic)
+              && !findOncallChat(larkAppId, chatId)
+              && hasConfiguredAllowlist(getBot(larkAppId))) {
             const ownsSession = handlers.isSessionOwner?.(ctx.anchor, larkAppId) ?? false;
             if (!ownsSession
                 && !isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId)
+                && !isTrustedTeamBotSender(config.session.dataDir, chatId, senderUnionId)
                 && !hasChatGrant(larkAppId, chatId, senderOpenId)
                 && !hasGlobalGrant(larkAppId, senderOpenId)) {
+              await maybeSendGrantRequestCard(larkAppId, message, chatId, senderOpenId);
               return;
             }
           }
@@ -1334,13 +2004,17 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
         }
 
         const senderOpenId = sender?.sender_id?.open_id as string | undefined;
+        // 人的 union_id：平台团队成员 talk-免grant 腿（isPlatformTeamMemberChat）要用。
+        const humanSenderUnionId = sender?.sender_id?.union_id as string | undefined;
         // defaultOncall 自动绑定必须在 canTalk 权限判断前完成，否则已开 defaultOncall
         // 的群首次 @bot 时 oncallChats 中还没有该 chat → evaluateTalk 判无权限 → 误弹
         // 自助授权申请卡。ensureDefaultOncallBound 本身带 fast-path 短路且 idempotent。
         await ensureDefaultOncallBound(larkAppId, chatId, chatType).catch(err =>
           logger.warn(`[oncall:${larkAppId}] pre-permission auto-bind failed for ${chatId.substring(0, 12)}: ${err}`),
         );
-        const isAllowed = canTalk(larkAppId, chatId, senderOpenId);
+        // 人的路径（bot 发送方已在上面的分支 return）：union 走 memberUnionId 腿，
+        // 不进 bot-trust 腿——teamBot 只认 bot-locked union。
+        const isAllowed = canTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId);
 
         // /introduce — collaboration handshake. Intercept before any routing
         // so the command never reaches a CLI session (each @ed bot's daemon
@@ -1351,6 +2025,10 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
         }
 
         if (await tryHandleReplyModeCommand(larkAppId, message, senderOpenId, isAllowed)) {
+          return;
+        }
+
+        if (await tryHandleSubstituteCommand(larkAppId, message, senderOpenId)) {
           return;
         }
 
@@ -1384,6 +2062,30 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
         let routingSource = decision.source;
         let replyRootId: string | undefined;
         const explicitlyMentionedThisBot = isBotMentioned(larkAppId, message, senderOpenId);
+        // Cheap in-memory gate FIRST: skip the getChatMode roundtrip and the
+        // per-chat toggle disk read entirely for bots that never configured a
+        // substitute target (the overwhelming majority on the hot path).
+        let substituteTrigger = getBot(larkAppId).config.substituteMode?.enabled === true
+          && chatType === 'group'
+          && await getChatMode(larkAppId, chatId) === 'group'
+          && isSubstituteEnabledForChat(larkAppId, chatId)
+          ? resolveSubstituteTrigger(larkAppId, message)
+          : undefined;
+        if (substituteTrigger && !explicitlyMentionedThisBot) {
+          const rawText = extractMessageTextForRouting(message);
+          const stripped = rawText ? stripLeadingMentions(rawText.trim(), message?.mentions ?? []).trim() : '';
+          if (stripped.startsWith('/')) substituteTrigger = undefined;
+        }
+        if (substituteTrigger) {
+          routing.scope = 'chat';
+          routing.anchor = chatId;
+          routingSource = 'regular-group-chat';
+          if (message.root_id && message.thread_id) replyRootId = message.root_id;
+          logger.info(
+            `[substitute:${larkAppId}] mention target=${substituteTrigger.target.name ?? substituteTrigger.target.openId ?? substituteTrigger.target.userId ?? substituteTrigger.target.unionId ?? 'unknown'} ` +
+            `msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)} → chat-scope`,
+          );
+        }
 
         // Shared-mode follow-up: a non-@ message inside a Lark thread can belong
         // to the regular group's chat-scope session when that root was registered
@@ -1391,9 +2093,15 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
         // is governed by the bot-global mention policy: 'always' (default) keeps
         // "@ required" so this fold-back is skipped (non-@ thread chatter falls
         // through to the gate below and is ignored — only an explicit @ continues
-        // a shared topic); 'topic' and 'never' enable the seamless no-@ fold-back.
+        // a shared topic); 'topic', 'never' and 'ambient' enable the seamless
+        // no-@ fold-back. Carve-out: under 'topic' / 'ambient', a non-@ reply
+        // that @mentions another specific member (person/bot) is a redirect to
+        // someone else → back off, don't fold it in (mentionsAnotherMember).
+        // 'never' stays unconditional by design.
+        const mentionModeForAlias = resolveGroupMentionMode(larkAppId);
         if (!explicitlyMentionedThisBot
-            && resolveGroupMentionMode(larkAppId) !== 'always'
+            && mentionModeForAlias !== 'always'
+            && !((mentionModeForAlias === 'topic' || mentionModeForAlias === 'ambient') && mentionsAnotherMember(larkAppId, message))
             && routing.scope === 'thread' && message.root_id && message.thread_id && chatType === 'group') {
           const alias = handlers.resolveReplyThreadAlias?.(message.root_id, chatId, larkAppId) ?? null;
           if (alias) {
@@ -1449,7 +2157,7 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
         // /t / /topic in 普通群: flip routing to thread-scope so the bot's
         // first reply seeds a fresh Lark thread, even if a chat-scope session
         // is currently active in this chat.
-        const forceTopicApplied = maybeApplyForceTopicOverride(routing, message, messageId);
+        const forceTopicApplied = substituteTrigger ? false : maybeApplyForceTopicOverride(routing, message, messageId);
         if (forceTopicApplied) {
           logger.info(`[/t] Force-topic override: msg=${messageId.substring(0, 12)} → thread-scope, anchor=msg`);
         }
@@ -1500,11 +2208,22 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
             }
             routing.scope = 'thread';
             routing.anchor = messageId;
+            routingSource = 'topic-chat';
             // ownsSession was true on the stale chatId anchor; the new anchor
             // (messageId) is brand-new, so no current session owns it.
             ownsSession = false;
           }
         }
+
+        const summaryCommandMatch = await resolveSummaryCommandMatch({
+          larkAppId,
+          chatId,
+          chatType,
+          routingSource,
+          message,
+          senderOpenId,
+        });
+        const summaryCommandTriggered = !!summaryCommandMatch && isAllowed;
 
         // Permission gating — same shape as before, just keyed on
         // `ownsSession` (anchor-aware) instead of "rootId presence":
@@ -1523,23 +2242,51 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
           // folded back to chat-scope.
           //
           // The bot-global mention policy drops the @ requirement:
-          //   • 'never' — entirely: any message from a talk-allowed sender is
-          //     answered (incl. brand-new non-@ top-level → spawns/continues a
-          //     session). Intended for dedicated / on-call groups, not busy chats.
+          //   • 'never' — answer EVERY un-@ message from talk-allowed senders
+          //     (incl. brand-new non-@ top-level → spawns/continues a session),
+          //     unconditionally. Intended for dedicated / on-call groups.
+          //   • 'ambient' — like 'never' (answer un-@ messages), EXCEPT when the
+          //     message @mentions another specific member (person/bot) without
+          //     @ing us — that is a redirect to someone else, so we back off and
+          //     stay quiet (mentionsAnotherMember). @all does not count as a
+          //     redirect. Best for multi-bot / multi-person groups that want a
+          //     default responder which yields the moment you address someone else.
           //   • 'topic' — only inside a topic the bot already owns: a non-@ reply
           //     INSIDE such a thread (new-topic / 话题群 thread the bot owns, or a
           //     shared-topic alias via replyRootId) continues without @, while a
-          //     brand-new top-level conversation still requires @.
+          //     brand-new top-level conversation still requires @. If the user
+          //     explicitly @mentions another member/bot without @ing this bot,
+          //     treat it as a hand-off and stay quiet.
           // Both gated on isAllowed so restricted groups still only react to
           // permitted senders. (The shared fold-back's replyRootId is already
           // handled by the first clause.)
           const mentionMode = resolveGroupMentionMode(larkAppId);
+          // 话题群 owned-topic 免@续话 — single-bot groups only. In a multi-bot
+          // topic every co-resident bot owns a session on the same thread anchor,
+          // so relaxing here would make ALL of them answer a message that
+          // @mentioned only one (or none) of them; botCount > 1 keeps the
+          // "@ required" contract. `stats` is the cached group stats (fetched
+          // above when ownsSession; its 999/999 API-failure fallback also lands
+          // on the safe "require @" side). A message that @mentions another
+          // specific member is a redirect to someone else → back off, mirroring
+          // the ambient carve-out.
+          const ownedTopicGroupFollowup = !explicitlyMentionedThisBot
+            && isAllowed
+            && ownsSession
+            && !!stats && stats.botCount <= 1
+            && !mentionsAnotherMember(larkAppId, message)
+            && routing.scope === 'thread'
+            && !!message.thread_id
+            && await getChatMode(larkAppId, chatId) === 'topic';
           const relax = (!!replyRootId && isAllowed)
+            || (!!substituteTrigger && isAllowed)
             || (isAllowed && mentionMode === 'never')
-            || (isAllowed && mentionMode === 'topic' && ownsSession && !!message.thread_id)
+            || (isAllowed && mentionMode === 'ambient' && !mentionsAnotherMember(larkAppId, message))
+            || ownedTopicGroupFollowup
+            || (isAllowed && mentionMode === 'topic' && ownsSession && !!message.thread_id && !mentionsAnotherMember(larkAppId, message))
             || (ownsSession && isAllowed && !!stats && stats.userCount <= 1 && stats.botCount <= 1);
           if (!relax) {
-            const access = await checkGroupMessageAccess(larkAppId, message, chatId, senderOpenId);
+            const access = await checkGroupMessageAccess(larkAppId, message, chatId, senderOpenId, humanSenderUnionId);
             if (access === 'not_allowed') {
               // 入口 A：无权限者 @bot → 弹授权申请卡（@owner），代替「无操作权限」。
               // 覆盖 ownsSession 真假两种情况，但绝不把该消息喂进已有 session。
@@ -1572,7 +2319,32 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
           return;
         }
 
-        const ctx: RoutingContext = { chatId, messageId, chatType, larkAppId, ...routing, replyRootId };
+        const promptOverride = summaryCommandTriggered && summaryCommandMatch
+          ? await buildSummaryCommandPrompt({ larkAppId, chatId, message, match: summaryCommandMatch })
+          : undefined;
+        if (promptOverride && summaryCommandMatch) {
+          logger.info(
+            `[summary-command] matched msg=${messageId.substring(0, 12)} ` +
+            `chat=${chatId.substring(0, 12)} kind=${summaryCommandMatch.chatKind}`,
+          );
+        }
+        const ctx: RoutingContext = {
+          chatId,
+          messageId,
+          chatType,
+          larkAppId,
+          ...routing,
+          replyRootId,
+          promptOverride,
+          summaryCommand: summaryCommandTriggered && summaryCommandMatch
+            ? { name: 'summary-command', chatKind: summaryCommandMatch.chatKind }
+            : undefined,
+          substituteTrigger,
+        };
+        if (explicitlyMentionedThisBot) {
+          await handlers.beforeSessionTurn?.(data, ctx, { senderOpenId, explicitlyMentionedThisBot });
+          ownsSession = handlers.isSessionOwner?.(ctx.anchor, larkAppId) ?? ownsSession;
+        }
         // Serialize per anchor so two messages to the same thread/chat are
         // processed in arrival order — never concurrently. Without this a fast
         // second message interleaves with the first's async session-spawn and is
@@ -1584,9 +2356,48 @@ export function startLarkEventDispatcher(larkAppId: string, larkAppSecret: strin
       } catch (err) {
         logger.error(`Error handling message event: ${err}`);
       }
-      }, 'message event');
+      }, 'message event', claim);
     },
   });
+
+  // 诊断：包一层 invoke，记录长连接收到的**每一个**事件类型（含未注册的）。
+  // 排查云文档评论事件是否真送达 / 实际事件名用——comment 类一律连 payload 关键字段
+  // 一起打。日常其它事件只在 DEBUG 下打，避免刷屏。
+  // 仅当 dispatcher 真有 invoke 方法时才包（单测里 Lark.EventDispatcher 是 mock，
+  // register() 返回的对象没有 invoke → 不包，避免 undefined.bind 抛错）。
+  const __origInvoke = typeof (eventDispatcher as any).invoke === 'function'
+    ? (eventDispatcher as any).invoke.bind(eventDispatcher)
+    : undefined;
+  if (__origInvoke) {
+    (eventDispatcher as any).invoke = (data: any) => {
+      try {
+        const et: string = data?.header?.event_type ?? data?.event_type ?? data?.type ?? 'unknown';
+        const isCommentish = typeof et === 'string' && et.includes('comment');
+        const isVcMeeting = typeof et === 'string' && (et.startsWith('vc.bot.meeting_') || et === VC_PARTICIPANT_MEETING_JOINED_EVENT);
+        if (isCommentish) {
+          const ev = data?.event ?? data;
+          const p = parseCommentEvent(data);
+          logger.info(`[ws-event] ${larkAppId} event_type=${et} → parsed fileToken=${p.fileToken ?? '?'} commentId=${p.commentId ?? '?'} replyId=${p.replyId ?? '?'} isMentioned=${p.isMentioned} | notice_meta=${JSON.stringify(ev?.notice_meta ?? ev?.noticeMeta ?? null)}`);
+        } else if (isVcMeeting) {
+          const kind: VcMeetingPushEventKind = et === VC_BOT_MEETING_INVITED_EVENT
+            ? 'meeting_invited'
+            : et === VC_BOT_MEETING_ENDED_EVENT
+              ? 'meeting_ended'
+              : et === VC_PARTICIPANT_MEETING_JOINED_EVENT
+                ? 'participant_meeting_joined'
+                : 'meeting_activity';
+          const parsed = parseVcMeetingPushEvent({ data, larkAppId, kind, eventType: et as VcMeetingPushEventType });
+          logger.info(`[ws-event] ${larkAppId} event_type=${et} eventId=${parsed.eventId ?? '?'} meetingId=${parsed.meeting.id || '?'} items=${Array.isArray((data?.event ?? data)?.meeting_actitivty_items) ? (data?.event ?? data).meeting_actitivty_items.length : '?'}`);
+          if (et === VC_BOT_MEETING_ACTIVITY_EVENT && process.env.DEBUG) {
+            logger.info(`[ws-event:raw] ${larkAppId} event_type=${et} eventId=${parsed.eventId ?? '?'} payload=${vcMeetingEventPayloadForLog(data)}`);
+          }
+        } else if (process.env.DEBUG) {
+          logger.info(`[ws-event] ${larkAppId} event_type=${et}`);
+        }
+      } catch { /* 诊断不阻断分发 */ }
+      return __origInvoke(data);
+    };
+  }
 
   // Start WSClient
   const wsClient = new Lark.WSClient({

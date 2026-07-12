@@ -16,6 +16,24 @@ import { basename, join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import qrcode from 'qrcode-terminal';
+import { VC_MEETING_BOT_EVENTS } from './verify-permissions.js';
+
+/**
+ * All non-VC events that botmux dispatcher consumes. Must be included in every
+ * event subscription update — the internal `/event/update` endpoint is
+ * replacement-style, so omitting any of these would silently disable the
+ * corresponding botmux capability (receiving messages, card actions, being
+ * added to groups, doc comments, message reactions).
+ */
+export const BOT_BASELINE_EVENTS = [
+  'im.message.receive_v1',
+  'card.action.trigger',
+  'im.chat.member.bot.added_v1',
+  'drive.file.comment_add_v1',
+  'drive.notice.comment_add_v1',
+  'im.message.reaction.created_v1',
+  'im.message.reaction.deleted_v1',
+] as const;
 
 export const BOTMUX_REDIRECT_URL = 'http://127.0.0.1:9768/callback';
 const FEISHU_ACCOUNTS_ORIGIN = 'https://accounts.feishu.cn';
@@ -70,6 +88,8 @@ export type OpenPlatformAutomationResult =
       scopeCount: number;
       skippedScopeCount: number;
       scopeWarning?: string;
+      subscribedEventCount: number;
+      eventWarning?: string;
       versionId?: string;
     }
   | {
@@ -87,6 +107,10 @@ export type OpenPlatformAutomationResult =
         | 'api_error';
       message: string;
       sessionFile?: string;
+      /** Number of events successfully subscribed (0 when event update failed before downstream error). */
+      subscribedEventCount?: number;
+      /** Warning from event subscription attempt, if any. */
+      eventWarning?: string;
     };
 
 export interface OpenPlatformAutomationOptions {
@@ -260,6 +284,15 @@ export function buildSafeSettingPayload(appId: string) {
   return {
     clientId: appId,
     redirectURL: [BOTMUX_REDIRECT_URL],
+  };
+}
+
+/** Build payload for subscribing events via the developer console internal API. */
+export function buildEventSubscriptionPayload(appId: string, events: string[]) {
+  return {
+    clientId: appId,
+    eventNames: events,
+    isDeveloperPanel: true,
   };
 }
 
@@ -486,6 +519,49 @@ export async function automateOpenPlatformSetup(
     }
   }
 
+  // Best-effort auto-subscribe VC meeting bot events. Non-fatal: if the endpoint
+  // doesn't exist or fails, the user can still add them manually in the console.
+  // We try multiple known internal API patterns since the console frontend
+  // endpoint varies by tenant/version.
+  // IMPORTANT: Always include BOT_BASELINE_EVENTS alongside VC events — the
+  // internal update endpoint is replacement-style, so sending only VC events
+  // would wipe im.message.receive_v1 / card.action.trigger and break messaging.
+  const allEvents = [...BOT_BASELINE_EVENTS, ...VC_MEETING_BOT_EVENTS];
+  let subscribedEventCount = 0;
+  let eventWarning: string | undefined;
+  const eventEndpoints = [
+    {
+      path: `/developers/v1/event/update/${options.appId}`,
+      body: buildEventSubscriptionPayload(options.appId, allEvents),
+    },
+    {
+      path: `/developers/v1/event/update/${options.appId}`,
+      body: {
+        clientId: options.appId,
+        eventNameList: allEvents,
+        isDeveloperPanel: true,
+      },
+    },
+    {
+      path: `/developers/v1/event_callback/update/${options.appId}`,
+      body: {
+        clientId: options.appId,
+        eventNames: allEvents,
+        isDeveloperPanel: true,
+      },
+    },
+  ];
+  for (const attempt of eventEndpoints) {
+    try {
+      await postJson(attempt.path, attempt.body);
+      subscribedEventCount = allEvents.length;
+      eventWarning = undefined;
+      break;
+    } catch (err: any) {
+      eventWarning = safeErrorMessage(err);
+    }
+  }
+
   try {
     await postJson(`/developers/v1/safe_setting/update/${options.appId}`, buildSafeSettingPayload(options.appId));
     const contactRange = await postJson(`/developers/v1/contact_range/${options.appId}`, {});
@@ -505,11 +581,158 @@ export async function automateOpenPlatformSetup(
       scopeCount: importedScopeCount,
       skippedScopeCount,
       scopeWarning,
+      subscribedEventCount,
+      eventWarning,
       versionId,
     };
   } catch (err: any) {
-    return { ok: false, reason: 'api_error', message: `开放平台自动配置失败: ${safeErrorMessage(err)}`, sessionFile };
+    return {
+      ok: false,
+      reason: 'api_error',
+      message: `开放平台自动配置失败: ${safeErrorMessage(err)}`,
+      sessionFile,
+      subscribedEventCount,
+      eventWarning,
+    };
   }
+}
+
+// ─── 已有应用列表 / 凭证读取（setup「选择已有应用」路径）───────────────────────
+//
+// 复用同一套 Web session + console CSRF 机制，调 console 前端同款接口
+// （bundle 里的 getAppList / getAppSecret）。与 automateOpenPlatformSetup 的
+// 内联 postJson 少量重复——那条链路已实测稳定且 CSRF 种子页 / referer 都绑定
+// 具体 appId，不强行合并，避免动到已验证的自动配置路径。
+
+export interface OpenPlatformAppSummary {
+  clientId: string;
+  name: string;
+  /** 应用描述（接口给什么用什么，仅展示）。 */
+  description?: string;
+}
+
+export interface OpenPlatformApiClient {
+  apiOrigin: string;
+  postJson(path: string, body?: unknown): Promise<unknown>;
+}
+
+export type OpenPlatformClientResult =
+  | { ok: true; client: OpenPlatformApiClient }
+  | { ok: false; reason: 'missing_csrf' | 'network'; message: string };
+
+/**
+ * 用已就绪的 Web session cookies 构造开放平台 console API 客户端：加载 console
+ * 页面提取 `window.csrfToken` 与最终 origin（部分租户会把控制台重定向到
+ * open.larkoffice.com），返回可调 `/developers/v1/*` 的 postJson。
+ */
+export async function createOpenPlatformApiClient(
+  cookies: StoredCookie[],
+  opts: { fetchImpl?: typeof fetch } = {},
+): Promise<OpenPlatformClientResult> {
+  const fetcher = opts.fetchImpl ?? fetch;
+  const session = new MutableCookieJar(cookies);
+  let csrfToken: string | null = null;
+  let apiOrigin = 'https://open.feishu.cn';
+  let referer = `${apiOrigin}/app`;
+  try {
+    const page = await session.fetchTextWithUrl(fetcher, `${apiOrigin}/app`);
+    apiOrigin = new URL(page.finalUrl).origin;
+    referer = page.finalUrl;
+    csrfToken = extractOpenPlatformCsrfToken(page.text);
+  } catch (err) {
+    return { ok: false, reason: 'network', message: `读取开放平台页面失败: ${safeErrorMessage(err)}` };
+  }
+  if (!csrfToken) {
+    return {
+      ok: false,
+      reason: 'missing_csrf',
+      message: '开放平台页面没有返回 window.csrfToken；Web session 可能已过期或未完成开放平台登录',
+    };
+  }
+
+  const postJson = async (path: string, body?: unknown): Promise<unknown> => {
+    const url = `${apiOrigin}${path}`;
+    const response = await session.fetchRaw(fetcher, url, {
+      method: 'POST',
+      headers: {
+        accept: 'application/json, text/plain, */*',
+        origin: apiOrigin,
+        referer,
+        'x-csrf-token': csrfToken!,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    let data: any;
+    try {
+      data = await response.json();
+    } catch {
+      data = null;
+    }
+    if (!response.ok) {
+      throw new OpenPlatformApiError(`HTTP ${response.status} ${path}: ${summarizeOpenPlatformPayload(data)}`, data);
+    }
+    if (data && typeof data === 'object' && typeof data.code === 'number' && data.code !== 0) {
+      throw new OpenPlatformApiError(`code=${data.code} msg=${data.msg ?? data.message ?? ''}`, data);
+    }
+    return data;
+  };
+
+  return { ok: true, client: { apiOrigin, postJson } };
+}
+
+/**
+ * 列出当前登录人可见的自建应用（console `getAppList` 同款：
+ * POST /developers/v1/app/list，body {Count, Cursor, QueryFilter}，响应
+ * data.apps + totalCount，分页拉全）。console 是内部接口，item 字段名做
+ * 宽松解析，取不到 cli_ 开头 clientId 的条目丢弃。失败抛错（含 API 错误）。
+ */
+export async function listOpenPlatformApps(
+  client: OpenPlatformApiClient,
+  opts: { pageSize?: number; maxApps?: number } = {},
+): Promise<OpenPlatformAppSummary[]> {
+  const pageSize = opts.pageSize ?? 100;
+  const maxApps = opts.maxApps ?? 500;
+  const out: OpenPlatformAppSummary[] = [];
+  for (let cursor = 0; cursor < maxApps; cursor += pageSize) {
+    const payload = await client.postJson('/developers/v1/app/list', {
+      Count: pageSize,
+      Cursor: cursor,
+      QueryFilter: {},
+    });
+    const record = asRecord(payload);
+    const data = asRecord(record.data);
+    const apps = Array.isArray(data.apps) ? data.apps : Array.isArray(record.apps) ? (record.apps as unknown[]) : [];
+    for (const item of apps) {
+      const rec = asRecord(item);
+      const clientId = pickString(rec, ['clientId', 'client_id', 'appId', 'app_id', 'appID']);
+      if (!clientId || !clientId.startsWith('cli_')) continue;
+      const name = pickString(rec, ['name', 'appName', 'app_name']) ?? clientId;
+      const description = pickString(rec, ['description', 'desc', 'appDesc', 'app_desc']);
+      out.push({ clientId, name, ...(description ? { description } : {}) });
+    }
+    const totalCount = typeof data.totalCount === 'number' ? data.totalCount
+      : typeof record.totalCount === 'number' ? (record.totalCount as number) : undefined;
+    if (apps.length < pageSize) break;
+    if (totalCount !== undefined && cursor + pageSize >= totalCount) break;
+  }
+  return out;
+}
+
+/**
+ * 读取指定应用的 App Secret（console `getAppSecret` 同款：
+ * POST /developers/v1/secret/:clientId，响应含 secret 字段）。
+ * 只读接口——绝不触碰 /v1/secret/reset/*（会轮换 secret、打断在跑的 bot）。
+ */
+export async function fetchOpenPlatformAppSecret(
+  client: OpenPlatformApiClient,
+  clientId: string,
+): Promise<string> {
+  const payload = await client.postJson(`/developers/v1/secret/${clientId}`, {});
+  const record = asRecord(payload);
+  const secret = pickString(asRecord(record.data), ['secret']) ?? pickString(record, ['secret']);
+  if (!secret) throw new Error('开放平台没有返回 secret 字段');
+  return secret;
 }
 
 async function validateFeishuWebSession(cookies: StoredCookie[], fetcher: typeof fetch): Promise<boolean> {
@@ -713,7 +936,7 @@ class MutableCookieJar {
   }
 }
 
-class OpenPlatformApiError extends Error {
+export class OpenPlatformApiError extends Error {
   constructor(message: string, readonly payload: unknown) {
     super(message);
   }
@@ -797,7 +1020,8 @@ function mapScopeIds(scopeNames: string[], catalog: OpenPlatformScopeEntry[], bu
   return { ids: uniqueStrings(ids), missing };
 }
 
-function nextAppVersion(payload: unknown): string {
+/** 从 app_version/list 响应算下一个版本号（最新已发布 +1，无发布版 → 0.0.1）。 */
+export function nextAppVersion(payload: unknown): string {
   const data = asRecord(asRecord(payload).data);
   const versions = Array.isArray(data.versions) ? data.versions : [];
   const published = versions
@@ -822,7 +1046,8 @@ function extractContactRangeMemberIds(payload: unknown): string[] {
     .filter((id): id is string => Boolean(id)));
 }
 
-function extractVersionId(payload: unknown): string | undefined {
+/** 从 app_version/create 响应提取 versionId（多种响应形态兼容）。 */
+export function extractVersionId(payload: unknown): string | undefined {
   const direct = pickString(asRecord(payload), ['versionId', 'version_id', 'id']);
   if (direct) return direct;
   const data = asRecord(asRecord(payload).data);

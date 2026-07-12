@@ -19,7 +19,7 @@
  * code injects `forkWorkerJs` (defined below).
  */
 
-import { fork, type ChildProcess } from 'node:child_process';
+import { fork, type ChildProcess, type ForkOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -34,6 +34,7 @@ import type {
 } from './spawn-bot.js';
 import { WorkflowSpawnCancelledError } from './spawn-bot.js';
 import type { AbortCancelReason, WorkerSessionInfo } from './runtime.js';
+import { workflowSandboxInitFields } from './spawn-policy.js';
 import {
   ATTEMPT_TERMINAL_SCHEMA_VERSION,
   ATTEMPT_TERMINAL_SIDECAR,
@@ -41,6 +42,8 @@ import {
   type AttemptTerminalStatus,
 } from './attempt-terminal.js';
 import { logger } from '../utils/logger.js';
+
+type WindowsForkOptions = ForkOptions & { windowsHide?: boolean };
 
 // ─── IPC payloads (subset of WorkerToDaemon we care about) ────────────────
 
@@ -61,7 +64,7 @@ type WorkerEvent =
       status: 'working' | 'idle' | 'analyzing';
     }
   | { type: 'prompt_ready' }
-  | { type: 'claude_exit'; code: number | null; signal: string | null }
+  | { type: 'claude_exit'; code: number | null; signal: string | null; logTail?: string; canParkDiagnostic?: boolean }
   | { type: 'error'; message: string };
 
 // ─── Worker process abstraction (factory + handle) ────────────────────────
@@ -91,10 +94,11 @@ export type WorkerSpawnOptions = {
 export const forkWorkerJsFactory: WorkerProcessFactory = {
   spawn(opts) {
     const child: ChildProcess = fork(opts.workerPath, [], {
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       cwd: opts.cwd,
       env: opts.env,
-    });
+    } as WindowsForkOptions);
     return {
       send: (m) => child.send(m as never),
       on: (event: string, cb: (...args: unknown[]) => void) => {
@@ -249,6 +253,7 @@ async function runOneShotImpl(
     backendType: 'pty' as const,
     prompt: input.prompt,
     resume: false,
+    ...workflowSandboxInitFields(input.botSnapshot),
     larkAppId: creds.larkAppId,
     larkAppSecret: creds.larkAppSecret,
     botName: input.botName,
@@ -361,6 +366,7 @@ async function runOneShotImpl(
         workingDir: cwd,
         webPort,
         logPath: input.attemptLogPath,
+        ...workflowSandboxInitFields(input.botSnapshot),
         startedAt,
         endedAt: Date.now(),
       };
@@ -564,6 +570,10 @@ function writeAttemptTerminalSidecar(
       botName: session.botName,
       cliId: session.cliId,
       workingDir: session.workingDir,
+      sandbox: session.sandbox,
+      sandboxHidePaths: session.sandboxHidePaths,
+      sandboxReadonlyPaths: session.sandboxReadonlyPaths,
+      sandboxNetwork: session.sandboxNetwork,
       logPath: session.logPath,
       startedAt: session.startedAt,
       updatedAt: now,

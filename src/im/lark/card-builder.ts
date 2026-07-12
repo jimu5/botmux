@@ -6,6 +6,7 @@ import type { CodexAppThreadSummary } from '../../services/codex-app-threads.js'
 import type { DisplayMode, StreamStatus } from '../../types.js';
 import type { CliUsageLimitState } from '../../utils/cli-usage-limit.js';
 import { t, type Locale } from '../../i18n/index.js';
+import { localTerminalCapable } from '../../core/local-terminal-opener.js';
 import { readGlobalConfig } from '../../global-config.js';
 import type { ConfigCardData } from '../../services/bot-config-store.js';
 
@@ -14,7 +15,7 @@ export const CONFIG_UNSET = '__unset__';
 
 /** 布尔字段按配置页的逻辑分组（与 dashboard 的 Bot Profiles 区块对应）。 */
 const CONFIG_CARD_BOOLEAN_GROUPS: ReadonlyArray<{ sec: string; keys: readonly string[] }> = [
-  { sec: 'card.config.sec.card', keys: ['disableStreamingCard', 'writableTerminalLinkInCard', 'privateCard'] },
+  { sec: 'card.config.sec.card', keys: ['disableStreamingCard', 'silentTurnReactions', 'writableTerminalLinkInCard', 'privateCard'] },
   { sec: 'card.config.sec.autostart', keys: ['autoStartOnGroupJoin', 'autoStartOnNewTopic'] },
   { sec: 'card.config.sec.security', keys: ['disableCliBypass', 'restrictGrantCommands'] },
 ];
@@ -163,6 +164,10 @@ export function buildConfigTextCard(data: ConfigCardData, locale?: Locale): stri
     { tag: 'hr' },
     ...section('card.config.lbl_prompt', 'autoStartPrompt', data.autoStartPrompt),
     { tag: 'hr' },
+    ...section('card.config.lbl_passthrough', 'customPassthroughCommands', data.customPassthroughCommands),
+    { tag: 'hr' },
+    ...section('card.config.lbl_startup', 'startupCommands', data.startupCommands),
+    { tag: 'hr' },
     ...section('card.config.lbl_role', 'teamRole', data.teamRole),
   ];
   return JSON.stringify({
@@ -175,30 +180,37 @@ export function buildConfigTextCard(data: ConfigCardData, locale?: Locale): stri
 const cliDisplayNames: Record<CliId, string> = {
   'claude-code': 'Claude',
   'seed': 'Seed',
+  'relay': 'Relay',
   'aiden': 'Aiden',
   'coco': 'CoCo',
   'codex': 'Codex',
   'codex-app': 'Codex App',
   'cursor': 'Cursor',
   'gemini': 'Gemini',
+  'genius': 'Genius',
   'opencode': 'OpenCode',
   'antigravity': 'Antigravity',
   'mtr': 'MTR',
   'hermes': 'Hermes',
   'mira': 'Mira',
+  'mir': 'Mir CLI',
   'traex': 'TRAE',
   'pi': 'Pi',
   'copilot': 'Copilot',
   'oh-my-pi': 'Oh My Pi',
+  'kimi': 'Kimi',
 };
 
 export function getCliDisplayName(cliId: CliId): string {
   return cliDisplayNames[cliId] ?? cliId;
 }
 
-/** Escape Lark markdown special characters in user-controlled strings. */
+/** Escape Lark markdown special characters in user-controlled strings.
+ *  `<`/`>` are escaped too so an attacker-controlled name (e.g. a foreign
+ *  bot's app name surfaced in the grant card) cannot inject a literal
+ *  `<at id=…></at>` tag and spoof a mention in a `lark_md` body. */
 function escapeMd(s: string): string {
-  return s.replace(/[*_~`\[\]\\]/g, c => `\\${c}`);
+  return s.replace(/[*_~`\[\]\\<>]/g, c => `\\${c}`);
 }
 
 function sidebarUrl(url: string): string {
@@ -232,10 +244,46 @@ function directMultiUrl(url: string): Record<string, string> {
   };
 }
 
-function terminalMultiUrl(url: string): Record<string, string> {
+/** Shared terminal multi-url behavior for streaming and dashboard cards. */
+export function terminalMultiUrl(url: string): Record<string, string> {
   return readGlobalConfig().dashboard?.openTerminalInFeishu === true
     ? sidebarMultiUrl(url)
     : directMultiUrl(url);
+}
+
+function localCliLabel(cliName: string): string {
+  return cliName.replace(/\s+(App|CLI)$/i, '');
+}
+
+/** 💻「打开 <CLI>」本机直开按钮暂时隐藏——打磨好前先不放出来。两个原因：
+ *  1) 实际只有 mac 桌面能用：生产 daemon 跑在 headless Linux 上没有 GUI，
+ *     localTerminalCapable() 恒 false，按钮根本不出现；只有在 mac 上跑 daemon 才看得到。
+ *  2) 点了会在本机 Terminal 里 `resume` 同一个 CLI 会话，把会话从 botmux worker/PTY
+ *     抢到本地，飞书这侧的对话就此断开、不再跟随——破坏了飞书对话的连续性。
+ *
+ *  优化方向（做到这些、不破坏飞书对话连续性后再放出来）：
+ *  - 本机直开走 tmux attach（附到 botmux 会话所在的那个 tmux/pane），而不是另起一个
+ *    `resume` 进程另开一份会话；
+ *  - 本机终端 ↔ 飞书双向同步：本地敲的输入、CLI 的输出，飞书侧要能同步跟随，两边共用
+ *    同一路 I/O，谁在哪敲都不断线。
+ *
+ *  重新启用：删掉下面这行 HIDE_OPEN_LOCAL_CLI_BUTTON 判断即可（按钮实现 + card-handler
+ *  的 open_local_terminal 处理都还在，未删）。
+ *  （标 boolean 而非字面量 true，免得 TS 把后面的 localTerminalCapable() 判成 unreachable。） */
+const HIDE_OPEN_LOCAL_CLI_BUTTON: boolean = true;
+
+/** Zero or one local-CLI open button — only on hosts that can actually pop a
+ *  native terminal (macOS, or Linux with a GUI session); headless servers get
+ *  no button instead of one that always toasts "unsupported". */
+function openLocalTerminalButtons(actionBase: Record<string, string>, cliName: string, locale?: Locale): any[] {
+  if (HIDE_OPEN_LOCAL_CLI_BUTTON) return [];
+  if (!localTerminalCapable()) return [];
+  return [{
+    tag: 'button',
+    text: { tag: 'plain_text', content: t('card.btn.open_local_cli', { cliName: localCliLabel(cliName) }, locale) },
+    type: 'default',
+    value: { action: 'open_local_terminal', ...actionBase },
+  }];
 }
 
 /**
@@ -262,6 +310,7 @@ export function buildSessionCard(
       type: 'primary',
       multi_url: terminalMultiUrl(terminalUrl),
     },
+    ...openLocalTerminalButtons(actionBase, cliName, locale),
   ];
   if (!showManageButtons) {
     actions.push({
@@ -316,8 +365,8 @@ export function buildSessionCard(
  * `claude --resume <id>`), built by the per-CLI adapter's
  * `buildResumeCommand`. That keeps the conversation portable: users can
  * pick it up locally without going through botmux. CLIs that can't resume
- * a specific session from CLI args (gemini's "latest only", opencode)
- * surface a fallback note instead of a fake command.
+ * a specific session from CLI args (gemini's "latest only") surface a
+ * fallback note instead of a fake command.
  *
  * The "▶️ 恢复会话" button still goes through botmux — it re-enables the
  * Lark bridge so future replies route back into this topic.
@@ -363,24 +412,6 @@ export function buildSessionClosedCard(
     ],
   };
   return JSON.stringify(card);
-}
-
-/** Build the lightweight placeholder shown while a no-streaming-card bot works. */
-export function buildPendingResponseCard(locale?: Locale): string {
-  return JSON.stringify({
-    schema: '2.0',
-    config: { update_multi: true },
-    header: {
-      template: 'blue',
-      title: { tag: 'plain_text', content: t('card.pending.title', undefined, locale) },
-    },
-    body: {
-      direction: 'vertical',
-      elements: [
-        { tag: 'markdown', content: t('card.pending.body', undefined, locale) },
-      ],
-    },
-  });
 }
 
 /** Collapse whitespace and clip a discovered-command description for a table cell. */
@@ -514,23 +545,6 @@ export function buildDetouredPendingResponseCard(locale?: Locale): string {
       direction: 'vertical',
       elements: [
         { tag: 'markdown', content: t('card.pending.detoured_body', undefined, locale) },
-      ],
-    },
-  });
-}
-
-export function buildMentionedPendingResponseCard(locale?: Locale): string {
-  return JSON.stringify({
-    schema: '2.0',
-    config: { update_multi: true },
-    header: {
-      template: 'grey',
-      title: { tag: 'plain_text', content: t('card.pending.detoured_title', undefined, locale) },
-    },
-    body: {
-      direction: 'vertical',
-      elements: [
-        { tag: 'markdown', content: t('card.pending.mentioned_body', undefined, locale) },
       ],
     },
   });
@@ -741,6 +755,7 @@ export function buildStreamingCard(
     type: 'primary',
     multi_url: terminalMultiUrl(terminalUrl),
   });
+  headerActions.push(...openLocalTerminalButtons(actionBase, cliName, locale));
   if (status === 'limited' && usageLimit?.retryReady) {
     headerActions.push({
       tag: 'button',
@@ -905,6 +920,7 @@ export function buildPrivateSnapshotCard(
         type: 'primary',
         multi_url: terminalMultiUrl(terminalUrl),
       },
+      ...openLocalTerminalButtons(actionBase, cliName, locale),
       {
         tag: 'button',
         text: { tag: 'plain_text', content: t('card.btn.get_write_link', undefined, locale) },
@@ -939,7 +955,58 @@ export function buildPrivateSnapshotCard(
  * Build a Feishu interactive card with a dropdown selector for projects.
  * Returns a JSON string suitable for msg_type: 'interactive'.
  */
-export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: string, rootMessageId?: string, locale?: Locale): string {
+/** The worktree multi-select form element (multi_select + branch input + submit),
+ *  inlined into the repo card when the bot is in multi-repo-picker mode. */
+function worktreeMultiForm(worktreeOptions: Array<{ text: { tag: 'plain_text'; content: string }; value: string }>, rootMessageId?: string, locale?: Locale): any {
+  return {
+    tag: 'form',
+    name: 'repo_worktree_submit_form',
+    elements: [
+      {
+        tag: 'column_set',
+        flex_mode: 'none',
+        horizontal_spacing: 'default',
+        columns: [
+          {
+            tag: 'column', width: 'weighted', weight: 2, vertical_align: 'center',
+            elements: [{
+              tag: 'multi_select_static',
+              name: 'repo_worktree_paths',
+              required: true,
+              width: 'fill',
+              placeholder: { tag: 'plain_text', content: t('card.repo.placeholder_worktree_multi', undefined, locale) },
+              options: worktreeOptions,
+            }],
+          },
+          {
+            tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
+            elements: [{
+              tag: 'input',
+              name: 'repo_worktree_branch',
+              placeholder: { tag: 'plain_text', content: t('card.repo.worktree_branch_placeholder', undefined, locale) },
+            }],
+          },
+          {
+            tag: 'column', width: 'auto', vertical_align: 'center',
+            elements: [{
+              tag: 'button',
+              name: 'repo_worktree_submit',
+              text: { tag: 'plain_text', content: t('card.btn.worktree_repo', undefined, locale) },
+              type: 'default',
+              action_type: 'form_submit',
+              value: { action: 'repo_worktree_submit', root_id: rootMessageId ?? '' },
+            }],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+/** Repo selection card. `multiPicker` (persisted per-bot via worktreeMultiPicker)
+ *  flips the worktree control between an instant single-select dropdown (false)
+ *  and the inline multi-select form (true). */
+export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: string, rootMessageId?: string, locale?: Locale, multiPicker?: boolean): string {
   const currentMarker = t('card.repo.current_marker', undefined, locale);
   const options = projects.map((p, i) => {
     const currentTag = p.path === currentPath ? currentMarker : '';
@@ -1023,17 +1090,66 @@ export function buildRepoSelectCard(projects: ProjectInfo[], currentPath?: strin
           },
         ],
       },
-      ...(worktreeOptions.length > 0 ? [{
-        tag: 'action',
-        actions: [
+      // Worktree open. Two modes, persisted per-bot (worktreeMultiPicker):
+      //   • single (default) — instant single-select dropdown + a short 「🔀 多仓库」
+      //     button on the SAME action row (a select_static can't live in a
+      //     column_set, so it can't be weight-filled like the manual input; a short
+      //     a column_set so the dropdown weight-fills and the toggle button hugs
+      //     the right edge — same row, same alignment as the manual-entry row,
+      //     and it never wraps on mobile (the column_set forces one line). A
+      //     select_static CAN live in a column_set (it renders + fires); only the
+      //     `action` *container* tag is rejected inside a column.
+      //   • multi — the inline multi-select form, with a 「🔀 单仓库」toggle on its
+      //     own right-aligned row below (the form already fills its row).
+      // The toggle flips the persisted mode for all of this bot's future sessions
+      // (only shown with 2+ main repos — batching a single repo is pointless).
+      ...(worktreeOptions.length > 0 ? (multiPicker ? [
+        worktreeMultiForm(worktreeOptions, rootMessageId, locale),
+        ...(worktreeOptions.length > 1 ? [{
+          tag: 'column_set',
+          flex_mode: 'none',
+          horizontal_spacing: 'default',
+          columns: [
+            {
+              tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
+              elements: [{ tag: 'div', text: { tag: 'lark_md', content: t('card.repo.worktree_now_multi', undefined, locale) } }],
+            },
+            {
+              tag: 'column', width: 'auto', vertical_align: 'center',
+              elements: [{
+                tag: 'button',
+                text: { tag: 'plain_text', content: t('card.btn.worktree_to_single', undefined, locale) },
+                type: 'default',
+                value: { action: 'worktree_toggle_mode', root_id: rootMessageId ?? '' },
+              }],
+            },
+          ],
+        }] : []),
+      ] : [{
+        tag: 'column_set',
+        flex_mode: 'none',
+        horizontal_spacing: 'default',
+        columns: [
           {
-            tag: 'select_static',
-            placeholder: { tag: 'plain_text', content: t('card.repo.placeholder_worktree', undefined, locale) },
-            options: worktreeOptions,
-            value: { key: 'repo_worktree', root_id: rootMessageId ?? '' },
+            tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
+            elements: [{
+              tag: 'select_static',
+              placeholder: { tag: 'plain_text', content: t('card.repo.placeholder_worktree', undefined, locale) },
+              options: worktreeOptions,
+              value: { key: 'repo_worktree', root_id: rootMessageId ?? '' },
+            }],
           },
+          ...(worktreeOptions.length > 1 ? [{
+            tag: 'column', width: 'auto', vertical_align: 'center',
+            elements: [{
+              tag: 'button',
+              text: { tag: 'plain_text', content: t('card.btn.worktree_to_multi', undefined, locale) },
+              type: 'default',
+              value: { action: 'worktree_toggle_mode', root_id: rootMessageId ?? '' },
+            }],
+          }] : []),
         ],
-      }] : []),
+      }]) : []),
       // Manual entry: type any existing local directory the scan didn't surface
       // (mirrors `/repo <path>`). form_submit hands the input back under
       // value.action='repo_manual_submit' with form_value.repo_manual_path.
@@ -1149,11 +1265,13 @@ export function buildGrantCard(o: GrantCardOpts, locale?: Locale): string {
 
 /** 授权成功后给被授权人的通知卡（独立消息）。支持一次通知多个被授权人；带额度时追加"（额度 N 条）"。
  *
- *  **真人 grantee 用 `<at>` 点名，bot grantee 只用纯文本名字**：卡片里的 `<at id=botOpenId>` 会被
- *  对方 bot 的 daemon 当成一次「被 @」消息，从而凭新授权/同伴 peer 关系在本群误拉起一个空会话
- *  （申晗实测 bug：手动 /grant 后面没有 prompt，不该触发自动会话）。纯文本名字不产生 mention 事件，
- *  既保留「谁被授权」的可读信息，又不会唤醒对方 bot。传 string/string[]（无 isBot 信息）时按真人
- *  处理（@ 全部），保持旧调用方/单测兼容。 */
+ *  **bot grantee 有名字就用纯文本名字、拿不到名字才 `<at>` 兜底；真人 grantee 一律 `<at>` 点名**：
+ *  卡片里的 `<at id=botOpenId>` 会被对方 bot 的 daemon 当成一次「被 @」消息，凭新授权/同伴 peer
+ *  关系在本群拉起一个空会话（实测：手动 /grant 后没有 prompt → 空会话「等待输入」）。所以能拿到
+ *  bot 名字时优先用纯文本（不产生 mention、不唤醒对方）；只有名字缺失时才退回 `<at>`——此时飞书
+ *  能据 open_id 展示对方身份（远比裸 open_id 可读），代价是可能偶尔触发一次空会话（产品上可接受，
+ *  且名字缺失是少数边角情况）。真人被 `<at>` 不会自动开会话。传 string/string[]（无 isBot 信息）
+ *  时按真人处理（@ 全部），保持旧调用方/单测兼容。 */
 export function buildGrantNotifyCard(
   kind: 'chat' | 'global',
   target: string | string[] | Array<{ openId: string; name?: string; isBot?: boolean }>,
@@ -1163,9 +1281,9 @@ export function buildGrantNotifyCard(
   const entries = (Array.isArray(target) ? target : [target]).map(tt =>
     typeof tt === 'string' ? { openId: tt, name: undefined as string | undefined, isBot: false } : tt);
   const at = entries.map(e =>
-    e.isBot
-      ? (e.name && e.name.length > 0 ? e.name : e.openId)   // bot：纯文本名字，绝不 <at>（否则唤醒对方 bot）
-      : `<at id=${e.openId}></at>`,                          // 真人：@ 点名（真人被 @ 不会自动开会话）
+    e.isBot && e.name && e.name.length > 0
+      ? e.name                                              // bot 有名字：纯文本，不 <at>（不唤醒对方）
+      : `<at id=${e.openId}></at>`,                          // 真人 / bot 无名字：@ 点名（bot 无名字时靠飞书据 open_id 展示身份，代价=可能一次空会话）
   ).join(' ');
   let content = t(kind === 'chat' ? 'card.grant.notify_chat' : 'card.grant.notify_global', { at }, locale);
   if (quota !== undefined && quota > 0) content += t('card.grant.notify_quota_suffix', { n: quota }, locale);

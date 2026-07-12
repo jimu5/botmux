@@ -85,6 +85,17 @@ describe('parseGrantTargets (multi)', () => {
     expect(parseGrantTargets({ mentions: [{ id: { open_id: 'ou_bot' }, name: 'Claude' }] }, 'ou_bot')).toEqual([]);
   });
 
+  // REST string-form mention.id ("ou_xxx" + id_type) must parse identically to
+  // the WS object form — grant is security-sensitive, so a shape change must not
+  // mis-identify the target (or fail to exclude the operator bot itself).
+  it('parses REST string-form mention.id, still excluding the bot', () => {
+    const msg = { mentions: [
+      { id: 'ou_bot', id_type: 'open_id', name: 'Claude' },
+      { id: 'ou_a', id_type: 'open_id', name: '张三' },
+    ] };
+    expect(parseGrantTargets(msg, 'ou_bot')).toEqual([{ openId: 'ou_a', name: '张三' }]);
+  });
+
   // post 形态 mentions 为空 → 回退到 inline `at` 节点解析（否则误判成裸 /grant）。
   it('post fallback: parses non-bot at-nodes when mentions empty', () => {
     const postMsg = {
@@ -109,7 +120,7 @@ describe('parseGrantTargets (multi)', () => {
     expect(parseGrantTargets(barePost, 'ou_bot')).toEqual([]);
   });
 
-  // ── 位置过滤：命令词之前的 @ 是「点名操作 bot」，不是 grantee（申晗实测 bug 回归）─────────
+  // ── 位置过滤：命令词之前的 @ 是「点名操作 bot」，不是 grantee（实测 bug 回归）─────────
   // `@Claude @Codex /grant`（两 bot 都前导 @、命令后无目标）：每个 daemon 都不该把「另一个 bot」
   // 当成 grantee，否则两 bot 互相授权。
   it('text: co-addressed operator bot BEFORE /grant is NOT a target (no mutual grant)', () => {
@@ -418,7 +429,7 @@ describe('tryHandleGrantCommand bot-as-target (@operator /grant @thisBot)', () =
 });
 
 describe('tryHandleGrantCommand two bots co-addressed (@Claude @Codex /grant)', () => {
-  // 申晗实测 bug：`@Claude @Codex /grant`（两 bot 都在命令词之前、命令后无目标）。从本 bot=ou_bot
+  // 实测 bug：`@Claude @Codex /grant`（两 bot 都在命令词之前、命令后无目标）。从本 bot=ou_bot
   // 的 daemon 看，另一个 bot 在命令词之前 = 操作 bot 点名，不是 grantee → 绝不能弹「授权对方 bot」
   // 的卡（那会导致两 bot 互相授权 + 唤醒对方拉空会话）。命令后无目标 → 落进裸 /grant 整群分支。
   function coAddressedMsg() {

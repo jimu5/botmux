@@ -123,7 +123,7 @@ teach the agent when/how to use them.
 
 | Subcommand | Description |
 |------------|-------------|
-| `botmux send [content]` | Send message to current thread (stdin / heredoc / `--content-file`; `--images` / `--files` / `--mention` flags) |
+| `botmux send [content]` | Send message to current thread (stdin / heredoc / `--content-file`; `--images` / `--files` / `--videos` / `--mention` flags) |
 | `botmux bots list` | List bots in current chat with their `open_id`s |
 | `botmux thread messages [--limit N]` | Fetch thread message history (JSON) |
 | `botmux schedule add <schedule> <prompt>` | Create scheduled task bound to current thread |
@@ -140,6 +140,9 @@ spawn child processes — no extra protocol support required from the CLI.
 2. Add the new ID to the `CliId` type in `src/adapters/cli/types.ts`
 3. Add a case to the switch in `src/adapters/cli/registry.ts`
 4. Set `"cliId": "<new-id>"` in `bots.json` to use it
+
+> Full checklist — display names, setup choices, README updates:
+> see [`src/adapters/cli/CLAUDE.md`](src/adapters/cli/CLAUDE.md).
 
 The `CliAdapter` interface requires:
 

@@ -2,12 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { parseBotConfigsFromText, getOwnerOpenId, registerBot } from '../src/bot-registry.js';
 
 describe('bot-registry grant additions', () => {
-  it('parseBotConfigsFromText preserves & filters chatReplyModes (tri-state)', () => {
+  it('parseBotConfigsFromText preserves & filters chatReplyModes (four-state incl. chat-topic)', () => {
     const cfgs = parseBotConfigsFromText(JSON.stringify([{
       larkAppId: 'rm1', larkAppSecret: 's',
-      chatReplyModes: { oc_1: 'shared', oc_2: 'chat', oc_4: 'new-topic', oc_5: 'topic_alias', oc_6: 'topic', oc_3: 'bad', '': 'shared' },
+      chatReplyModes: { oc_1: 'shared', oc_2: 'chat', oc_4: 'new-topic', oc_5: 'topic_alias', oc_6: 'topic', oc_7: 'chat-topic', oc_3: 'bad', '': 'shared' },
     }]));
-    expect(cfgs[0].chatReplyModes).toEqual({ oc_1: 'shared', oc_2: 'chat', oc_4: 'new-topic', oc_5: 'shared', oc_6: 'shared' });
+    expect(cfgs[0].chatReplyModes).toEqual({ oc_1: 'shared', oc_2: 'chat', oc_4: 'new-topic', oc_5: 'shared', oc_6: 'shared', oc_7: 'chat-topic' });
   });
 
   it('parseBotConfigsFromText leaves chatReplyModes undefined when absent/all-invalid', () => {
@@ -107,11 +107,22 @@ describe('bot-registry grant additions', () => {
     expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'rc3', larkAppSecret: 's' }]))[0].restrictGrantCommands).toBeUndefined();
   });
 
-  it('parses regularGroupReplyMode: keeps new-topic|shared, drops chat/invalid/absent to undefined', () => {
+  it('parses autoGrantRequestCards as default-on with explicit false override', () => {
+    expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'ag1', larkAppSecret: 's' }]))[0].autoGrantRequestCards).toBeUndefined();
+    expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'ag2', larkAppSecret: 's', autoGrantRequestCards: true }]))[0].autoGrantRequestCards).toBeUndefined();
+    expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'ag3', larkAppSecret: 's', autoGrantRequestCards: false }]))[0].autoGrantRequestCards).toBe(false);
+    expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'ag4', larkAppSecret: 's', autoGrantRequestCards: 'false' }]))[0].autoGrantRequestCards).toBeUndefined();
+  });
+
+  it('parses regularGroupReplyMode: keeps chat-topic|new-topic|shared, drops chat/invalid/absent to undefined', () => {
     expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'rg1', larkAppSecret: 's', regularGroupReplyMode: 'new-topic' }]))[0].regularGroupReplyMode).toBe('new-topic');
     expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'rg1b', larkAppSecret: 's', regularGroupReplyMode: 'shared' }]))[0].regularGroupReplyMode).toBe('shared');
     expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'rg1c', larkAppSecret: 's', regularGroupReplyMode: 'topic_alias' }]))[0].regularGroupReplyMode).toBe('shared');
     expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'rg1d', larkAppSecret: 's', regularGroupReplyMode: 'topic' }]))[0].regularGroupReplyMode).toBe('shared');
+    // chat-topic must SURVIVE the load round-trip — regression for the blocker
+    // where the per-bot default loader dropped it back to 'chat' on restart.
+    expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'rg1e', larkAppSecret: 's', regularGroupReplyMode: 'chat-topic' }]))[0].regularGroupReplyMode).toBe('chat-topic');
+    expect(parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'rg1f', larkAppSecret: 's', regularGroupReplyMode: 'chat_topic' }]))[0].regularGroupReplyMode).toBe('chat-topic');
     // 'chat' is the default → normalized to undefined so bots.json stays clean.
     for (const bad of ['chat', 'bad', true, 1, undefined]) {
       const c = parseBotConfigsFromText(JSON.stringify([{ larkAppId: 'rg2', larkAppSecret: 's', regularGroupReplyMode: bad }]));
@@ -136,7 +147,7 @@ describe('bot-registry grant additions', () => {
     expect(cfg.repoPickerMode).toBeUndefined();
   });
 
-  it('parses p2pMode only as literal chat (else undefined = thread default)', () => {
+	  it('parses p2pMode only as literal chat (else undefined = thread default)', () => {
     const cfgs = parseBotConfigsFromText(JSON.stringify([
       { larkAppId: 'p1', larkAppSecret: 's', p2pMode: 'chat' },
       { larkAppId: 'p2', larkAppSecret: 's', p2pMode: 'thread' },
@@ -147,5 +158,72 @@ describe('bot-registry grant additions', () => {
     expect(cfgs[1].p2pMode).toBeUndefined(); // 'thread' normalizes to undefined
     expect(cfgs[2].p2pMode).toBeUndefined();
     expect(cfgs[3].p2pMode).toBeUndefined();
+  });
+
+  it('parses summaryRange and preserves explicit unlimited settings', () => {
+    const cfgs = parseBotConfigsFromText(JSON.stringify([
+      { larkAppId: 'sr1', larkAppSecret: 's', summaryRange: { limit: 0, sinceHours: 0 } },
+      { larkAppId: 'sr2', larkAppSecret: 's', summaryRange: { limit: 20, sinceHours: 8 } },
+      { larkAppId: 'sr3', larkAppSecret: 's', summaryRange: { limit: -1, sinceHours: 1.5 } },
+    ]));
+
+    expect(cfgs[0].summaryRange).toEqual({ limit: 0, sinceHours: 0 });
+    expect(cfgs[1].summaryRange).toEqual({ limit: 20, sinceHours: 8 });
+    expect(cfgs[2].summaryRange).toBeUndefined();
+  });
+
+  it('parses legacy contentTriggers and preserves explicit unlimited history settings', () => {
+    const cfgs = parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'ct1',
+      larkAppSecret: 's',
+      contentTriggers: [{
+        name: 'summary-trigger',
+        enabled: true,
+        scope: 'both',
+        allowBotMessages: true,
+        match: { type: 'keyword', pattern: '总结', caseSensitive: false },
+        history: {
+          topic: { mode: 'current-thread' },
+          regularGroup: { mode: 'recent-messages', limit: 0, sinceHours: 0 },
+        },
+        action: { type: 'start-or-wake-session', prompt: '请总结当前历史。' },
+      }],
+    }]));
+
+    expect(cfgs[0].contentTriggers).toEqual([{
+      name: 'summary-trigger',
+      enabled: true,
+      scope: 'both',
+      allowBotMessages: true,
+      match: { type: 'keyword', pattern: '总结', caseSensitive: false },
+      history: {
+        topic: { mode: 'current-thread' },
+        regularGroup: { mode: 'recent-messages', limit: 0, sinceHours: 0 },
+      },
+      action: { type: 'start-or-wake-session', prompt: '请总结当前历史。' },
+    }]);
+  });
+
+	  it('drops invalid legacy content trigger regex without failing the whole bot config', () => {
+    const cfgs = parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'ct2',
+      larkAppSecret: 's',
+      contentTriggers: [
+        {
+          name: 'bad-regex',
+          scope: 'both',
+          match: { type: 'regex', pattern: '[', caseSensitive: false },
+          action: { type: 'start-or-wake-session', prompt: 'bad' },
+        },
+        {
+          name: 'good-regex',
+          scope: 'regularGroup',
+          match: { type: 'regex', pattern: 'done\\s*$', caseSensitive: true },
+          action: { type: 'start-or-wake-session', prompt: 'good' },
+        },
+      ],
+    }]));
+
+    expect(cfgs[0].contentTriggers?.map(t => t.name)).toEqual(['good-regex']);
   });
 });

@@ -1,7 +1,11 @@
 import { networkInterfaces } from 'node:os';
 import type { BackendType } from './adapters/backend/types.js';
-import { probeTmuxFunctional } from './setup/ensure-tmux.js';
 import { resolveWorkerHttpHost } from './utils/worker-http.js';
+import {
+  globalVcMeetingAgentListenerBotAppId,
+  isGlobalVcMeetingAgentEnabled,
+  readGlobalConfig,
+} from './global-config.js';
 
 /** Get the first non-loopback IPv4 address, fallback to localhost. */
 function getLocalIp(): string {
@@ -26,15 +30,19 @@ export function getDashboardExternalHost(): string {
 }
 
 /**
- * Pick the session backend. tmux is preferred (enables /adopt + per-client
- * Web terminal attach) but only if it can actually start a server. The old
- * check was `tmux -V`, which passes on machines where tmux is installed but
- * broken (perms / config / linkage) and leaves the worker spamming "error
- * connecting to /tmp/tmux-UID/default" forever. The functional probe filters
- * those out so we silently fall back to PTY.
+ * Default session backend: always tmux (PTY 退役).
+ *
+ * PTY is no longer an automatic fallback. It used to be picked here whenever
+ * the tmux functional probe failed, which meant hosts with a broken/missing
+ * tmux silently ran on PTY — and then hit PTY's whole problem set (no survival
+ * across daemon restart, scrollback-relay quirks, …) without the user ever
+ * knowing they'd been downgraded. Now the default is tmux unconditionally; if
+ * tmux isn't functional the worker hard-gates the session with an actionable
+ * card (see decideBackendGate). PTY remains reachable only via an explicit
+ * BACKEND_TYPE=pty (or per-bot backendType:'pty') opt-in.
  */
 function detectDefaultBackend(): Exclude<BackendType, 'herdr'> {
-  return probeTmuxFunctional().ok ? 'tmux' : 'pty';
+  return 'tmux';
 }
 
 // Computed once: the packaged fallback data dir. The effective dir is read
@@ -45,6 +53,49 @@ function detectDefaultBackend(): Exclude<BackendType, 'herdr'> {
 // readers (resolveTeamRoleFile / getBotCapability / …) silently look in the
 // wrong directory. Mirrors the web/dashboard externalHost getters below.
 const packagedDataDir = new URL('../data', import.meta.url).pathname;
+
+export interface ChatBotDiscoveryConfig {
+  listBotsApiEnabled: boolean;
+  listBotsApiTimeoutMs: number;
+}
+
+/**
+ * Current-chat bot discovery via Lark `/members/bots`.
+ *
+ * Enabled by default; the dashboard Settings toggle persists the choice in
+ * `~/.botmux/config.json` (`dashboard.chatBotDiscovery`). An explicit
+ * `BOTMUX_LARK_LIST_BOTS_API_ENABLED` env var still overrides the persisted
+ * value — the worker injects it into child panes so `botmux bots list` matches
+ * the daemon's `<available_bots>`, and it doubles as an escape hatch.
+ *
+ * The endpoint is not public API, so every caller must keep the legacy
+ * discovery path as fallback.
+ */
+export function resolveChatBotDiscoveryConfig(env: NodeJS.ProcessEnv = process.env): ChatBotDiscoveryConfig {
+  const envFlag = env.BOTMUX_LARK_LIST_BOTS_API_ENABLED;
+  const listBotsApiEnabled =
+    envFlag != null && envFlag !== ''
+      ? envFlag.toLowerCase() === 'true'
+      : readGlobalConfig().dashboard?.chatBotDiscovery !== false; // default ON
+  return {
+    listBotsApiEnabled,
+    listBotsApiTimeoutMs: Number(env.BOTMUX_LARK_LIST_BOTS_API_TIMEOUT_MS) || 3_000,
+  };
+}
+
+/** Machine-wide VC meeting listener kill-switch.
+ *
+ * Missing means ON for backwards compatibility. This is intentionally separate
+ * from per-bot vcMeetingAgent.enabled: the global setting allows the host to
+ * stop accepting/restoring VC meeting listeners without editing each bot.
+ */
+export function isVcMeetingAgentGloballyEnabled(): boolean {
+  return isGlobalVcMeetingAgentEnabled();
+}
+
+export function vcMeetingAgentGlobalListenerBotAppId(): string | undefined {
+  return globalVcMeetingAgentListenerBotAppId();
+}
 
 export const config = {
   lark: {
@@ -102,7 +153,17 @@ export const config = {
     host: process.env.BOTMUX_DASHBOARD_HOST ?? '0.0.0.0',
     port: Number(process.env.BOTMUX_DASHBOARD_PORT) || 7891,
     get externalHost() { return getDashboardExternalHost(); },
-    ipcBasePort: Number(process.env.BOTMUX_DAEMON_IPC_BASE_PORT) || 7892,
+    // Daemon IPC servers bind 127.0.0.1 at ipcBasePort + botIndex. This base MUST
+    // stay clear of the dashboard's wildcard probe-fallback range [port, port +
+    // listenWithProbe maxProbe (20)] = [7891, 7911]. When they overlapped (old
+    // default 7892, adjacent to 7891), a restart race let the dashboard bind
+    // 0.0.0.0:7892 while an IPC server held 127.0.0.1:7892 — on macOS both
+    // coexist, loopback routes to the IPC server, and the dashboard was 404 on the
+    // port it wrote to ~/.botmux/.dashboard-port. 7950 leaves a clean gap below
+    // the web-terminal proxy base (8800). The port is advertised per-daemon via
+    // the daemon descriptor (daemon.ts → desc.ipcPort), so nothing assumes it.
+    // Guarded by test/dashboard-ipc-port-range.test.ts.
+    ipcBasePort: Number(process.env.BOTMUX_DAEMON_IPC_BASE_PORT) || 7950,
     /** Public read-only mode (default ON): GET/HEAD surfaces — sessions,
      *  schedules, SSE — are reachable WITHOUT a token, so a stale dashboard
      *  link degrades to read-only browsing instead of a dead "link expired"
@@ -138,6 +199,33 @@ export const config = {
       catch { return {}; }
     })() as Record<string, unknown>,
   },
+  worktreeSlugAI: {
+    /**
+     * Optional AI slugger for `/repo wt` auto branch/worktree naming. Disabled
+     * by default because it sends the topic title / first prompt to the
+     * configured OpenAI-compatible endpoint. When disabled or misconfigured,
+     * botmux falls back to deterministic local slugification.
+     */
+    enabled: (process.env.BOTMUX_WORKTREE_SLUG_AI_ENABLED ?? '').toLowerCase() === 'true',
+    baseUrl: process.env.BOTMUX_WORKTREE_SLUG_AI_BASE_URL ?? '',
+    apiKey: process.env.BOTMUX_WORKTREE_SLUG_AI_API_KEY ?? '',
+    model: process.env.BOTMUX_WORKTREE_SLUG_AI_MODEL ?? '',
+    timeoutMs: Number(process.env.BOTMUX_WORKTREE_SLUG_AI_TIMEOUT_MS) || 5_000,
+    /** Extra headers for the API request (JSON string). */
+    extraHeaders: (() => {
+      try { return JSON.parse(process.env.BOTMUX_WORKTREE_SLUG_AI_EXTRA_HEADERS ?? '{}'); }
+      catch { return {}; }
+    })() as Record<string, string>,
+    /** Extra body params for the API request (JSON string). */
+    extraBody: (() => {
+      try { return JSON.parse(process.env.BOTMUX_WORKTREE_SLUG_AI_EXTRA_BODY ?? '{}'); }
+      catch { return {}; }
+    })() as Record<string, unknown>,
+  },
+  // Live getter: re-reads the dashboard toggle (~/.botmux/config.json, 2s
+  // cached) on each access so a Settings change takes effect without a daemon
+  // restart. The daemon's listChatBotMembers reads this per call.
+  get chatBotDiscovery() { return resolveChatBotDiscoveryConfig(); },
 };
 
 // allowedUsers is mutable — daemon resolves email prefixes to open_ids at startup

@@ -26,11 +26,13 @@ const zhSidebar = [
       { text: 'Web 终端', link: '/web-terminal' },
       { text: '多机器人协作', link: '/multi-bot' },
       { text: '多话题协作模式', link: '/multi-topic' },
+      { text: '本地白板', link: '/whiteboard' },
       { text: '角色与团队', link: '/roles' },
       { text: 'tmux 会话常驻', link: '/tmux' },
       { text: '会话接入 Adopt', link: '/adopt' },
       { text: '会话接力 Relay', link: '/relay' },
       { text: '一键建会话群', link: '/group' },
+      { text: '飞书文档评论入口', link: '/doc-comment' },
       { text: '定时任务', link: '/schedule' },
       { text: 'Oncall 模式', link: '/oncall' },
       { text: '文件沙盒', link: '/sandbox' },
@@ -97,11 +99,13 @@ const enSidebar = [
       { text: 'Web Terminal', link: '/en/web-terminal' },
       { text: 'Multi-Bot Collaboration', link: '/en/multi-bot' },
       { text: 'Multi-Topic Orchestration', link: '/en/multi-topic' },
+      { text: 'Local Whiteboard', link: '/en/whiteboard' },
       { text: 'Roles & Teams', link: '/en/roles' },
       { text: 'tmux Session Persistence', link: '/en/tmux' },
       { text: 'Adopt a Session', link: '/en/adopt' },
       { text: 'Relay a Session', link: '/en/relay' },
       { text: 'One-Click Session Groups', link: '/en/group' },
+      { text: 'Feishu Doc Comment Entry', link: '/en/doc-comment' },
       { text: 'Scheduled Tasks', link: '/en/schedule' },
       { text: 'On-Call Mode', link: '/en/oncall' },
       { text: 'File Sandbox', link: '/en/sandbox' },
@@ -144,7 +148,7 @@ const enSidebar = [
 
 export default defineConfig({
   root: 'docs',
-  base: "/app/app_4k9smq6rdxher/",
+  base: process.env.BOTMUX_DOCS_BASE || '/',
   lang: 'zh',
   title: 'botmux 文档',
   description: '飞书话题群 ↔ AI 编程 CLI 桥接',
@@ -159,7 +163,7 @@ export default defineConfig({
   // og:title / og:description 由 rspress 按页自动生成，这里只补它不处理的
   head: [
     ['meta', { property: 'og:type', content: 'website' }],
-    ['meta', { property: 'og:url', content: 'https://bytedance.aiforce.cloud/app/app_4k9smq6rdxher/' }],
+    ['meta', { property: 'og:url', content: 'https://github.com/deepcoldy/botmux/tree/master/docs-site/docs' }],
     ['meta', { property: 'og:image', content: 'https://magic-builder.tos-cn-beijing.volces.com/uploads/1780767592455_botmux-logo.svg' }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
     ['meta', { name: 'twitter:image', content: 'https://magic-builder.tos-cn-beijing.volces.com/uploads/1780767592455_botmux-logo.svg' }],
@@ -168,7 +172,9 @@ export default defineConfig({
   search: { codeBlocks: true },
   markdown: { link: { checkDeadLinks: true } },
   builderConfig: {
-    output: { assetPrefix: "https://cdn.jsdelivr.net/gh/deepcoldy/botmux@docs-assets-v19/" },
+    // 默认（妙搭发布）：static 走 jsDelivr CDN。GitHub Pages 发布时用 BOTMUX_DOCS_ASSET_PREFIX
+    // 覆盖成同源子路径（Pages 原生服务 static，无需 CDN）。
+    output: { assetPrefix: process.env.BOTMUX_DOCS_ASSET_PREFIX || "https://cdn.jsdelivr.net/gh/deepcoldy/botmux@docs-assets-v28/" },
   },
   themeConfig: {
     editLink: {
