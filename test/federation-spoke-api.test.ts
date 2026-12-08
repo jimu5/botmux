@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ dataDir: '' }));
+const state = { dataDir: '' };
 vi.mock('../src/config.js', () => ({ config: {
   session: { get dataDir() { return state.dataDir; } },
   dashboard: { externalHost: 'localhost', port: 7891 },
@@ -18,10 +18,11 @@ import { handleFederationSpokeApi, resolveOwnerCandidatesFromAllowedUsers, autoB
 import { listMemberships, addMembership } from '../src/services/federation-membership-store.js';
 import { getDeploymentIdentity } from '../src/services/deployment-identity.js';
 import { consumeInvite } from '../src/services/invite-store.js';
-import { DEFAULT_TEAM_ID } from '../src/services/team-store.js';
+import { DEFAULT_TEAM_ID, getTeam } from '../src/services/team-store.js';
 import { registerDeployment, listFederatedDeployments } from '../src/services/federation-store.js';
 import { setBotOwner, getBotOwner } from '../src/services/bot-owner-store.js';
 import { claimPairing } from '../src/services/pairing-store.js';
+import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 
 function url(p: string) { return new URL('http://x' + p); }
 
@@ -45,6 +46,24 @@ const json = (res: any) => JSON.parse(res._body);
 const jsonResp = (status: number, body: any) => ({ ok: status >= 200 && status < 300, status, json: async () => body } as any);
 
 describe('handleFederationSpokeApi', () => {
+  it('hosted feedback: exposes and updates only local team policy without mutating on invalid input', async () => {
+    writeBots([]);
+    let res = makeRes();
+    await handleFederationSpokeApi(makeReq('GET', '/api/team/hosted'), res, url('/api/team/hosted'), { dataDir });
+    expect(json(res).teams[0].feedback).toBeNull();
+    res = makeRes();
+    await handleFederationSpokeApi(makeReq('PUT', `/api/team/hosted/${DEFAULT_TEAM_ID}/feedback`, { feedback: { enabled: true } }), res, url(`/api/team/hosted/${DEFAULT_TEAM_ID}/feedback`), { dataDir });
+    expect(res.statusCode).toBe(200);
+    expect(json(res).feedback).toMatchObject({ enabled: true });
+    const before = getTeam(dataDir, DEFAULT_TEAM_ID);
+    res = makeRes();
+    await handleFederationSpokeApi(makeReq('PUT', `/api/team/hosted/${DEFAULT_TEAM_ID}/feedback`, { feedback: { enabled: 'yes' } }), res, url(`/api/team/hosted/${DEFAULT_TEAM_ID}/feedback`), { dataDir });
+    expect(res.statusCode).toBe(400);
+    expect(getTeam(dataDir, DEFAULT_TEAM_ID)).toEqual(before);
+    res = makeRes();
+    await handleFederationSpokeApi(makeReq('PUT', '/api/team/hosted/missing/feedback', { feedback: null }), res, url('/api/team/hosted/missing/feedback'), { dataDir });
+    expect(res.statusCode).toBe(404);
+  });
   it('local: GET /api/team/local returns this deployment + own roster + suggested hub url', async () => {
     writeBots([{ larkAppId: 'cli_me1', botOpenId: null, botName: '我的Bot', cliId: 'claude' }]);
     const res = makeRes();
@@ -89,6 +108,32 @@ describe('handleFederationSpokeApi', () => {
     await handleFederationSpokeApi(makeReq('PUT', '/api/team/local-bots/cli_remote/capability', { capability: 'x' }), res, new URL('http://x/api/team/local-bots/cli_remote/capability'), { dataDir });
     expect(res.statusCode).toBe(404);
     expect(json(res).error).toBe('not_a_local_bot');
+  });
+
+  it.each(['unchanged', 'role', 'injectMode'])('conditional role updates preserve concurrent %s edits', async change => {
+    writeBots([{ larkAppId: 'cli_local', botOpenId: null, botName: 'Local', cliId: 'claude' }]);
+    const path = '/api/team/local-bots/cli_local/role';
+    const call = async (method: string, body?: unknown) => {
+      const res = makeRes();
+      await handleFederationSpokeApi(makeReq(method, path, body), res, url(path), { dataDir });
+      return res;
+    };
+    await call('PUT', { role: 'original', injectMode: 'once' });
+    const snapshot = json(await call('GET'));
+    const update = { role: 'policy update', injectMode: 'every', expectedRole: snapshot.role,
+      expectedInjectMode: snapshot.injectMode };
+    const req = makeReq('PUT', path, update);
+    req[Symbol.asyncIterator] = async function* () {
+      if (change !== 'unchanged') await call('PUT', { role: change === 'role' ? 'operator edit' : 'original',
+        injectMode: change === 'injectMode' ? 'every' : 'once' });
+      yield Buffer.from(JSON.stringify(update));
+    };
+    const res = makeRes();
+    await handleFederationSpokeApi(req, res, url(path), { dataDir });
+    expect(res.statusCode).toBe(change === 'unchanged' ? 200 : 409);
+    const actual = json(await call('GET'));
+    expect(actual.role).toBe(change === 'unchanged' ? 'policy update' : change === 'role' ? 'operator edit' : 'original');
+    expect(actual.injectMode).toBe(change === 'role' ? 'once' : 'every');
   });
 
   it('identity: bind via /pair sets deployment owner + owns local bots (no-steal)', async () => {
@@ -145,7 +190,7 @@ describe('handleFederationSpokeApi', () => {
       resolveAllowed: async (id) => (id === 'cli_a' ? [] : ['ou_1', 'ou_1', 'ou_2']),
       resolveUnion: async (_id, oid) => (oid === 'ou_1' ? { unionId: 'on_1', name: '甲' } : { unionId: 'on_2', name: '乙' }),
     });
-    expect(ensured).toEqual(['cli_a', 'cli_b']);   // skipped the empty bot; ensured a client for each candidate bot
+    expect([...new Set(ensured)]).toEqual(['cli_a', 'cli_b']); // empty skipped; contact awaits may revalidate each bot
     expect(cands).toEqual([{ unionId: 'on_1', name: '甲' }, { unionId: 'on_2', name: '乙' }]); // ou_1 deduped
   });
 
@@ -161,7 +206,7 @@ describe('handleFederationSpokeApi', () => {
       resolveAllowed: async () => ['ou_mail'],
       resolveUnion: async () => ({ unionId: 'on_mail', name: 'Mail Owner' }),
     });
-    expect(ensured).toEqual(['cli_mail']);
+    expect([...new Set(ensured)]).toEqual(['cli_mail']);
     expect(cands).toEqual([
       { unionId: 'on_direct', name: '' },
       { unionId: 'on_mail', name: 'Mail Owner' },
@@ -358,6 +403,7 @@ describe('handleFederationSpokeApi', () => {
     await handleFederationSpokeApi(makeReq('POST', '/api/team/federated-group', { name: 'g', larkAppIds: ['cli_local'] }), res, url('/api/team/federated-group'), { dataDir, createTeamGroup: createTeamGroup as any });
     expect(res.statusCode).toBe(200);
     expect(captured.ownerUnionIds).toContain('on_operator'); // operator pulled in
+    expect(captured.transferOwnerUnionId).toBe('on_operator'); // operator, not an arbitrary bot owner, receives ownership
     expect(json(res).missingOperatorIdentity).toBeFalsy();
   });
 
@@ -402,6 +448,7 @@ describe('handleFederationSpokeApi', () => {
     expect(json(res).chatId).toBe('oc_x');
     expect(captured.larkAppIds.sort()).toEqual(['cli_local', 'cli_remote']);
     expect(captured.ownerUnionIds.sort()).toEqual(['on_local', 'on_remote']); // both bots' owners pulled in
+    expect(captured.transferOwnerUnionId).toBeUndefined(); // deployment operator is unbound; do not pick a bot owner
     // unknown bot (not on aggregated roster) → 400, never delegated
     res = makeRes();
     await handleFederationSpokeApi(makeReq('POST', '/api/team/federated-group', { larkAppIds: ['cli_ghost'] }), res, url, { dataDir, createTeamGroup: createTeamGroup as any });
@@ -463,6 +510,7 @@ describe('handleFederationSpokeApi', () => {
 
   it('join-remote: posts local bots to the hub and stores the membership', async () => {
     writeBots([{ larkAppId: 'cli_me1', botOpenId: null, botName: '我的Bot', cliId: 'claude' }]);
+    recordBotUnionId(dataDir, 'cli_me1', 'on_learned_me');
     let captured: any = null;
     const fetcher = vi.fn(async (u: any, init: any) => {
       captured = { url: String(u), body: JSON.parse(init.body) };
@@ -479,6 +527,7 @@ describe('handleFederationSpokeApi', () => {
     expect(captured.url).toBe('http://hub:7891/api/federation/join'); // trailing slash normalized
     expect(captured.body.inviteCode).toBe('INV');
     expect(captured.body.deployment.bots.map((b: any) => b.larkAppId)).toEqual(['cli_me1']);
+    expect(captured.body.deployment.bots[0].botUnionId).toBe('on_learned_me');
     expect(captured.body.deployment.deploymentId).toMatch(/^dep_/);
     // membership stored
     const ms = listMemberships(dataDir);

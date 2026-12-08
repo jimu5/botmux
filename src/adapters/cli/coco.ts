@@ -1,19 +1,30 @@
 import { existsSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
+import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
+import { wrapBracketedPaste } from './tui-input.js';
+import { detectModelsViaExec, parseDebugModelsJson } from './model-catalog-json.js';
 import { cocoCacheRoot } from '../../services/coco-paths.js';
+import { cocoEventsPathForSession, cocoResumeSessionId, drainCocoEvents, findCocoSessionByPid } from '../../services/coco-transcript.js';
+import { traeCliStatePath, traeConfigPath, traeHistoryPath, traeInstallationIdPath } from '../../services/traex-paths.js';
+import { traexHistoryMatchDelta } from '../../services/traex-transcript.js';
 import { delay, scaleMs } from '../../utils/timing.js';
 import { installCocoAskPlugin } from '../coco-ask-plugin.js';
-import type { CliAdapter, PtyHandle } from './types.js';
+import { traeMigrationDoneMarkers } from './traex.js';
+import type { CliAdapter, CliModelDetectionOptions, PtyHandle, StructuredBridgeSpec } from './types.js';
 
-/** Global submit log — CoCo appends one JSON line here on every successful
- *  user submit across all sessions (mode:"user"). Format observed:
- *  `{"content":"...","mode":"user","timestamp":"..."}`. Used the same way
- *  the Codex adapter uses ~/.codex/history.jsonl: write → poll for our
- *  marker → retry Enter if missing → return {submitted:false, recheck}
- *  on final failure so worker can surface a Lark warning. */
-const HISTORY_PATH = join(cocoCacheRoot(), 'history.jsonl');
+/** Legacy global submit log — CoCo / traecli <0.201.5 appends one JSON line
+ *  here on every successful user submit across all sessions (mode:"user").
+ *  Format observed: `{"content":"...","mode":"user","timestamp":"..."}`.
+ *  Still polled for old traecli builds that keep writing here.
+ *
+ *  traecli 0.201.5+ moved the submit log to `$TRAE_HOME/cli/history.jsonl`
+ *  (see traeHistoryPath) in the Codex-shaped `{session_id, ts, text}` format —
+ *  the same file the traex adapter polls. Coco runs the SAME traecli binary,
+ *  so writeInput polls BOTH paths and confirms on whichever records our
+ *  submit; neither path is computed at module load (TRAE_HOME may be set
+ *  after process start). */
 
 function currentFileSize(path: string): number {
   if (!existsSync(path)) return 0;
@@ -39,7 +50,7 @@ function currentFileSize(path: string): number {
  *  whole lines, but only accept lines whose END is past `fromByte` (newly
  *  written / spanning the baseline) so a stale earlier record that happens to
  *  share the prefix can't produce a false positive. */
-function historyDeltaContains(path: string, fromByte: number, prefix: string): boolean {
+function historyDeltaContains(path: string, fromByte: number, expectedContent: string): boolean {
   if (!existsSync(path)) return false;
   let size: number;
   try { size = statSync(path).size; } catch { return false; }
@@ -77,7 +88,7 @@ function historyDeltaContains(path: string, fromByte: number, prefix: string): b
       if (line.includes('"mode":"user"')) {
         try {
           const parsed = JSON.parse(line);
-          if (typeof parsed.content === 'string' && parsed.content.startsWith(prefix)) {
+          if (typeof parsed.content === 'string' && parsed.content === expectedContent) {
             return true;
           }
         } catch {
@@ -91,25 +102,34 @@ function historyDeltaContains(path: string, fromByte: number, prefix: string): b
   return false;
 }
 
-async function waitForHistoryAppend(
-  path: string, fromByte: number, prefix: string, timeoutMs: number,
-): Promise<boolean> {
+async function waitForConfirm(confirm: () => boolean, timeoutMs: number): Promise<boolean> {
   const deadline = Date.now() + scaleMs(timeoutMs);
   while (Date.now() < deadline) {
-    if (historyDeltaContains(path, fromByte, prefix)) return true;
+    if (confirm()) return true;
     await delay(100);
   }
   return false;
 }
 
-/** First 40 chars of the original content — used as a prefix match against
- *  the JSON-decoded `content` field of each user-mode line in history.jsonl.
- *  Compare against decoded strings, NOT against raw file bytes: CoCo's Go
- *  marshaller HTML-escapes `<`, `>`, `&` so a JSON-encoded marker wouldn't
- *  match the stored bytes. 40 chars is unique enough across concurrent bots. */
-function submitPrefix(content: string): string {
-  return content.slice(0, 40);
-}
+/** Compare against JSON-decoded full content (not a 40-char prefix) so
+ *  concurrent CoCo sessions whose follow-ups start with identical boilerplate
+ *  (`<botmux_reminder>` / `<role>`) never falsely confirm each other's submit. */
+
+/** CoCo has dedicated worker branches for the live pane's native session at spawn
+ *  and the missing session directory warning on adopt. */
+export const cocoBridgeSpec: StructuredBridgeSpec = {
+  drain: (path, offset) => drainCocoEvents(path, offset),
+  locate: {
+    bySessionId: sessionId => {
+      const path = cocoEventsPathForSession(sessionId);
+      return existsSync(path) ? path : undefined;
+    },
+    byPid: pid => {
+      const probed = findCocoSessionByPid(pid);
+      return probed && existsSync(probed.eventsPath) ? probed.eventsPath : undefined;
+    },
+  },
+};
 
 export function createCocoAdapter(pathOverride?: string): CliAdapter {
   // resolvedBin is lazy: setup constructs adapters only to read static
@@ -119,22 +139,45 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
   let cachedBin: string | undefined;
   return {
     id: 'coco',
+    // Same traecli binary as traex (see the sandbox note below): same
+    // codex_core hook-review flow and legacy-data migration picker.
+    stuckPageFamily: 'codex-family',
+    mcpGateway: {
+      get configPath(): string { return traeConfigPath(); },
+      format: 'codex-toml',
+    },
+    bridgeSpec: cocoBridgeSpec,
     // ~/.trae/cli kept REAL (shared with traex): login + shared Trae state incl.
-    // the codex-style SQLite DBs (fcntl locks don't work on the overlay home).
-    // ~/.cache/coco kept REAL too: the transcript bridge reads events.jsonl at
-    // the REAL ~/.cache/coco/sessions/<sid>/ path (see coco-transcript.ts) — on
-    // the overlay the CLI's writes would be invisible to the daemon.
-    authPaths: ['~/.trae/cli', '~/.cache/coco'],
+    // the codex-style SQLite DBs (fcntl locks don't work unless the dir is bound
+    // real). ~/.cache/coco kept REAL too: the transcript bridge reads events.jsonl
+    // at the REAL ~/.cache/coco/sessions/<sid>/ path (see coco-transcript.ts) —
+    // without the rw bind the CLI's writes would be invisible to the daemon.
+    // NOT widened to the whole ~/.trae (that root holds hooks/plugins/skills/
+    // traecli.toml, and authPaths are readWrite → a chat-driven sandbox could
+    // mutate shared hook/plugin code). Coco runs the SAME traecli binary as traex,
+    // so it hits the same first-run migration prompt; the done-markers it needs
+    // are exposed READ-ONLY via sandboxReadonlyPaths() below.
+    // The Trae half follows TRAE_HOME (resolved at read time, like traex);
+    // ~/.cache/coco is CoCo's own fixed location.
+    get authPaths(): string[] { return [traeCliStatePath(), '~/.cache/coco']; },
+    // CoCo reads the same Gateway entry without widening shared config writes.
+    sandboxReadonlyPaths: env => [traeConfigPath(env), ...traeMigrationDoneMarkers(env)],
+    // The embedded app server opens <TRAE_HOME>/installation_id read-write on every
+    // start and aborts on EROFS (e.g. when the TRAE root sits under a read-only
+    // bind such as a relocated /opt -> /data00 baseline). Only that one file.
+    sandboxWritableFiles: env => [traeInstallationIdPath(env)],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
-    buildArgs({ sessionId, resume, model, disableCliBypass }) {
+    buildArgs({ sessionId, resume, resumeSessionId, model, disableCliBypass, hideRateLimitModelNudge }) {
       const args: string[] = [];
       if (resume) {
-        args.push('--resume', sessionId);
+        args.push('--resume', cocoResumeSessionId(sessionId, resumeSessionId));
       } else {
         args.push('--session-id', sessionId);
       }
       if (!disableCliBypass) args.push('--yolo');
+      // CoCo on traecli shares the low-quota picker; use its long config flag.
+      if (hideRateLimitModelNudge) args.push('--config', 'notice.hide_rate_limit_model_nudge=true');
       if (model && model.trim()) {
         // CoCo expects nested key path for model override. `model=...` exits 1,
         // while `model.name=...` starts correctly.
@@ -144,8 +187,8 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       return args;
     },
 
-    buildResumeCommand({ sessionId }) {
-      return `coco --resume ${sessionId}`;
+    buildResumeCommand({ sessionId, cliSessionId }) {
+      return `coco --resume ${cocoResumeSessionId(sessionId, cliSessionId)}`;
     },
 
     async writeInput(pty: PtyHandle, content: string) {
@@ -179,11 +222,6 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       // send-keys-typing path because Claude Code can toggle bracketed paste
       // OFF after slash commands; CoCo on a fresh-spawn message doesn't have
       // that concern.
-      //
-      // Verification (unchanged): poll CoCo's platform-specific history.jsonl for the
-      // user-submit line whose decoded `content` starts with our prefix.
-      // Retry Enter up to 3 times, then return {submitted:false, recheck}
-      // for the worker's deferred recheck + Lark warning path.
       const hasImagePath = /\.(jpe?g|png|gif|webp|svg|bmp)\b/i.test(content);
       const submitDelay = hasImagePath ? 800 : 500;
 
@@ -199,8 +237,27 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
         }
       };
 
-      const baseByte = currentFileSize(HISTORY_PATH);
-      const prefix = submitPrefix(content);
+      // Verification: poll BOTH submit logs for our marker and confirm on
+      // whichever records it. The legacy ~/.cache/coco/history.jsonl uses
+      // mode+content PREFIX matching (historyDeltaContains); the new
+      // $TRAE_HOME/cli/history.jsonl uses Codex-shaped {session_id,ts,text}
+      // EXACT matching (traexHistoryMatchDelta, shared with the traex adapter).
+      // Paths are resolved per submit so a TRAE_HOME set after process start
+      // is honored. Retry Enter up to 3 times, then return
+      // {submitted:false, recheck} for the worker's deferred recheck + Lark
+      // warning path.
+      const legacyHistoryPath = join(cocoCacheRoot(), 'history.jsonl');
+      const traeHistory = traeHistoryPath();
+      const baseByteLegacy = currentFileSize(legacyHistoryPath);
+      const baseByteTrae = currentFileSize(traeHistory);
+
+      // Submit confirmation is ownership-INDEPENDENT: any full-content match
+      // in either global submit log proves the Enter committed (mirrors the
+      // traex adapter's anyMatch rationale — a foreign-first line or absent
+      // pid must never suppress the confirmation).
+      const submitConfirmed = (): boolean =>
+        historyDeltaContains(legacyHistoryPath, baseByteLegacy, content)
+        || traexHistoryMatchDelta(traeHistory, baseByteTrae, content).found;
 
       try {
         if (pty.pasteText) {
@@ -213,7 +270,7 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
           pty.pasteText(content);
         } else {
           // Non-tmux fallback (raw PTY): wrap markers ourselves.
-          pty.write('\x1b[200~' + content + '\x1b[201~');
+          pty.write(wrapBracketedPaste(content));
         }
       } catch {
         return { submitted: false };
@@ -221,39 +278,39 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
       await delay(submitDelay);
       if (!trySendEnter()) return { submitted: false };
 
-      // Fresh-install short-wait: when history.jsonl is absent at submit
-      // time, give CoCo up to 1.2s to create it. If our marker shows up →
-      // success. If the file is still absent → trust the Enter and return
+      // Fresh-install short-wait: when BOTH submit logs are absent at submit
+      // time, give CoCo up to 1.2s to create one. If our marker shows up →
+      // success. If both files are still absent → trust the Enter and return
       // (this is the genuine "first run / coco doesn't write history"
-      // case). If the file appeared but our marker isn't there → fall
+      // case). If a file appeared but our marker isn't there → fall
       // through to the normal retry/failure loop — better to warn than to
       // silently mask a real submit failure on a new install.
-      if (!existsSync(HISTORY_PATH) && baseByte === 0) {
-        if (await waitForHistoryAppend(HISTORY_PATH, baseByte, prefix, 1200)) {
+      if (!existsSync(legacyHistoryPath) && !existsSync(traeHistory)) {
+        if (await waitForConfirm(submitConfirmed, 1200)) {
+          return { submitted: true };
+        }
+        if (!existsSync(legacyHistoryPath) && !existsSync(traeHistory)) {
           return undefined;
         }
-        if (!existsSync(HISTORY_PATH)) {
-          return undefined;
-        }
-        // File appeared during the wait but our marker isn't in it — fall
-        // through to the retry loop. baseByte stays 0 so the loop scans
-        // the whole file.
+        // A file appeared during the wait but our marker isn't in it — fall
+        // through to the retry loop. The baselines stay 0 for the file that
+        // was absent, so the loop scans its whole content.
       }
 
       for (let attempt = 0; attempt < 3; attempt++) {
-        if (await waitForHistoryAppend(HISTORY_PATH, baseByte, prefix, 800)) {
-          return undefined;
+        if (await waitForConfirm(submitConfirmed, 800)) {
+          return { submitted: true };
         }
         if (!trySendEnter()) return { submitted: false };
       }
-      if (await waitForHistoryAppend(HISTORY_PATH, baseByte, prefix, 800)) {
-        return undefined;
+      if (await waitForConfirm(submitConfirmed, 800)) {
+        return { submitted: true };
       }
       // In-band budget exhausted. Hand the worker a recheck closure: a slow
       // CoCo (cold start, large initial prompt, heavy hooks) may still
       // append our marker after retries gave up. Worker re-scans after a
       // delay before deciding whether to warn the user.
-      const recheck = (): boolean => historyDeltaContains(HISTORY_PATH, baseByte, prefix);
+      const recheck = (): boolean => submitConfirmed();
       return { submitted: false, recheck };
     },
 
@@ -289,13 +346,19 @@ export function createCocoAdapter(pathOverride?: string): CliAdapter {
     ensureAskHook() { installCocoAskPlugin(this.resolvedBin); },
     // CoCo/Trae CLI reads the same skill root as the Trae-flavoured adapter.
     skillsDir: '~/.trae/skills',
-    modelChoices: [
-      'Seed-Dogfooding-2.0',
-      'Doubao-Seed-2.0-Code',
-      'Doubao-Seed-Code',
-      'Gemini-3.1-Pro-Preview',
-    ],
+    modelChoices: CLI_MODEL_CHOICES['coco'],
+    // Live 模型枚举：coco 与 traex 共用同一 traecli 二进制（见 coco.ts 顶部
+    // 说明），`coco debug models` 输出与 `traex debug models` 同构的 JSON 目录，
+    // 复用共享解析。整包可达数百 KB，故 maxBuffer 给到 16MB、8s 超时兜底。
+    // 仅 dashboard 在用户选中 coco 时按需调用，不在 daemon/worker 启动路径上；
+    // 任何异常（spawn 失败/超时/输出非法）一律 fail-soft 返回 null，picker
+    // 回退到上面的 modelChoices。
+    // 命令始终按 login shell 解析（resolvedBin）。子进程环境默认沿用本进程；
+    // 只有调用方声明 isolatedEnv（为另行启动的 core 探测，如企微托管 core）
+    // 时才改用传入的 env，不让本进程的环境（含网关凭据）进探测子进程。
+    async detectModels(options?: CliModelDetectionOptions): Promise<readonly string[] | null> {
+      const env = options?.isolatedEnv ? options.env : undefined;
+      return detectModelsViaExec(this.resolvedBin, ['debug', 'models'], parseDebugModelsJson, env);
+    },
   };
 }
-
-export const create = createCocoAdapter;

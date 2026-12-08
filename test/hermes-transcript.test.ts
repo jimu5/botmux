@@ -1,20 +1,29 @@
+// Must stay the first import: this file fakes node:fs, so refuse to run outside
+// the data-dir fence instead of touching live botmux data (see the helper).
+import './helpers/require-fenced-data-dir.js';
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { textSpawnResult } from './helpers/spawn-result.js';
 
-vi.mock('node:fs', async () => {
-  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+// A synchronous `require` inside the factory, not `await vi.importActual(...)`:
+// bun's `vi` shim has no `importActual`, and a fill that resolved without actually
+// loading the module would silently un-mock. `require` is what both runners accept.
+// The real module is SPREAD IN because bun links named exports for real — returning
+// only the overridden keys fails the whole file with "Export named 'X' not found".
+vi.mock('node:fs', () => {
+  const actual = require('node:fs') as typeof import('node:fs');
   return {
     ...actual,
     existsSync: vi.fn(),
   };
 });
 
-vi.mock('node:child_process', async () => {
-  const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+vi.mock('node:child_process', () => {
+  const actual = require('node:child_process') as typeof import('node:child_process');
   return {
     ...actual,
     spawnSync: vi.fn(),
@@ -60,7 +69,7 @@ describe('hermes transcript reader', () => {
 
   it('converts Hermes rows into bridge events and advances by row id', async () => {
     existsSyncMock.mockReturnValue(true);
-    spawnSyncMock.mockReturnValue({
+    spawnSyncMock.mockReturnValue(textSpawnResult({
       status: 0,
       stdout: JSON.stringify([
         { id: 2, session_id: ' h1 ', role: 'user', content: 'hello', timestamp: 100 },
@@ -69,7 +78,7 @@ describe('hermes transcript reader', () => {
         { id: 5, session_id: 'h1', role: 'assistant', content: '', timestamp: 103, finish_reason: 'stop' },
       ]),
       stderr: '',
-    } as any);
+    }));
     const { drainHermesStateDb } = await import('../src/services/hermes-transcript.js');
 
     expect(drainHermesStateDb(1, '/tmp/state.db')).toEqual({
@@ -83,9 +92,42 @@ describe('hermes transcript reader', () => {
 
   it('reads the current max row id as offset', async () => {
     existsSyncMock.mockReturnValue(true);
-    spawnSyncMock.mockReturnValue({ status: 0, stdout: '42\n', stderr: '' } as any);
+    spawnSyncMock.mockReturnValue(textSpawnResult({ status: 0, stdout: '42\n' }));
     const { currentHermesStateOffset } = await import('../src/services/hermes-transcript.js');
 
     expect(currentHermesStateOffset('/tmp/state.db')).toBe(42);
+    expect(spawnSyncMock.mock.calls[0]?.[1]).toEqual(['-I', '-X', 'utf8', '-c', expect.stringContaining('MAX(id)')]);
+  });
+
+  it('checks whether a Hermes native session exists', async () => {
+    existsSyncMock.mockReturnValue(true);
+    spawnSyncMock.mockReturnValue(textSpawnResult({ status: 0, stdout: '1\n' }));
+    const { hermesSessionExists } = await import('../src/services/hermes-transcript.js');
+
+    expect(hermesSessionExists('20260716_163643_7782fd', '/tmp/state.db')).toBe(true);
+    // `-I -X utf8` is part of the spawn contract: the worker cwd is
+    // user-controlled (-I keeps its modules out) and a non-UTF-8 locale must
+    // not change stdout/argv encoding (-X utf8 is CLI-forced, env-proof).
+    expect(spawnSyncMock.mock.calls[0]?.[1]).toEqual(['-I', '-X', 'utf8', '-c', expect.stringContaining('SELECT 1 FROM sessions WHERE id = ? LIMIT 1')]);
+  });
+
+  it('returns false when Hermes session is provably absent', async () => {
+    existsSyncMock.mockReturnValue(true);
+    spawnSyncMock.mockReturnValue(textSpawnResult({ status: 0, stdout: '0\n' }));
+    const { hermesSessionExists } = await import('../src/services/hermes-transcript.js');
+
+    expect(hermesSessionExists('missing-session', '/tmp/state.db')).toBe(false);
+  });
+
+  it('returns undefined when Hermes state.db is missing or unreadable', async () => {
+    const { hermesSessionExists } = await import('../src/services/hermes-transcript.js');
+
+    existsSyncMock.mockReturnValue(false);
+    expect(hermesSessionExists('20260716_163643_7782fd', '/tmp/missing.db')).toBeUndefined();
+    expect(spawnSyncMock).not.toHaveBeenCalled();
+
+    existsSyncMock.mockReturnValue(true);
+    spawnSyncMock.mockReturnValue(textSpawnResult({ status: 1, stderr: 'broken' }));
+    expect(hermesSessionExists('20260716_163643_7782fd', '/tmp/state.db')).toBeUndefined();
   });
 });

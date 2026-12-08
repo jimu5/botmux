@@ -14,11 +14,17 @@ import {
   _pendingCount,
   _resetForTest,
   findPendingAskByAnchor,
+  findPendingLegacyAskByCard,
+  listPendingHostChoicesByAnchor,
+  listPendingAsksByAnchor,
   invalidateAll,
   registerAsk,
+  registerHostAsk,
   setCardDispatcher,
   setCanTalkChecker,
+  setExplicitAskSessionChecker,
   submitAsk,
+  submitAskFromDesktop,
   submitCustomReply,
   toggleAsk,
   tryResolveAsk,
@@ -90,6 +96,67 @@ afterEach(() => {
 });
 
 describe('registerAsk happy path', () => {
+  it.each([0, 1])('rejects a click %i ms after the deadline before its timer runs', async offset => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const waiting = registerAsk(makeInput());
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    vi.setSystemTime(card.deadlineAt + offset);
+    expect(tryResolveAsk({ askId: card.askId, nonce: card.nonce, selected: 'yes', by: 'ou_owner' }))
+      .toBe('already_settled');
+    await expect(waiting).resolves.toMatchObject({ kind: 'timedOut', by: null, timedOut: true });
+    await vi.runAllTimersAsync();
+    expect(dispatcher.settleCalls).toHaveLength(1);
+  });
+
+  it('rejects an answer immediately after a no-deadline session closes, before the recovery sweep', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    let live = true;
+    setExplicitAskSessionChecker(() => live);
+    const waiting = registerHostAsk(makeInput({ originKind: 'host_explicit', requestId: 'closed', timeoutMs: 0 }));
+    const card = dispatcher.sendCalls[0]!;
+    live = false;
+    expect(tryResolveAsk({ askId: card.askId, nonce: card.nonce, selected: 'yes', by: 'ou_owner' })).toBe('already_settled');
+    await expect(waiting).resolves.toMatchObject({ kind: 'invalidated' });
+  });
+
+  it('keeps a managed explicit Ask pending without timers until an authorized winner or manual revocation', async () => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const input = makeInput({ originKind: 'host_explicit', requestId: 'indefinite', timeoutMs: 0,
+      answererOpenId: 'ou_owner' });
+    const waiting = registerHostAsk(input);
+    await Promise.resolve();
+    const card = dispatcher.sendCalls[0]!;
+    expect(_getPending(card.askId)?.deadlineAt).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(30 * 24 * 3600_000);
+    expect(_pendingCount()).toBe(1);
+    await expect(registerHostAsk({ ...input, timeoutMs: 5000 })).resolves.toMatchObject({ kind: 'invalidated' });
+    expect(tryResolveAsk({ askId: card.askId, nonce: card.nonce, selected: 'yes', by: 'ou_a' })).toBe('unauthorized');
+    expect(tryResolveAsk({ askId: card.askId, nonce: 'old-nonce', selected: 'yes', by: 'ou_owner' })).toBe('stale');
+    expect(tryResolveAsk({ askId: card.askId, nonce: card.nonce, selected: 'yes', by: 'ou_owner' })).toBe('accepted');
+    expect(tryResolveAsk({ askId: card.askId, nonce: card.nonce, selected: 'no', by: 'ou_owner' })).toBe('already_settled');
+    await expect(waiting).resolves.toMatchObject({ kind: 'answered', answers: [['yes']], by: 'ou_owner' });
+    const revoked = registerHostAsk({ ...input, requestId: 'revoked' });
+    await vi.advanceTimersByTimeAsync(30 * 24 * 3600_000);
+    expect(invalidateAll('manually revoked')).toBe(1);
+    await expect(revoked).resolves.toMatchObject({ kind: 'invalidated', reason: 'manually revoked' });
+  });
+
+  it.each(['hook', 'explicit', 'host_cross_principal_classification', 'host_explicit'])
+  ('rejects unmanaged zero timeout from %s before creating a card', async originKind => {
+    const dispatcher = mockDispatcher();
+    setCardDispatcher(dispatcher);
+    const input = makeInput({ originKind, requestId: 'unmanaged', timeoutMs: 0 });
+    expect(() => originKind.startsWith('host_')
+      ? registerHostAsk({ ...input, requestId: originKind === 'host_explicit' ? undefined : input.requestId })
+      : registerAsk(input)).toThrow();
+    expect(dispatcher.sendCalls).toHaveLength(0);
+  });
+
   it('register → tryResolveAsk("yes") resolves with kind:answered', async () => {
     const d = mockDispatcher();
     setCardDispatcher(d);
@@ -145,6 +212,55 @@ describe('registerAsk happy path', () => {
 });
 
 describe('tryResolveAsk gating', () => {
+  it('pins a host-owned approval ask to one exact responder', async () => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    const pending = registerAsk(makeInput({ answererOpenId: 'ou_a' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    const ask = d.sendCalls[0]!;
+
+    expect(ask.answererOpenId).toBe('ou_a');
+    expect(tryResolveAsk({
+      askId: ask.askId,
+      nonce: ask.nonce,
+      selected: 'yes',
+      by: 'ou_b',
+    })).toBe('unauthorized');
+    expect(tryResolveAsk({
+      askId: ask.askId,
+      nonce: ask.nonce,
+      selected: 'yes',
+      by: 'ou_a',
+    })).toBe('accepted');
+    await expect(pending).resolves.toMatchObject({ kind: 'answered', by: 'ou_a' });
+  });
+
+  it('persists chatType and forwards it to the canTalk checker', async () => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    const checker = vi.fn((_app: string, _chat: string, _openId: string, chatType?: 'group' | 'p2p') =>
+      chatType === 'p2p');
+    setCanTalkChecker(checker);
+
+    const pending = registerAsk(makeInput({ chatType: 'p2p' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    const ask = d.sendCalls[0]!;
+    expect(ask.chatType).toBe('p2p');
+    expect(tryResolveAsk({
+      askId: ask.askId,
+      nonce: ask.nonce,
+      selected: 'yes',
+      by: 'ou_p2p_user',
+    })).toBe('accepted');
+    await expect(pending).resolves.toMatchObject({ kind: 'answered', by: 'ou_p2p_user' });
+    // 卡片点击路径不传 actor（Lark card-action 回调无 sender union/bot 标记）→ 第 5 参恒
+    // undefined，checker 退化为纯 evaluateTalk(openId, chatType)。本用例只关心 chatType
+    // 被转发；显式带上末尾 undefined 以对齐当前签名，而非锁死参数列表。
+    expect(checker).toHaveBeenCalledWith('cli_app', 'oc_chat', 'ou_p2p_user', 'p2p', undefined);
+  });
+
   it('returns "stale" for unknown askId', () => {
     const d = mockDispatcher();
     setCardDispatcher(d);
@@ -274,6 +390,37 @@ describe('canTalk authorization (遵循 canTalk 权限)', () => {
 });
 
 describe('timeout', () => {
+  it('host ask starts its timeout only after the card is confirmed delivered', async () => {
+    let confirmDelivery!: (value: { messageId: string }) => void;
+    const d = mockDispatcher({
+      send: () => new Promise<{ messageId: string }>((resolve) => {
+        confirmDelivery = resolve;
+      }),
+    });
+    setCardDispatcher(d);
+
+    const p = registerHostAsk(makeInput({
+      originKind: 'host_cross_principal_classification',
+      requestId: 'classification-1',
+      timeoutMs: 1_000,
+    }));
+    await Promise.resolve();
+    expect(d.sendCalls).toHaveLength(1);
+    expect(d.sendCalls[0]?.originKind).toBe('host_cross_principal_classification');
+
+    vi.advanceTimersByTime(60_000);
+    expect(_pendingCount()).toBe(1);
+
+    confirmDelivery({ messageId: 'om_delivered' });
+    await Promise.resolve();
+    await Promise.resolve();
+    vi.advanceTimersByTime(999);
+    expect(_pendingCount()).toBe(1);
+    vi.advanceTimersByTime(1);
+
+    await expect(p).resolves.toMatchObject({ kind: 'timedOut', timedOut: true });
+  });
+
   it('settles with kind:timedOut after deadlineMs elapses', async () => {
     const d = mockDispatcher();
     setCardDispatcher(d);
@@ -540,6 +687,135 @@ describe('toggleAsk + submitAsk', () => {
     expect(_pendingCount()).toBe(1);
   });
 
+  it('submitAsk 全多选 + 全空 + 无 confirmEmpty → needs_empty_confirm（不 settle）', async () => {
+    _resetForTest();
+    setCanTalkChecker((_app, _chat, openId) => DEFAULT_TALKERS.has(openId));
+    setCardDispatcher({ send: async () => ({ messageId: 'm1' }) });
+    registerAsk({
+      larkAppId: 'a', chatId: 'c', rootMessageId: null, sessionId: 's',
+      questions: [{ prompt: 'pick', options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }], multiSelect: true }],
+      timeoutMs: 60_000,
+    });
+    const askId = _allAskIds()[0]!;
+    const nonce = _getPending(askId)!.nonce;
+    // 一个都没勾直接 submit：全多选 → 空是合法答案，但先要二次确认
+    expect(submitAsk({ askId, nonce, by: 'ou_u' })).toBe('needs_empty_confirm');
+    expect(_getPending(askId)?.settled).toBe(false); // 不 settle
+  });
+
+  it('submitAsk 全多选 + 全空 + confirmEmpty:true → accepted（settle 空答案）', async () => {
+    _resetForTest();
+    setCanTalkChecker((_app, _chat, openId) => DEFAULT_TALKERS.has(openId));
+    setCardDispatcher({ send: async () => ({ messageId: 'm1' }) });
+    const p = registerAsk({
+      larkAppId: 'a', chatId: 'c', rootMessageId: null, sessionId: 's',
+      questions: [{ prompt: 'pick', options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }], multiSelect: true }],
+      timeoutMs: 60_000,
+    });
+    const askId = _allAskIds()[0]!;
+    const nonce = _getPending(askId)!.nonce;
+    expect(submitAsk({ askId, nonce, by: 'ou_u', confirmEmpty: true })).toBe('accepted');
+    const r = await p;
+    if (r.kind === 'answered') expect(r.answers).toEqual([[]]); // 空答案
+  });
+
+  it('submitAsk 混合 [单选,多选] 全空 → stale（不进 needs_empty_confirm）', async () => {
+    _resetForTest();
+    setCanTalkChecker((_app, _chat, openId) => DEFAULT_TALKERS.has(openId));
+    setCardDispatcher({ send: async () => ({ messageId: 'm1' }) });
+    registerAsk({
+      larkAppId: 'a', chatId: 'c', rootMessageId: null, sessionId: 's',
+      questions: [
+        { prompt: 'q1', options: [{ key: 'y', label: 'Y' }, { key: 'n', label: 'N' }], multiSelect: false },
+        { prompt: 'q2', options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }], multiSelect: true },
+      ],
+      timeoutMs: 60_000,
+    });
+    const askId = _allAskIds()[0]!;
+    const nonce = _getPending(askId)!.nonce;
+    // 有单选未选 → 空非有效答案，单选约束先判 stale，绝不 arm（否则二次确认死路）
+    expect(submitAsk({ askId, nonce, by: 'ou_u' })).toBe('stale');
+    // confirmEmpty:true 也一样 stale（单选约束不因确认而放宽）
+    expect(submitAsk({ askId, nonce, by: 'ou_u', confirmEmpty: true })).toBe('stale');
+    expect(_getPending(askId)?.settled).toBe(false);
+  });
+
+  it('submitAsk 全多选全空：坏 nonce / 未授权 优先于 needs_empty_confirm', async () => {
+    _resetForTest();
+    setCanTalkChecker((_app, _chat, openId) => DEFAULT_TALKERS.has(openId));
+    setCardDispatcher({ send: async () => ({ messageId: 'm1' }) });
+    registerAsk({
+      larkAppId: 'a', chatId: 'c', rootMessageId: null, sessionId: 's',
+      questions: [{ prompt: 'pick', options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }], multiSelect: true }],
+      timeoutMs: 60_000,
+    });
+    const askId = _allAskIds()[0]!;
+    const nonce = _getPending(askId)!.nonce;
+    // 坏 nonce → stale（不 arm）
+    expect(submitAsk({ askId, nonce: 'wrong', by: 'ou_u' })).toBe('stale');
+    // 未授权 → unauthorized（不 arm）
+    expect(submitAsk({ askId, nonce, by: 'ou_other' })).toBe('unauthorized');
+    expect(_getPending(askId)?.settled).toBe(false);
+  });
+
+  it('submitAsk 拒绝超出真实问题数的 selections（额外槽不绕过确认、不进结果）', async () => {
+    _resetForTest();
+    setCanTalkChecker((_app, _chat, openId) => DEFAULT_TALKERS.has(openId));
+    setCardDispatcher({ send: async () => ({ messageId: 'm1' }) });
+    const p = registerAsk({
+      larkAppId: 'a', chatId: 'c', rootMessageId: null, sessionId: 's',
+      questions: [{ prompt: 'pick', options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }], multiSelect: true }],
+      timeoutMs: 60_000,
+    });
+    const askId = _allAskIds()[0]!;
+    const nonce = _getPending(askId)!.nonce;
+    // 单问 ask 却传 2 槽（q0 空 + 伪造 q1 非空）：额外槽不得让 needs_empty_confirm 被绕过，
+    // 也不得混进结果。规范化后长度 > questions.length → 直接 stale。
+    expect(submitAsk({ askId, nonce, by: 'ou_u', selections: [[], ['bogus']] })).toBe('stale');
+    expect(_getPending(askId)?.settled).toBe(false);
+    // 真正的全空提交仍走二次确认（证明上面的 stale 来自「超长」而非误伤空提交）
+    expect(submitAsk({ askId, nonce, by: 'ou_u', selections: [[]] })).toBe('needs_empty_confirm');
+    expect(_getPending(askId)?.settled).toBe(false);
+    // confirmEmpty 落地空答案，结果恰好 1 槽、无越界内容
+    expect(submitAsk({ askId, nonce, by: 'ou_u', selections: [[]], confirmEmpty: true })).toBe('accepted');
+    const r = await p;
+    if (r.kind === 'answered') expect(r.answers).toEqual([[]]);
+  });
+
+  it('submitAsk 缺失尾部 selections 按空集补齐（兼容旧 form 只回前 N 问）', async () => {
+    _resetForTest();
+    setCanTalkChecker((_app, _chat, openId) => DEFAULT_TALKERS.has(openId));
+    setCardDispatcher({ send: async () => ({ messageId: 'm1' }) });
+    const p = registerAsk({
+      larkAppId: 'a', chatId: 'c', rootMessageId: null, sessionId: 's',
+      questions: [
+        { prompt: 'q1', options: [{ key: 'y', label: 'Y' }, { key: 'n', label: 'N' }], multiSelect: false },
+        { prompt: 'q2', options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }], multiSelect: true },
+      ],
+      timeoutMs: 60_000,
+    });
+    const askId = _allAskIds()[0]!;
+    const nonce = _getPending(askId)!.nonce;
+    // 只传 q0（单选选 y），省略尾部多选 q1 → 规范化补 [] → 合法 settle 为 [['y'],[]]
+    expect(submitAsk({ askId, nonce, by: 'ou_u', selections: [['y']] })).toBe('accepted');
+    const r = await p;
+    if (r.kind === 'answered') expect(r.answers).toEqual([['y'], []]);
+  });
+
+  it('submitAskFromDesktop 同样拒绝超长 selections', async () => {
+    _resetForTest();
+    setCanTalkChecker((_app, _chat, openId) => DEFAULT_TALKERS.has(openId));
+    setCardDispatcher({ send: async () => ({ messageId: 'm1' }) });
+    registerAsk({
+      larkAppId: 'a', chatId: 'c', rootMessageId: null, sessionId: 's',
+      questions: [{ prompt: 'pick', options: [{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }], multiSelect: true }],
+      timeoutMs: 60_000,
+    });
+    const askId = _allAskIds()[0]!;
+    expect(submitAskFromDesktop({ askId, selections: [[], ['bogus']], by: 'ou_desk' })).toBe('stale');
+    expect(_getPending(askId)?.settled).toBe(false);
+  });
+
   it('_allAskIds 返回所有未 settle 及已 settle(retention 内)的 askId', async () => {
     _resetForTest();
     setCanTalkChecker((_app, _chat, openId) => DEFAULT_TALKERS.has(openId));
@@ -570,6 +846,118 @@ describe('自定义回复 findPendingAskByAnchor + submitCustomReply', () => {
     await Promise.resolve();
     const found = findPendingAskByAnchor({ larkAppId: 'cli_app', chatId: 'oc_chat', anchor: 'oc_chat' });
     expect(found?.askId).toBe(d.sendCalls[0]!.askId);
+  });
+
+  it('群级 ask 不作为同群话题文字的候选，话题与群级候选各自隔离', async () => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    registerAsk(makeInput({ rootMessageId: null, sessionId: 'chat-session' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    const groupId = d.sendCalls[0]!.askId;
+    const topic = { larkAppId: 'cli_app', chatId: 'oc_chat', anchor: 'om_root' };
+    expect(findPendingAskByAnchor(topic)).toBeUndefined();
+    expect(listPendingAsksByAnchor(topic)).toEqual([]);
+    expect(listPendingAsksByAnchor({ ...topic, anchor: 'oc_chat', messageRootId: 'om_root' })).toEqual([]);
+    expect(listPendingAsksByAnchor({ ...topic, anchor: 'oc_chat', messageRootId: null }).map(ask => ask.askId)).toEqual([groupId]);
+
+    registerAsk(makeInput());
+    await Promise.resolve();
+    await Promise.resolve();
+    const topicId = d.sendCalls[1]!.askId;
+    expect(findPendingAskByAnchor(topic)?.askId).toBe(topicId);
+    expect(listPendingAsksByAnchor(topic).map(ask => ask.askId)).toEqual([topicId]);
+    expect(listPendingAsksByAnchor({ ...topic, anchor: 'oc_chat' }).map(ask => ask.askId)).toEqual([groupId]);
+    expect(listPendingAsksByAnchor({ ...topic, anchor: 'om_other' })).toEqual([]);
+    expect(listPendingAsksByAnchor({ ...topic, chatId: 'oc_other' })).toEqual([]);
+
+    registerAsk(makeInput({ rootMessageId: null, cardRootMessageId: 'om_chat_topic', sessionId: 'chat-topic-session' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    const chatTopicId = d.sendCalls[2]!.askId;
+    expect(listPendingAsksByAnchor({ larkAppId: 'cli_app', chatId: 'oc_chat', anchor: 'oc_chat', messageRootId: 'om_chat_topic' }).map(ask => ask.askId))
+      .toEqual([chatTopicId]);
+    expect(listPendingAsksByAnchor({ larkAppId: 'cli_app', chatId: 'oc_chat', anchor: 'oc_chat', messageRootId: null }).map(ask => ask.askId))
+      .toEqual([groupId]);
+    expect(listPendingAsksByAnchor({ larkAppId: 'cli_app', chatId: 'oc_chat', anchor: 'oc_chat', messageRootId: 'om_root' }).map(ask => ask.askId))
+      .toEqual([topicId]);
+  });
+
+  it.each(['host_cross_principal_classification', 'host_cross_principal_wait', 'host_cross_principal_owner'] as const)
+  ('rootless %s 仅保留折叠会话的群内选择词答复，独立 thread 未引用不命中且精确 Ask 优先', async originKind => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    void registerHostAsk(makeInput({ rootMessageId: null, originKind, requestId: originKind }));
+    await vi.waitFor(() => expect(d.sendCalls).toHaveLength(1));
+    const hostId = d.sendCalls[0]!.askId;
+    const foldedRoute = { larkAppId: 'cli_app', chatId: 'oc_chat', anchor: 'oc_chat', messageRootId: 'om_native_choice' };
+    expect(listPendingAsksByAnchor(foldedRoute)).toEqual([]);
+    expect(listPendingHostChoicesByAnchor({ ...foldedRoute, by: 'ou_owner' }).map(ask => ask.askId)).toEqual([hostId]);
+    expect(listPendingHostChoicesByAnchor({ ...foldedRoute, by: 'ou_owner', sessionId: 'sess-other' })).toEqual([]);
+    const independentRoute = { larkAppId: 'cli_app', chatId: 'oc_chat',
+      anchor: 'om_native_choice', messageRootId: 'om_native_choice' };
+    expect(listPendingHostChoicesByAnchor({ ...independentRoute, by: 'ou_owner' })).toEqual([]);
+    expect(findPendingAskByAnchor({ larkAppId: 'cli_app', chatId: 'oc_other',
+      anchor: 'om_native_choice', messageRootId: 'om_native_choice' })).toBeUndefined();
+
+    // A normal exact-topic Ask wins over the rootless host-choice fallback.
+    void registerAsk(makeInput({ rootMessageId: 'om_native_choice', sessionId: 'sess-exact-choice' }));
+    await vi.waitFor(() => expect(d.sendCalls).toHaveLength(2));
+    const exactId = d.sendCalls[1]!.askId;
+    expect(listPendingAsksByAnchor(foldedRoute).map(ask => ask.askId)).toEqual([exactId]);
+    // Explicitly quoting the host card still identifies it from an independent thread.
+    expect(findPendingLegacyAskByCard({ larkAppId: 'cli_app', chatId: 'oc_chat',
+      anchor: 'om_native_choice', cardMessageId: `om_card_${hostId}` })?.askId).toBe(hostId);
+  });
+
+  it('交叉身份选择卡一旦带冻结话题根，就不使用 rootless 群内回退', async () => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    void registerHostAsk(makeInput({ rootMessageId: null, cardRootMessageId: 'om_frozen_choice',
+      originKind: 'host_cross_principal_wait', requestId: 'wait-frozen-choice' }));
+    await vi.waitFor(() => expect(d.sendCalls).toHaveLength(1));
+    const askId = d.sendCalls[0]!.askId;
+    expect(findPendingAskByAnchor({ larkAppId: 'cli_app', chatId: 'oc_chat',
+      anchor: 'oc_chat', messageRootId: 'om_frozen_choice' })?.askId).toBe(askId);
+    expect(findPendingAskByAnchor({ larkAppId: 'cli_app', chatId: 'oc_chat',
+      anchor: 'oc_chat', messageRootId: 'om_other_choice' })).toBeUndefined();
+  });
+
+  it('在群外层 ask 卡片上直接开话题回复（messageRootId === cardMessageId）可精确命中对应外层 ask，且不波及无关话题', async () => {
+    let seq = 0;
+    const d = mockDispatcher();
+    const ids: string[] = [];
+    setCardDispatcher({
+      async send(ask) {
+        d.sendCalls.push(ask);
+        const messageId = `om_outer_card_${++seq}`;
+        ids.push(messageId);
+        return { messageId };
+      },
+      onSettle: d.onSettle,
+    });
+    registerAsk(makeInput({ rootMessageId: null, sessionId: 'chat-s1' }));
+    registerAsk(makeInput({ rootMessageId: null, sessionId: 'chat-s2' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    const ask1 = d.sendCalls[0]!.askId;
+    const ask2 = d.sendCalls[1]!.askId;
+    const route = { larkAppId: 'cli_app', chatId: 'oc_chat', anchor: 'oc_chat' };
+
+    expect(listPendingAsksByAnchor({ ...route, messageRootId: ids[0] }).map(a => a.askId)).toEqual([ask1]);
+    expect(listPendingAsksByAnchor({ ...route, messageRootId: ids[1] }).map(a => a.askId)).toEqual([ask2]);
+    expect(listPendingAsksByAnchor({ ...route, messageRootId: 'om_unrelated_thread' })).toEqual([]);
+  });
+
+  it('registerAsk 归一化空字符串或 chatId 形态的 cardRootMessageId，避免快照与持久化漂移', async () => {
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    registerAsk(makeInput({ rootMessageId: 'om_root', cardRootMessageId: '' }));
+    registerAsk(makeInput({ rootMessageId: null, cardRootMessageId: 'oc_chat', sessionId: 'chat-norm' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(d.sendCalls[0]!.cardRootMessageId).toBeUndefined();
+    expect(d.sendCalls[1]!.cardRootMessageId).toBeUndefined();
   });
 
   it('findPendingAskByAnchor: anchor 不匹配 → undefined', async () => {
@@ -677,5 +1065,107 @@ describe('自定义回复 findPendingAskByAnchor + submitCustomReply', () => {
     tryResolveAsk({ askId, nonce, selected: 'yes', by: 'ou_owner' });
     await p;
     expect(submitCustomReply({ askId, by: 'ou_owner', text: 'late' })).toBe('already_settled');
+  });
+});
+
+describe('submitCustomReply actor context — bot / union 身份透传给 checker', () => {
+  // 回归 PR #685 复审的同型残留：ask-broker 的 canTalkChecker 被卡片点击和文字作答
+  // 共用，但只拿 open_id/chatType，拿不到 bot/union 身份。文字作答路径（daemon 有完整
+  // 消息事件）必须透传 actor，让 checker 与 dispatcher 外层闸 / quota 复查同源：
+  //   - bot 发送方 → evaluateBotTalk（覆盖团队拉群没带 union_id 的场景）
+  //   - 平台 teamMember 真人 → evaluateTalk 的 memberUnionId 腿
+  // 否则跨部署 team bot / teamMember 真人的文字作答会被 checker 拒。
+
+  it('submitCustomReply 把 actor 原样透传给 checker（卡片点击路径不传，退化为纯 openId）', async () => {
+    const seen: Array<{ openId: string; actor: unknown }> = [];
+    // 模拟真实 daemon checker 的分派：actor.botSender → 只认 union 团队 bot；
+    // 否则认 memberUnionId 团队成员真人。裸 openId（无 actor）→ 谁都不放行。
+    setCanTalkChecker((_app, _chat, openId, _chatType, actor) => {
+      seen.push({ openId, actor });
+      if (actor?.botSender) return actor.senderUnionId === 'on_teambot';
+      return actor?.memberUnionId === 'on_teammember';
+    });
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    registerAsk(makeInput());
+    await Promise.resolve();
+    await Promise.resolve();
+    const { askId } = d.sendCalls[0]!;
+
+    submitCustomReply({
+      askId, by: 'ou_bot', text: 'x',
+      actor: { botSender: true, senderUnionId: 'on_teambot', memberUnionId: undefined },
+    });
+    expect(seen.at(-1)).toEqual({
+      openId: 'ou_bot',
+      actor: { botSender: true, senderUnionId: 'on_teambot', memberUnionId: undefined },
+    });
+  });
+
+  it('对照①：团队拉群里无 union 的 bot（botSender=true, 无 union）→ 由 checker 的 bot 腿放行', async () => {
+    // 模拟 evaluateBotTalk：botSender 且落在团队拉群（这里用 chatId 判定）→ 放行，不看 union。
+    setCanTalkChecker((_app, chatId, _openId, _chatType, actor) =>
+      actor?.botSender ? chatId === 'oc_chat' : actor?.memberUnionId === 'on_teammember');
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    const p = registerAsk(makeInput());
+    await Promise.resolve();
+    await Promise.resolve();
+    const { askId } = d.sendCalls[0]!;
+    expect(submitCustomReply({
+      askId, by: 'ou_bot_no_union', text: '拉群里打字答',
+      actor: { botSender: true, senderUnionId: undefined, memberUnionId: undefined },
+    })).toBe('accepted');
+    const r = await p;
+    expect(r.kind).toBe('answered');
+  });
+
+  it('对照②：跨部署 union team bot（botSender=true, 带 union）→ 放行', async () => {
+    setCanTalkChecker((_app, _chat, _openId, _chatType, actor) =>
+      actor?.botSender ? actor.senderUnionId === 'on_teambot' : false);
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    const p = registerAsk(makeInput());
+    await Promise.resolve();
+    await Promise.resolve();
+    const { askId } = d.sendCalls[0]!;
+    expect(submitCustomReply({
+      askId, by: 'ou_teambot', text: 'union bot 答',
+      actor: { botSender: true, senderUnionId: 'on_teambot', memberUnionId: undefined },
+    })).toBe('accepted');
+    await p;
+  });
+
+  it('对照③：平台 teamMember 真人（botSender=false, 带 memberUnionId）→ 放行（不能被当 bot）', async () => {
+    // 关键：真人走 memberUnionId 腿，不是 senderUnionId（bot 腿）。checker 若丢掉
+    // memberUnionId 就会误拒 teamMember 真人的文字作答。
+    setCanTalkChecker((_app, _chat, _openId, _chatType, actor) =>
+      actor?.botSender ? false : actor?.memberUnionId === 'on_teammember');
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    const p = registerAsk(makeInput());
+    await Promise.resolve();
+    await Promise.resolve();
+    const { askId } = d.sendCalls[0]!;
+    expect(submitCustomReply({
+      askId, by: 'ou_member', text: 'teamMember 真人答',
+      actor: { botSender: false, senderUnionId: undefined, memberUnionId: 'on_teammember' },
+    })).toBe('accepted');
+    await p;
+  });
+
+  it('对照④（负向）：普通未授权人（无 union / 非成员）→ 仍拒', async () => {
+    setCanTalkChecker((_app, _chat, _openId, _chatType, actor) =>
+      actor?.botSender ? actor.senderUnionId === 'on_teambot' : actor?.memberUnionId === 'on_teammember');
+    const d = mockDispatcher();
+    setCardDispatcher(d);
+    registerAsk(makeInput());
+    await Promise.resolve();
+    await Promise.resolve();
+    const { askId } = d.sendCalls[0]!;
+    expect(submitCustomReply({
+      askId, by: 'ou_stranger', text: '未授权乱答',
+      actor: { botSender: false, senderUnionId: undefined, memberUnionId: undefined },
+    })).toBe('unauthorized');
   });
 });

@@ -31,6 +31,8 @@ const GROUPS: Group[] = [
 ];
 
 const ALL = GROUPS.flatMap(g => g.options);
+/** 主题可选值（⌘K 面板的「主题：xxx」条目复用同一份，不另抄列表）。 */
+export const THEME_OPTIONS: ReadonlyArray<Pick<Opt, 'value' | 'labelKey'>> = ALL;
 let open = false;
 let closeTimer: number | null = null;
 let hideTimer: number | null = null;
@@ -107,12 +109,26 @@ export function initThemeMenu(): void {
     if (closeTimer != null) return;
     closeTimer = window.setTimeout(() => setOpen(false), CLOSE_DELAY_MS);
   };
+  const openFromHover = (event: PointerEvent) => {
+    if (event.pointerType === 'touch') return;
+    openMenu();
+  };
+  const closeFromHover = (event: PointerEvent) => {
+    if (event.pointerType === 'touch') return;
+    scheduleClose();
+  };
 
-  root.addEventListener('pointerenter', openMenu);
-  root.addEventListener('pointerleave', scheduleClose);
-  pop.addEventListener('pointerenter', openMenu);
-  pop.addEventListener('pointerleave', scheduleClose);
-  btn.addEventListener('focus', openMenu);
+  root.addEventListener('pointerenter', openFromHover);
+  root.addEventListener('pointerleave', closeFromHover);
+  pop.addEventListener('pointerenter', openFromHover);
+  pop.addEventListener('pointerleave', closeFromHover);
+  btn.addEventListener('click', event => {
+    event.stopPropagation();
+    setOpen(!open);
+  });
+  btn.addEventListener('focus', () => {
+    if (btn.matches(':focus-visible')) openMenu();
+  });
   root.addEventListener('focusout', e => {
     const next = e.relatedTarget;
     if (!(next instanceof Node) || !root.contains(next)) scheduleClose();
@@ -127,7 +143,7 @@ export function initThemeMenu(): void {
     if (open && !root.contains(e.target as Node)) setOpen(false);
   });
   document.addEventListener('pointermove', e => {
-    if (!open) return;
+    if (!open || e.pointerType === 'touch') return;
     const target = e.target;
     if (target instanceof Node && root.contains(target)) return;
     scheduleClose();

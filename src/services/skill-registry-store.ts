@@ -1,17 +1,27 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { execFile, execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { withManagedDirectories, withManagedDirectoriesAsync } from './managed-directory-retention.js';
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmod as chmodAsync, copyFile as copyFileAsync, mkdir as mkdirAsync, readdir as readdirAsync, realpath as realpathAsync, rm as rmAsync, stat as statAsync } from 'node:fs/promises';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLock, withFileLockSync } from '../utils/file-lock.js';
-import { loadSkillPackage } from '../core/skills/package.js';
+import { logger } from '../utils/logger.js';
+import { readDurableProcessIdentity } from '../utils/process-identity.js';
+import { githubGitAuthEnv } from '../core/github-auth.js';
+import { isPathWithin, isValidSkillName, loadSkillPackage } from '../core/skills/package.js';
 import { skillRegistryPath, skillSourcesDir, skillStoreDir } from '../core/skills/registry-paths.js';
 import type { SkillPackage, SkillSource } from '../core/skills/types.js';
-import { assertAllowedGitProtocol, assertNoGitUrlCredentials, assertSafeGitRef, assertSafeGitSkillPath, githubToGitUrl, redactGitUrlCredentials } from '../core/skills/sources.js';
+import { assertAllowedGitProtocol, assertNoGitUrlCredentials, assertSafeGitRef, assertSafeGitSkillPath, formatAgentbuddyIdentifier, githubToGitUrl, redactGitUrlCredentials } from '../core/skills/sources.js';
 import type { AgentbuddySource } from '../core/skills/sources.js';
 
 const DEFAULT_GIT_TIMEOUT_MS = 60_000;
+const STORE_TRASH_PREFIX = '.trash-';
+const LOCAL_COPY_STAGING_PREFIX = '.copy-staging-';
+const LOCAL_COPY_BACKUP_PREFIX = '.copy-backup-';
+const LOCAL_COPY_JOURNAL_PREFIX = '.copy-transaction-';
+const LOCAL_COPY_STAGING_OWNER_FILE = 'owner.json';
 const execFileAsync = promisify(execFile);
 const gitSourceLocks = new Map<string, Promise<void>>();
 
@@ -30,6 +40,9 @@ export interface SkillSourceDiscovery {
   /** True when the source resolves its own skill set (agentbuddy) — the dashboard
    *  installs it directly, skipping the discover-then-select step. */
   directInstall?: boolean;
+  /** True when discovery fell back to a full-depth recursive scan. The UI
+   *  surfaces this so the deeper (slower) scan is visible rather than silent. */
+  deepScanned?: boolean;
 }
 
 export interface SkillInstallSelection {
@@ -38,51 +51,139 @@ export interface SkillInstallSelection {
   fullDepth?: boolean;
 }
 
+export interface SkillInstallAuditSummary {
+  name: string;
+  sourceType: SkillSource['type'];
+  commit?: string;
+  version?: string;
+  files: number;
+  directories: number;
+  symlinks: number;
+  bytes: number;
+  executables: string[];
+  executablesTruncated: boolean;
+  runtimes: string[];
+}
+
 export interface SkillRegistryFile {
   schemaVersion: 1;
   skills: Record<string, SkillPackage>;
 }
 
+function emptySkillRegistryMap(): Record<string, SkillPackage> {
+  return Object.create(null) as Record<string, SkillPackage>;
+}
+
 export function readSkillRegistry(): SkillRegistryFile {
   const file = skillRegistryPath();
-  if (!existsSync(file)) return { schemaVersion: 1, skills: {} };
+  if (!existsSync(file)) return { schemaVersion: 1, skills: emptySkillRegistryMap() };
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf-8'));
+    const skills = emptySkillRegistryMap();
+    if (parsed?.skills && typeof parsed.skills === 'object' && !Array.isArray(parsed.skills)) {
+      for (const [name, skill] of Object.entries(parsed.skills)) {
+        skills[name] = skill as SkillPackage;
+      }
+    }
     return {
       schemaVersion: 1,
-      skills: parsed?.skills && typeof parsed.skills === 'object' ? parsed.skills : {},
+      skills,
     };
   } catch {
-    return { schemaVersion: 1, skills: {} };
+    return { schemaVersion: 1, skills: emptySkillRegistryMap() };
   }
 }
 
 function writeSkillRegistry(registry: SkillRegistryFile): void {
   mkdirSync(dirname(skillRegistryPath()), { recursive: true });
-  atomicWriteFileSync(skillRegistryPath(), JSON.stringify(registry, null, 2) + '\n', { mode: 0o600 });
+  withManagedDirectories(registry, () => {
+    atomicWriteFileSync(skillRegistryPath(), JSON.stringify(registry, null, 2) + '\n', { mode: 0o600 });
+  });
+}
+
+function shebangRuntime(path: string): string | undefined {
+  const buffer = Buffer.alloc(256);
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, 'r');
+    const length = readSync(fd, buffer, 0, buffer.length, 0);
+    const line = buffer.subarray(0, length).toString('utf8').split(/\r?\n/, 1)[0];
+    const match = /^#!\s*(\S+)(?:\s+(\S+))?/.exec(line);
+    if (!match) return undefined;
+    const command = basename(match[1]);
+    return command === 'env' && match[2] ? basename(match[2]) : command;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Static, non-executing install audit. Paths are relative to the Skill root;
+ * source URLs and absolute host paths are deliberately excluded from logs. */
+export function buildSkillInstallAuditSummary(pkg: SkillPackage): SkillInstallAuditSummary {
+  let files = 0;
+  let directories = 0;
+  let symlinks = 0;
+  let bytes = 0;
+  const executablePaths: string[] = [];
+  const runtimes = new Set<string>();
+  const pending = [''];
+  while (pending.length > 0) {
+    const relDir = pending.pop()!;
+    const absDir = relDir ? join(pkg.rootDir, relDir) : pkg.rootDir;
+    for (const entry of readdirSync(absDir, { withFileTypes: true })) {
+      const rel = (relDir ? join(relDir, entry.name) : entry.name).replace(/\\/g, '/');
+      const abs = join(pkg.rootDir, rel);
+      if (entry.isSymbolicLink()) {
+        symlinks++;
+        continue;
+      }
+      if (entry.isDirectory()) {
+        directories++;
+        pending.push(rel);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      files++;
+      const stat = lstatSync(abs);
+      bytes += stat.size;
+      if ((stat.mode & 0o111) !== 0) {
+        executablePaths.push(rel);
+        runtimes.add(shebangRuntime(abs) ?? 'native');
+      }
+    }
+  }
+  executablePaths.sort();
+  const commit = pkg.source.type === 'git' || pkg.source.type === 'github' ? pkg.source.commit : undefined;
+  return {
+    name: pkg.name,
+    sourceType: pkg.source.type,
+    ...(commit ? { commit } : {}),
+    ...(pkg.version ? { version: pkg.version } : {}),
+    files,
+    directories,
+    symlinks,
+    bytes,
+    executables: executablePaths.slice(0, 32),
+    executablesTruncated: executablePaths.length > 32,
+    runtimes: [...runtimes].sort(),
+  };
 }
 
 export function installLocalSkill(dir: string, opts: { link: boolean }): SkillPackage {
-  const sourceDir = resolve(dir);
-  const provisional = loadSkillPackage(sourceDir, {
-    source: opts.link ? { type: 'local-link', path: sourceDir } : { type: 'local-copy', originalPath: sourceDir },
+  if (!opts.link) return installLocalSkillCopies([dir])[0]!;
+  return withManagedDirectories(resolve(dir), () => {
+    const sourceDir = resolve(dir);
+    const pkg = loadSkillPackage(sourceDir, { source: { type: 'local-link', path: sourceDir } });
+    return withSkillRegistryLockSync(() => {
+      const now = new Date().toISOString();
+      const registry = readSkillRegistry();
+      registry.skills[pkg.name] = { ...pkg, installedAt: now, updatedAt: now };
+      writeSkillRegistry(registry);
+      return registry.skills[pkg.name];
+    });
   });
-  const rootDir = opts.link ? sourceDir : join(skillStoreDir(), provisional.name);
-  if (!opts.link) {
-    assertNoCopyOverlap(sourceDir, rootDir);
-    rmSync(rootDir, { recursive: true, force: true });
-    mkdirSync(dirname(rootDir), { recursive: true });
-    cpSync(sourceDir, rootDir, { recursive: true });
-  }
-  const pkg = loadSkillPackage(rootDir, {
-    source: opts.link ? { type: 'local-link', path: sourceDir } : { type: 'local-copy', originalPath: sourceDir },
-    id: provisional.id,
-  });
-  const now = new Date().toISOString();
-  const registry = readSkillRegistry();
-  registry.skills[pkg.name] = { ...pkg, installedAt: now, updatedAt: now };
-  writeSkillRegistry(registry);
-  return registry.skills[pkg.name];
 }
 
 export function installLocalSkillLinks(dirs: readonly string[]): SkillPackage[] {
@@ -106,15 +207,536 @@ export function installLocalSkillLinks(dirs: readonly string[]): SkillPackage[] 
     }
     byName.set(pkg.name, pkg);
   }
-  const now = new Date().toISOString();
-  const registry = readSkillRegistry();
-  const installed: SkillPackage[] = [];
-  for (const pkg of byName.values()) {
-    registry.skills[pkg.name] = { ...pkg, installedAt: now, updatedAt: now };
-    installed.push(registry.skills[pkg.name]);
+  return withSkillRegistryLockSync(() => {
+    const now = new Date().toISOString();
+    const registry = readSkillRegistry();
+    const installed: SkillPackage[] = [];
+    for (const pkg of byName.values()) {
+      registry.skills[pkg.name] = { ...pkg, installedAt: now, updatedAt: now };
+      installed.push(registry.skills[pkg.name]);
+    }
+    writeSkillRegistry(registry);
+    return installed;
+  });
+}
+
+type LocalSkillCopyOps = {
+  copySync: (sourceDir: string, targetDir: string) => void;
+  copyAsync: (sourceDir: string, targetDir: string) => Promise<void>;
+  renameSync: (from: string, to: string) => void;
+  beforeRegistryWrite: () => void;
+};
+
+const REAL_LOCAL_SKILL_COPY_OPS: LocalSkillCopyOps = {
+  copySync: copyLocalSkillTreeSync,
+  copyAsync: copyLocalSkillTreeAsync,
+  renameSync,
+  beforeRegistryWrite: () => undefined,
+};
+let localSkillCopyTestOps: Partial<LocalSkillCopyOps> | undefined;
+
+/** Test seam for deterministic copy / commit failures without depending on the
+ *  CI user's filesystem privileges. Production always uses the real operations. */
+export function __testOnly_setLocalSkillCopyOps(ops: Partial<LocalSkillCopyOps> | undefined): void {
+  localSkillCopyTestOps = ops;
+}
+
+function currentLocalSkillCopyOps(): LocalSkillCopyOps {
+  return { ...REAL_LOCAL_SKILL_COPY_OPS, ...localSkillCopyTestOps };
+}
+
+interface PreparedLocalSkillCopy {
+  name: string;
+  id: string;
+  /** Canonical directory actually copied (a root symlink is deliberately followed). */
+  sourceDir: string;
+  /** Original spelling retained in source.originalPath so update follows a root link. */
+  originalPath: string;
+  targetDir: string;
+  stagedDir: string;
+}
+
+interface StagedLocalSkillCopy extends PreparedLocalSkillCopy {
+  pkg: SkillPackage;
+}
+
+function localCopyError(sourceDir: string, err: unknown): Error {
+  return new Error(`local_copy_failed:${sourceDir}:${err instanceof Error ? err.message : String(err)}`, { cause: err });
+}
+
+function prepareLocalSkillCopies(uniqueDirs: readonly string[]): { items: PreparedLocalSkillCopy[]; stagingRoot: string } {
+  const storeRoot = skillStoreDir();
+  mkdirSync(storeRoot, { recursive: true });
+  const canonicalStoreRoot = realpathSync(storeRoot);
+  const byName = new Map<string, Omit<PreparedLocalSkillCopy, 'stagedDir'>>();
+  for (const originalPath of uniqueDirs) {
+    try {
+      // loadSkillPackage canonicalizes the root. Copying that directory rather
+      // than the root symlink itself keeps the managed copy independent of the
+      // link target while source.originalPath still tracks future updates.
+      const provisional = loadSkillPackage(originalPath, { source: { type: 'local-copy', originalPath } });
+      const targetDir = join(canonicalStoreRoot, provisional.name);
+      assertNoCopyOverlap(provisional.rootDir, targetDir);
+      byName.set(provisional.name, {
+        name: provisional.name,
+        id: provisional.id,
+        sourceDir: provisional.rootDir,
+        originalPath,
+        targetDir,
+      });
+    } catch (err) {
+      throw localCopyError(originalPath, err);
+    }
   }
+  const stagingRoot = mkdtempSync(join(canonicalStoreRoot, LOCAL_COPY_STAGING_PREFIX));
+  atomicWriteFileSync(join(stagingRoot, LOCAL_COPY_STAGING_OWNER_FILE), JSON.stringify({
+    pid: process.pid,
+    identity: readDurableProcessIdentity(process.pid),
+  }) + '\n', { mode: 0o600 });
+  return {
+    stagingRoot,
+    items: [...byName.values()].map(item => ({ ...item, stagedDir: join(stagingRoot, item.name) })),
+  };
+}
+
+function resolveLocalCopySymlinkSync(rootDir: string, linkPath: string): string {
+  const rel = relative(rootDir, linkPath) || '.';
+  let target: string;
+  try {
+    target = realpathSync(linkPath);
+  } catch (err) {
+    throw new Error(`local_skill_symlink_unresolvable:${rel}`, { cause: err });
+  }
+  if (!isPathWithin(rootDir, target)) throw new Error(`local_skill_symlink_outside_source:${rel}`);
+  return target;
+}
+
+async function resolveLocalCopySymlinkAsync(rootDir: string, linkPath: string): Promise<string> {
+  const rel = relative(rootDir, linkPath) || '.';
+  let target: string;
+  try {
+    target = await realpathAsync(linkPath);
+  } catch (err) {
+    throw new Error(`local_skill_symlink_unresolvable:${rel}`, { cause: err });
+  }
+  if (!isPathWithin(rootDir, target)) throw new Error(`local_skill_symlink_outside_source:${rel}`);
+  return target;
+}
+
+/** Materialize links explicitly instead of relying on cpSync's symlink spelling:
+ *  the published copy must never retain a path back into a versioned source.
+ *  Every link is resolved inside the canonical Skill root, and the active real
+ *  directory stack rejects both direct and multi-directory cycles. */
+function copyLocalSkillTreeSync(rootDir: string, targetRoot: string): void {
+  const active = new Set<string>();
+  const copyDirectory = (sourceDir: string, targetDir: string): void => {
+    const canonicalDir = realpathSync(sourceDir);
+    if (active.has(canonicalDir)) throw new Error(`local_skill_symlink_cycle:${relative(rootDir, canonicalDir) || '.'}`);
+    active.add(canonicalDir);
+    try {
+      const directoryStat = statSync(canonicalDir);
+      mkdirSync(targetDir, { recursive: true });
+      for (const entry of readdirSync(canonicalDir, { withFileTypes: true })) {
+        const entryPath = join(canonicalDir, entry.name);
+        const sourcePath = entry.isSymbolicLink()
+          ? resolveLocalCopySymlinkSync(rootDir, entryPath)
+          : entryPath;
+        const sourceStat = statSync(sourcePath);
+        const targetPath = join(targetDir, entry.name);
+        if (sourceStat.isDirectory()) {
+          copyDirectory(sourcePath, targetPath);
+        } else if (sourceStat.isFile()) {
+          copyFileSync(sourcePath, targetPath);
+          chmodSync(targetPath, sourceStat.mode);
+        } else {
+          throw new Error(`local_skill_unsupported_special_file:${relative(rootDir, entryPath)}`);
+        }
+      }
+      // Apply source directory modes only after children are written, so a
+      // read-only source directory cannot make its staged destination unwritable.
+      chmodSync(targetDir, directoryStat.mode);
+    } finally {
+      active.delete(canonicalDir);
+    }
+  };
+  copyDirectory(rootDir, targetRoot);
+}
+
+async function copyLocalSkillTreeAsync(rootDir: string, targetRoot: string): Promise<void> {
+  const active = new Set<string>();
+  const copyDirectory = async (sourceDir: string, targetDir: string): Promise<void> => {
+    const canonicalDir = await realpathAsync(sourceDir);
+    if (active.has(canonicalDir)) throw new Error(`local_skill_symlink_cycle:${relative(rootDir, canonicalDir) || '.'}`);
+    active.add(canonicalDir);
+    try {
+      const directoryStat = await statAsync(canonicalDir);
+      await mkdirAsync(targetDir, { recursive: true });
+      for (const entry of await readdirAsync(canonicalDir, { withFileTypes: true })) {
+        const entryPath = join(canonicalDir, entry.name);
+        const sourcePath = entry.isSymbolicLink()
+          ? await resolveLocalCopySymlinkAsync(rootDir, entryPath)
+          : entryPath;
+        const sourceStat = await statAsync(sourcePath);
+        const targetPath = join(targetDir, entry.name);
+        if (sourceStat.isDirectory()) {
+          await copyDirectory(sourcePath, targetPath);
+        } else if (sourceStat.isFile()) {
+          await copyFileAsync(sourcePath, targetPath);
+          await chmodAsync(targetPath, sourceStat.mode);
+        } else {
+          throw new Error(`local_skill_unsupported_special_file:${relative(rootDir, entryPath)}`);
+        }
+      }
+      await chmodAsync(targetDir, directoryStat.mode);
+    } finally {
+      active.delete(canonicalDir);
+    }
+  };
+  await copyDirectory(rootDir, targetRoot);
+}
+
+function stageLocalSkillCopiesSync(items: readonly PreparedLocalSkillCopy[], ops: LocalSkillCopyOps): StagedLocalSkillCopy[] {
+  return items.map(item => {
+    try {
+      ops.copySync(item.sourceDir, item.stagedDir);
+      const pkg = loadSkillPackage(item.stagedDir, {
+        source: { type: 'local-copy', originalPath: item.originalPath },
+        id: item.id,
+      });
+      if (pkg.name !== item.name) throw new Error(`local_skill_identity_changed:${item.name}->${pkg.name}`);
+      return { ...item, pkg };
+    } catch (err) {
+      throw localCopyError(item.originalPath, err);
+    }
+  });
+}
+
+async function stageLocalSkillCopiesAsync(items: readonly PreparedLocalSkillCopy[], ops: LocalSkillCopyOps): Promise<StagedLocalSkillCopy[]> {
+  const staged: StagedLocalSkillCopy[] = [];
+  // Deliberately sequential: hundreds of large copies must not saturate the
+  // fs threadpool / disk, while each await still leaves the event loop free.
+  for (const item of items) {
+    try {
+      await ops.copyAsync(item.sourceDir, item.stagedDir);
+      const pkg = loadSkillPackage(item.stagedDir, {
+        source: { type: 'local-copy', originalPath: item.originalPath },
+        id: item.id,
+      });
+      if (pkg.name !== item.name) throw new Error(`local_skill_identity_changed:${item.name}->${pkg.name}`);
+      staged.push({ ...item, pkg });
+    } catch (err) {
+      throw localCopyError(item.originalPath, err);
+    }
+  }
+  return staged;
+}
+
+function lexicalPathExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+interface LocalCopyJournalItem {
+  name: string;
+  stagedDir: string;
+  targetDir: string;
+  backupDir: string;
+  trashDir: string;
+  hadTarget: boolean;
+}
+
+interface LocalCopyJournal {
+  schemaVersion: 1;
+  id: string;
+  stagingRoot: string;
+  items: LocalCopyJournalItem[];
+  installed: SkillPackage[];
+}
+
+function localCopyJournalPath(storeRoot: string, id: string): string {
+  return join(storeRoot, `${LOCAL_COPY_JOURNAL_PREFIX}${id}.json`);
+}
+
+function cleanupLocalCopyTrash(paths: readonly string[]): void {
+  for (const path of paths) {
+    void rmAsync(path, { recursive: true, force: true }).catch(err => {
+      logger.warn(`[skills] Local-copy trash cleanup failed for ${basename(path)}; startup sweep will retry: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+}
+
+function finalizeLocalCopyJournal(journalPath: string, journal: LocalCopyJournal, ops: LocalSkillCopyOps): string[] {
+  const trashDirs: string[] = [];
+  for (const item of journal.items) {
+    if (lexicalPathExists(item.backupDir)) ops.renameSync(item.backupDir, item.trashDir);
+    if (lexicalPathExists(item.trashDir)) trashDirs.push(item.trashDir);
+  }
+  rmSync(journalPath, { force: true });
+  return trashDirs;
+}
+
+function assertLocalCopyJournal(journal: LocalCopyJournal, journalPath: string, storeRoot: string): void {
+  const valid = journal.schemaVersion === 1
+    && /^[a-f0-9]{16}$/.test(journal.id)
+    && localCopyJournalPath(storeRoot, journal.id) === journalPath
+    && dirname(journal.stagingRoot) === storeRoot
+    && basename(journal.stagingRoot).startsWith(LOCAL_COPY_STAGING_PREFIX)
+    && Array.isArray(journal.items)
+    && Array.isArray(journal.installed)
+    && journal.items.length === journal.installed.length;
+  if (!valid) throw new Error(`local_copy_recovery_invalid_journal:${journalPath}`);
+  journal.items.forEach((item, index) => {
+    const validItem = isValidSkillName(item.name)
+      && journal.installed[index]?.name === item.name
+      && item.stagedDir === join(journal.stagingRoot, item.name)
+      && item.targetDir === join(storeRoot, item.name)
+      && item.backupDir === join(storeRoot, `${LOCAL_COPY_BACKUP_PREFIX}${journal.id}-${index}`)
+      && item.trashDir === join(storeRoot, `${STORE_TRASH_PREFIX}${journal.id}-${index}`)
+      && typeof item.hadTarget === 'boolean';
+    if (!validItem) throw new Error(`local_copy_recovery_invalid_journal:${journalPath}`);
+  });
+}
+
+function recoverLocalCopyJournal(journalPath: string, storeRoot: string): void {
+  const journal = JSON.parse(readFileSync(journalPath, 'utf-8')) as LocalCopyJournal;
+  assertLocalCopyJournal(journal, journalPath, storeRoot);
+  const ops = REAL_LOCAL_SKILL_COPY_OPS;
+  // Each rename is idempotent against the filesystem state left by a hard
+  // exit. A staged tree still present means the new generation was not fully
+  // installed; an absent staged tree means it is already at targetDir.
+  for (const item of journal.items) {
+    const stagedExists = lexicalPathExists(item.stagedDir);
+    const targetExists = lexicalPathExists(item.targetDir);
+    const backupExists = lexicalPathExists(item.backupDir);
+    const trashExists = lexicalPathExists(item.trashDir);
+    if (stagedExists) {
+      if (targetExists) {
+        if (trashExists) throw new Error(`local_copy_recovery_conflict:${item.name}`);
+        if (backupExists) {
+          // A failed rollback can leave BOTH the old target and its backup.
+          // The backup preserves the old generation, so this duplicate target
+          // is safe to replace with the staged new generation.
+          rmSync(item.targetDir, { recursive: true, force: true });
+        } else if (item.hadTarget) {
+          // Exit during rollback after the old target was restored but before
+          // the journal was removed: move that old target aside once more.
+          ops.renameSync(item.targetDir, item.backupDir);
+        } else {
+          throw new Error(`local_copy_recovery_conflict:${item.name}`);
+        }
+      }
+      ops.renameSync(item.stagedDir, item.targetDir);
+    } else if (!targetExists) {
+      // Never delete the only old backup or guess at a partial new generation.
+      throw new Error(`local_copy_recovery_missing_new_tree:${item.name}`);
+    }
+  }
+  const registry = readSkillRegistry();
+  for (const pkg of journal.installed) registry.skills[pkg.name] = pkg;
   writeSkillRegistry(registry);
+  const trashDirs = finalizeLocalCopyJournal(journalPath, journal, ops);
+  rmSync(journal.stagingRoot, { recursive: true, force: true });
+  cleanupLocalCopyTrash(trashDirs);
+}
+
+function localCopyStagingOwnerAlive(stagingRoot: string): boolean {
+  let owner: { pid?: unknown; identity?: unknown };
+  try {
+    owner = JSON.parse(readFileSync(join(stagingRoot, LOCAL_COPY_STAGING_OWNER_FILE), 'utf-8'));
+  } catch {
+    return true; // Unknown ownership is never proof that deletion is safe.
+  }
+  if (!Number.isSafeInteger(owner.pid) || (owner.pid as number) <= 1) return true;
+  const pid = owner.pid as number;
+  try { process.kill(pid, 0); } catch (err: any) {
+    if (err?.code === 'ESRCH') return false;
+    return true;
+  }
+  const identity = readDurableProcessIdentity(pid);
+  return !identity || typeof owner.identity !== 'string' || identity === owner.identity;
+}
+
+function reclaimDeadLocalCopyStagingLocked(storeRoot: string): void {
+  for (const entry of readdirSync(storeRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith(LOCAL_COPY_STAGING_PREFIX)) continue;
+    const stagingRoot = join(storeRoot, entry.name);
+    if (!localCopyStagingOwnerAlive(stagingRoot)) {
+      rmSync(stagingRoot, { recursive: true, force: true });
+    }
+  }
+}
+
+function recoverLocalCopyJournalsLocked(): void {
+  const storeRoot = skillStoreDir();
+  if (!lexicalPathExists(storeRoot)) return;
+  const canonicalStoreRoot = realpathSync(storeRoot);
+  const journals = readdirSync(canonicalStoreRoot)
+    .filter(name => name.startsWith(LOCAL_COPY_JOURNAL_PREFIX) && name.endsWith('.json'))
+    .sort();
+  for (const name of journals) recoverLocalCopyJournal(join(canonicalStoreRoot, name), canonicalStoreRoot);
+  reclaimDeadLocalCopyStagingLocked(canonicalStoreRoot);
+}
+
+function skillRegistryOperationLockTarget(): string {
+  const dir = dirname(skillRegistryPath());
+  mkdirSync(dir, { recursive: true });
+  return join(dir, 'registry-operation');
+}
+
+function withSkillRegistryLockSync<T>(operation: () => T): T {
+  if (skillRegistryAsyncLockDepth > 0) throw new Error('skill_registry_busy');
+  return withFileLockSync(skillRegistryOperationLockTarget(), () => {
+    recoverLocalCopyJournalsLocked();
+    return operation();
+  }, { maxWaitMs: 60_000 });
+}
+
+let skillRegistryAsyncLockDepth = 0;
+
+async function withSkillRegistryLockAsync<T>(operation: () => Promise<T>): Promise<T> {
+  skillRegistryAsyncLockDepth++;
+  try {
+    return await withFileLock(skillRegistryOperationLockTarget(), async () => {
+      recoverLocalCopyJournalsLocked();
+      return operation();
+    }, { maxWaitMs: 60_000 });
+  } finally {
+    skillRegistryAsyncLockDepth--;
+  }
+}
+
+/** Resolve interrupted local-copy transactions before the startup trash sweep
+ *  or any other registry writer can remove / overwrite their only old backup. */
+export function recoverLocalSkillCopyTransactions(): void {
+  withSkillRegistryLockSync(() => undefined);
+}
+
+class LocalCopyRollbackFailedError extends AggregateError {}
+
+function commitLocalSkillCopies(items: readonly StagedLocalSkillCopy[], ops: LocalSkillCopyOps): SkillPackage[] {
+  if (items.length === 0) return [];
+  const stagingRoot = dirname(items[0]!.stagedDir);
+  const storeRoot = dirname(stagingRoot);
+  const id = randomBytes(8).toString('hex');
+  const journalPath = localCopyJournalPath(storeRoot, id);
+  const now = new Date().toISOString();
+  const installed = items.map(item => ({
+    ...item.pkg,
+    rootDir: item.targetDir,
+    installedAt: now,
+    updatedAt: now,
+  }));
+  const journal: LocalCopyJournal = {
+    schemaVersion: 1,
+    id,
+    stagingRoot,
+    installed,
+    items: items.map((item, index) => ({
+      name: item.name,
+      stagedDir: item.stagedDir,
+      targetDir: item.targetDir,
+      backupDir: join(storeRoot, `${LOCAL_COPY_BACKUP_PREFIX}${id}-${index}`),
+      trashDir: join(storeRoot, `${STORE_TRASH_PREFIX}${id}-${index}`),
+      hadTarget: lexicalPathExists(item.targetDir),
+    })),
+  };
+  // Durable commit intent precedes the first target rename. Recovery merges
+  // only this transaction's packages, preserving unrelated registry entries.
+  atomicWriteFileSync(journalPath, JSON.stringify(journal, null, 2) + '\n', { mode: 0o600 });
+  const backups: LocalCopyJournalItem[] = [];
+  const committed: LocalCopyJournalItem[] = [];
+  try {
+    for (const item of journal.items) {
+      if (!item.hadTarget) continue;
+      ops.renameSync(item.targetDir, item.backupDir);
+      backups.push(item);
+    }
+    for (const item of journal.items) {
+      ops.renameSync(item.stagedDir, item.targetDir);
+      committed.push(item);
+    }
+    const registry = readSkillRegistry();
+    for (const pkg of installed) registry.skills[pkg.name] = pkg;
+    ops.beforeRegistryWrite();
+    writeSkillRegistry(registry);
+  } catch (err) {
+    const rollbackErrors: unknown[] = [];
+    for (const item of [...committed].reverse()) {
+      try { ops.renameSync(item.targetDir, item.stagedDir); } catch (rollbackErr) { rollbackErrors.push(rollbackErr); }
+    }
+    for (const item of [...backups].reverse()) {
+      try { ops.renameSync(item.backupDir, item.targetDir); } catch (rollbackErr) { rollbackErrors.push(rollbackErr); }
+    }
+    if (rollbackErrors.length === 0) {
+      try { rmSync(journalPath, { force: true }); } catch (rollbackErr) { rollbackErrors.push(rollbackErr); }
+    }
+    if (rollbackErrors.length > 0) throw new LocalCopyRollbackFailedError([err, ...rollbackErrors], 'local_copy_rollback_failed');
+    throw err;
+  }
+  let trashDirs: string[];
+  try {
+    trashDirs = finalizeLocalCopyJournal(journalPath, journal, ops);
+  } catch (err) {
+    // Registry and new trees are already committed. The durable journal keeps
+    // the remaining cleanup recoverable; do not roll back a published generation.
+    logger.warn(`[skills] Local-copy journal finalization awaits recovery for ${id}: ${err instanceof Error ? err.message : String(err)}`);
+    return installed;
+  }
+  cleanupLocalCopyTrash(trashDirs);
   return installed;
+}
+
+function cleanupLocalCopyStaging(stagingRoot: string): void {
+  try { rmSync(stagingRoot, { recursive: true, force: true }); } catch (err) {
+    logger.warn(`[skills] Local-copy staging cleanup failed for ${basename(stagingRoot)}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+export function installLocalSkillCopies(dirs: readonly string[]): SkillPackage[] {
+  const uniqueDirs = [...new Set(dirs.map((dir) => resolve(dir)))];
+  return withManagedDirectories(uniqueDirs, () => {
+    if (uniqueDirs.length === 0) return [];
+    const { items, stagingRoot } = prepareLocalSkillCopies(uniqueDirs);
+    const ops = currentLocalSkillCopyOps();
+    let preserveStagingForRecovery = false;
+    try {
+      const staged = stageLocalSkillCopiesSync(items, ops);
+      return withSkillRegistryLockSync(() => commitLocalSkillCopies(staged, ops));
+    } catch (err) {
+      if (err instanceof LocalCopyRollbackFailedError) preserveStagingForRecovery = true;
+      throw err;
+    } finally {
+      if (!preserveStagingForRecovery) cleanupLocalCopyStaging(stagingRoot);
+    }
+  });
+}
+
+export async function installLocalSkillCopiesAsync(dirs: readonly string[]): Promise<SkillPackage[]> {
+  const uniqueDirs = [...new Set(dirs.map((dir) => resolve(dir)))];
+  return withManagedDirectoriesAsync(uniqueDirs, async () => {
+    if (uniqueDirs.length === 0) return [];
+    const { items, stagingRoot } = prepareLocalSkillCopies(uniqueDirs);
+    const ops = currentLocalSkillCopyOps();
+    let preserveStagingForRecovery = false;
+    try {
+      const staged = await stageLocalSkillCopiesAsync(items, ops);
+      return await withSkillRegistryLockAsync(async () => commitLocalSkillCopies(staged, ops));
+    } catch (err) {
+      if (err instanceof LocalCopyRollbackFailedError) preserveStagingForRecovery = true;
+      throw err;
+    } finally {
+      if (!preserveStagingForRecovery) {
+        try { await rmAsync(stagingRoot, { recursive: true, force: true }); } catch (err) {
+          logger.warn(`[skills] Local-copy staging cleanup failed for ${basename(stagingRoot)}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+  });
 }
 
 function sourceId(url: string): string {
@@ -194,33 +816,81 @@ function dedupeAndSortCandidates(candidates: DiscoveredSkillCandidate[]): Discov
   return [...byPath.values()].sort((a, b) => a.path.localeCompare(b.path));
 }
 
-function walkSkillDirs(parentDir: string, dir: string, out: DiscoveredSkillCandidate[], depth: number): void {
+const INCIDENTAL_DISCOVERY_DIRS = new Set([
+  'assets',
+  'example',
+  'examples',
+  'fixtures',
+  'images',
+  'test',
+  'tests',
+]);
+
+function walkSkillDirs(
+  parentDir: string,
+  dir: string,
+  out: DiscoveredSkillCandidate[],
+  depth: number,
+  opts: { skipIncidental?: boolean } = {},
+): void {
   if (depth > 4) return;
   for (const child of listChildDirs(dir)) {
-    const name = child.split('/').pop() ?? '';
+    const name = basename(child);
     if (name === '.git' || name === 'node_modules') continue;
     const candidate = candidateFromDir(parentDir, child);
-    if (candidate) out.push(candidate);
-    walkSkillDirs(parentDir, child, out, depth + 1);
+    if (candidate) {
+      out.push(candidate);
+      // A discovered skill is a package boundary. During automatic fallback,
+      // do not mistake bundled examples or fixtures for sibling skills.
+      if (opts.skipIncidental) continue;
+    } else if (opts.skipIncidental && INCIDENTAL_DISCOVERY_DIRS.has(name.toLowerCase())) {
+      continue;
+    }
+    walkSkillDirs(parentDir, child, out, depth + 1, opts);
   }
 }
 
-export function discoverLocalSkillCandidates(rootDir: string, opts: { fullDepth?: boolean } = {}): SkillSourceDiscovery {
-  const sourceDir = realpathSync(resolve(rootDir));
+export function discoverLocalSkillCandidates(
+  rootDir: string,
+  opts: { fullDepth?: boolean; fallbackToFullDepth?: boolean } = {},
+): SkillSourceDiscovery {
+  const requestedDir = resolve(rootDir);
+  const sourceDir = realpathSync(requestedDir);
   const candidates: DiscoveredSkillCandidate[] = [];
   const rootCandidate = candidateFromDir(sourceDir, sourceDir);
   if (rootCandidate) {
     candidates.push(rootCandidate);
-    if (!opts.fullDepth) return { skills: dedupeAndSortCandidates(candidates) };
+    if (!opts.fullDepth && !opts.fallbackToFullDepth) {
+      return { skills: dedupeAndSortCandidates(candidates) };
+    }
   }
-  for (const relativeRoot of ['skills', '.agents/skills', '.botmux/skills']) {
-    for (const child of listChildDirs(join(sourceDir, relativeRoot))) {
+  // Native CLI libraries are themselves named `skills` (for example
+  // ~/.claude/skills). When callers pass that library root directly, scan its
+  // immediate children instead of looking for a redundant skills/skills layer.
+  // Check both the requested and canonical paths so a symlink named `skills`
+  // still gets the expected behavior after realpath resolution.
+  const scanShallowRoot = (libraryRoot: string): void => {
+    for (const child of listChildDirs(libraryRoot)) {
       const candidate = candidateFromDir(sourceDir, child);
       if (candidate) candidates.push(candidate);
     }
+  };
+  if (basename(requestedDir) === 'skills' || basename(sourceDir) === 'skills') {
+    scanShallowRoot(sourceDir);
   }
-  if (opts.fullDepth) walkSkillDirs(sourceDir, sourceDir, candidates, 0);
-  return { skills: dedupeAndSortCandidates(candidates) };
+  for (const relativeRoot of ['skills', '.agents/skills', '.botmux/skills']) {
+    scanShallowRoot(join(sourceDir, relativeRoot));
+  }
+  const useFallback = !opts.fullDepth && opts.fallbackToFullDepth === true;
+  if (opts.fullDepth) {
+    walkSkillDirs(sourceDir, sourceDir, candidates, 0);
+  } else if (useFallback) {
+    walkSkillDirs(sourceDir, sourceDir, candidates, 0, { skipIncidental: true });
+  }
+  return {
+    skills: dedupeAndSortCandidates(candidates),
+    ...(useFallback ? { deepScanned: true } : {}),
+  };
 }
 
 function selectDiscoveredSkills(
@@ -249,11 +919,15 @@ export function installLocalSkillsFromSource(
   opts: { link: boolean } & SkillInstallSelection,
 ): SkillPackage[] {
   const sourceDir = resolve(rootDir);
-  const discovery = discoverLocalSkillCandidates(sourceDir, { fullDepth: opts.fullDepth });
-  return selectDiscoveredSkills(discovery.skills, opts).map(candidate => {
-    const skillDir = candidate.path === '.' ? sourceDir : join(sourceDir, candidate.path);
-    return installLocalSkill(skillDir, { link: opts.link });
+  const discovery = discoverLocalSkillCandidates(sourceDir, {
+    fullDepth: opts.fullDepth,
+    fallbackToFullDepth: !opts.fullDepth,
   });
+  const selectedDirs = selectDiscoveredSkills(discovery.skills, opts).map(candidate =>
+    candidate.path === '.' ? sourceDir : join(sourceDir, candidate.path));
+  return opts.link
+    ? installLocalSkillLinks(selectedDirs)
+    : installLocalSkillCopies(selectedDirs);
 }
 
 function gitSkillDir(sourceDir: string, path: string): string {
@@ -317,40 +991,209 @@ function formatGitFailure(args: string[], err: any): Error {
 // transport ever reached this layer, git itself refuses anything outside the
 // allowlist. GIT_TERMINAL_PROMPT=0 also keeps a private repo from hanging on an
 // interactive credential prompt instead of failing fast.
-function gitEnv(): NodeJS.ProcessEnv {
+function isGithubHttpsUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'https:' && (url.hostname === 'github.com' || url.hostname === 'www.github.com');
+  } catch {
+    return false;
+  }
+}
+
+function githubSshUrl(raw: string): string | null {
+  if (!isGithubHttpsUrl(raw)) return null;
+  try {
+    const url = new URL(raw);
+    const path = url.pathname.replace(/^\/+/, '');
+    return path ? `git@github.com:${path}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function isGitAuthenticationFailure(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /authentication failed|could not read username|terminal prompts disabled|repository not found|unauthor|\b401\b|\b403\b/i.test(message);
+}
+
+function gitEnv(extraEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return {
     ...process.env,
     GIT_ALLOW_PROTOCOL: 'https:http:ssh:git:file',
     GIT_TERMINAL_PROMPT: '0',
+    ...extraEnv,
   };
 }
 
-function git(args: string[], cwd?: string): string {
+function git(args: string[], cwd?: string, extraEnv?: NodeJS.ProcessEnv): string {
   try {
     return execFileSync('git', args, {
       cwd,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: gitTimeoutMs(),
-      env: gitEnv(),
+      env: gitEnv(extraEnv),
     }).trim();
   } catch (err: any) {
     throw formatGitFailure(args, err);
   }
 }
 
-async function gitAsync(args: string[], cwd?: string): Promise<string> {
+async function gitAsync(args: string[], cwd?: string, extraEnv?: NodeJS.ProcessEnv): Promise<string> {
   try {
     const result = await execFileAsync('git', args, {
       cwd,
       encoding: 'utf-8',
       timeout: gitTimeoutMs(),
-      env: gitEnv(),
+      env: gitEnv(extraEnv),
     });
     return String(result.stdout ?? '').trim();
   } catch (err: any) {
     throw formatGitFailure(args, err);
   }
+}
+
+function gitErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function gitFallbackFailure(
+  httpsError: unknown,
+  anonymousError: unknown | undefined,
+  sshError?: unknown,
+): Error {
+  return new Error([
+    gitErrorMessage(httpsError),
+    ...(anonymousError && anonymousError !== httpsError
+      ? [`anonymous HTTPS retry failed: ${gitErrorMessage(anonymousError)}`]
+      : []),
+    ...(sshError ? [`ssh fallback failed: ${gitErrorMessage(sshError)}`] : []),
+  ].join('; '));
+}
+
+/**
+ * For GitHub HTTPS, try the botmux-resolved token first. If that credential is
+ * stale, retry the same operation without botmux's header so public repos and
+ * system credential helpers still work, then use SSH only after the anonymous
+ * HTTPS attempt also proves to be an authentication failure.
+ */
+function withGithubHttpsFallback<T>(
+  url: string,
+  attemptHttps: (authEnv?: NodeJS.ProcessEnv) => T,
+  attemptSsh: (sshUrl: string) => T,
+): T {
+  const sshUrl = githubSshUrl(url);
+  const authEnv = sshUrl ? githubGitAuthEnv() : {};
+  const hasBotmuxAuth = Object.keys(authEnv).length > 0;
+  try {
+    return attemptHttps(hasBotmuxAuth ? authEnv : undefined);
+  } catch (httpsError) {
+    if (!sshUrl || !isGitAuthenticationFailure(httpsError)) throw httpsError;
+    let anonymousError: unknown = httpsError;
+    if (hasBotmuxAuth) {
+      try {
+        return attemptHttps();
+      } catch (error) {
+        anonymousError = error;
+        if (!isGitAuthenticationFailure(error)) {
+          throw gitFallbackFailure(httpsError, anonymousError);
+        }
+      }
+    }
+    try {
+      return attemptSsh(sshUrl);
+    } catch (sshError) {
+      throw gitFallbackFailure(httpsError, anonymousError, sshError);
+    }
+  }
+}
+
+async function withGithubHttpsFallbackAsync<T>(
+  url: string,
+  attemptHttps: (authEnv?: NodeJS.ProcessEnv) => Promise<T>,
+  attemptSsh: (sshUrl: string) => Promise<T>,
+): Promise<T> {
+  const sshUrl = githubSshUrl(url);
+  const authEnv = sshUrl ? githubGitAuthEnv() : {};
+  const hasBotmuxAuth = Object.keys(authEnv).length > 0;
+  try {
+    return await attemptHttps(hasBotmuxAuth ? authEnv : undefined);
+  } catch (httpsError) {
+    if (!sshUrl || !isGitAuthenticationFailure(httpsError)) throw httpsError;
+    let anonymousError: unknown = httpsError;
+    if (hasBotmuxAuth) {
+      try {
+        return await attemptHttps();
+      } catch (error) {
+        anonymousError = error;
+        if (!isGitAuthenticationFailure(error)) {
+          throw gitFallbackFailure(httpsError, anonymousError);
+        }
+      }
+    }
+    try {
+      return await attemptSsh(sshUrl);
+    } catch (sshError) {
+      throw gitFallbackFailure(httpsError, anonymousError, sshError);
+    }
+  }
+}
+
+function cloneGitSource(url: string, dir: string): void {
+  withGithubHttpsFallback(url, authEnv => {
+    rmSync(dir, { recursive: true, force: true });
+    git(['clone', '--', url, dir], skillSourcesDir(), authEnv);
+  }, sshUrl => {
+    rmSync(dir, { recursive: true, force: true });
+    git(['clone', '--', sshUrl, dir], skillSourcesDir());
+    // The cache identity and registry keep the canonical HTTPS source. Future
+    // updates re-evaluate HTTPS credentials before falling back to SSH again.
+    git(['remote', 'set-url', 'origin', url], dir);
+  });
+}
+
+async function cloneGitSourceAsync(url: string, dir: string): Promise<void> {
+  await withGithubHttpsFallbackAsync(url, async authEnv => {
+    rmSync(dir, { recursive: true, force: true });
+    await gitAsync(['clone', '--', url, dir], skillSourcesDir(), authEnv);
+  }, async sshUrl => {
+    rmSync(dir, { recursive: true, force: true });
+    await gitAsync(['clone', '--', sshUrl, dir], skillSourcesDir());
+    await gitAsync(['remote', 'set-url', 'origin', url], dir);
+  });
+}
+
+function fetchGitSource(url: string, dir: string, args: string[]): string {
+  if (isGithubHttpsUrl(url)) git(['remote', 'set-url', 'origin', url], dir);
+  return withGithubHttpsFallback(
+    url,
+    authEnv => git(args, dir, authEnv),
+    sshUrl => {
+      git(['remote', 'set-url', 'origin', sshUrl], dir);
+      try {
+        return git(args, dir);
+      } finally {
+        git(['remote', 'set-url', 'origin', url], dir);
+      }
+    },
+  );
+}
+
+async function fetchGitSourceAsync(url: string, dir: string, args: string[]): Promise<string> {
+  if (isGithubHttpsUrl(url)) await gitAsync(['remote', 'set-url', 'origin', url], dir);
+  return withGithubHttpsFallbackAsync(
+    url,
+    authEnv => gitAsync(args, dir, authEnv),
+    async sshUrl => {
+      await gitAsync(['remote', 'set-url', 'origin', sshUrl], dir);
+      try {
+        return await gitAsync(args, dir);
+      } finally {
+        await gitAsync(['remote', 'set-url', 'origin', url], dir);
+      }
+    },
+  );
 }
 
 function ensureGitSource(url: string): string {
@@ -359,11 +1202,25 @@ function ensureGitSource(url: string): string {
   const dir = join(skillSourcesDir(), sourceId(url));
   mkdirSync(skillSourcesDir(), { recursive: true });
   if (existsSync(join(dir, '.git'))) {
-    git(['fetch', '--tags', '--prune'], dir);
+    fetchGitSource(url, dir, ['fetch', '--tags', '--prune']);
   } else {
-    git(['clone', '--', url, dir]);
+    // Never inherit the daemon's cwd for clone: a daemon can outlive the
+    // checkout it was launched from, leaving process.cwd() deleted.
+    cloneGitSource(url, dir);
   }
   return dir;
+}
+
+/**
+ * A plain `git checkout <branch>` in the CACHED source clone switches to the
+ * LOCAL branch the first checkout created, and `fetch` never moves it, so every
+ * later update kept installing the branch tip as of the first install. A ref
+ * that names a branch on origin therefore resolves to the freshly fetched
+ * remote-tracking ref; anything else (tag, commit, `origin/<x>`) is used as
+ * given. Checked out detached either way, so no local branch is left to go stale.
+ */
+function remoteBranchRef(ref: string): string {
+  return `refs/remotes/origin/${ref}`;
 }
 
 function checkoutGitSource(url: string, refValue: string | undefined): { sourceDir: string; ref: string; commit: string } {
@@ -371,10 +1228,15 @@ function checkoutGitSource(url: string, refValue: string | undefined): { sourceD
   const sourceDir = ensureGitSource(url);
   const ref = refValue ?? 'HEAD';
   if (ref === 'HEAD') {
-    git(['fetch', 'origin', 'HEAD'], sourceDir);
+    fetchGitSource(url, sourceDir, ['fetch', 'origin', 'HEAD']);
     git(['checkout', 'FETCH_HEAD'], sourceDir);
   } else {
-    git(['checkout', ref], sourceDir);
+    let target = ref;
+    try {
+      git(['rev-parse', '--verify', '--quiet', `${remoteBranchRef(ref)}^{commit}`], sourceDir);
+      target = remoteBranchRef(ref);
+    } catch { /* not a branch on origin: a tag or commit */ }
+    git(['checkout', '--detach', target], sourceDir);
   }
   return { sourceDir, ref, commit: git(['rev-parse', 'HEAD'], sourceDir) };
 }
@@ -385,9 +1247,11 @@ async function ensureGitSourceAsync(url: string): Promise<string> {
   const dir = join(skillSourcesDir(), sourceId(url));
   mkdirSync(skillSourcesDir(), { recursive: true });
   if (existsSync(join(dir, '.git'))) {
-    await gitAsync(['fetch', '--tags', '--prune'], dir);
+    await fetchGitSourceAsync(url, dir, ['fetch', '--tags', '--prune']);
   } else {
-    await gitAsync(['clone', '--', url, dir]);
+    // See the synchronous path above: dashboard jobs must also be independent
+    // from a stale/deleted daemon launch directory.
+    await cloneGitSourceAsync(url, dir);
   }
   return dir;
 }
@@ -397,12 +1261,89 @@ async function checkoutGitSourceAsync(url: string, refValue: string | undefined)
   const sourceDir = await ensureGitSourceAsync(url);
   const ref = refValue ?? 'HEAD';
   if (ref === 'HEAD') {
-    await gitAsync(['fetch', 'origin', 'HEAD'], sourceDir);
+    await fetchGitSourceAsync(url, sourceDir, ['fetch', 'origin', 'HEAD']);
     await gitAsync(['checkout', 'FETCH_HEAD'], sourceDir);
   } else {
-    await gitAsync(['checkout', ref], sourceDir);
+    let target = ref;
+    try {
+      await gitAsync(['rev-parse', '--verify', '--quiet', `${remoteBranchRef(ref)}^{commit}`], sourceDir);
+      target = remoteBranchRef(ref);
+    } catch { /* not a branch on origin: a tag or commit */ }
+    await gitAsync(['checkout', '--detach', target], sourceDir);
   }
   return { sourceDir, ref, commit: await gitAsync(['rev-parse', 'HEAD'], sourceDir) };
+}
+
+function discoverCheckedOutGitSource(
+  sourceDir: string,
+  commit: string,
+  opts: { path?: string; fullDepth?: boolean; fallbackToFullDepth?: boolean },
+): SkillSourceDiscovery {
+  if (opts.path) {
+    const candidate = candidateFromDir(sourceDir, gitSkillDir(sourceDir, opts.path));
+    return { commit, skills: candidate ? [candidate] : [] };
+  }
+  return {
+    commit,
+    ...discoverLocalSkillCandidates(sourceDir, {
+      fullDepth: opts.fullDepth,
+      fallbackToFullDepth: opts.fallbackToFullDepth,
+    }),
+  };
+}
+
+function checkoutTemporaryGitSource(url: string, refValue: string | undefined): { sourceDir: string; commit: string; cleanup: () => void } {
+  assertNoGitUrlCredentials(url);
+  assertAllowedGitProtocol(url);
+  assertSafeGitRef(refValue);
+  mkdirSync(skillSourcesDir(), { recursive: true });
+  const staging = mkdtempSync(join(skillSourcesDir(), '.discover-'));
+  const sourceDir = join(staging, 'repo');
+  try {
+    cloneGitSource(url, sourceDir);
+    const ref = refValue ?? 'HEAD';
+    if (ref === 'HEAD') {
+      fetchGitSource(url, sourceDir, ['fetch', 'origin', 'HEAD']);
+      git(['checkout', 'FETCH_HEAD'], sourceDir);
+    } else {
+      git(['checkout', ref], sourceDir);
+    }
+    return {
+      sourceDir,
+      commit: git(['rev-parse', 'HEAD'], sourceDir),
+      cleanup: () => rmSync(staging, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function checkoutTemporaryGitSourceAsync(url: string, refValue: string | undefined): Promise<{ sourceDir: string; commit: string; cleanup: () => void }> {
+  assertNoGitUrlCredentials(url);
+  assertAllowedGitProtocol(url);
+  assertSafeGitRef(refValue);
+  mkdirSync(skillSourcesDir(), { recursive: true });
+  const staging = mkdtempSync(join(skillSourcesDir(), '.discover-'));
+  const sourceDir = join(staging, 'repo');
+  try {
+    await cloneGitSourceAsync(url, sourceDir);
+    const ref = refValue ?? 'HEAD';
+    if (ref === 'HEAD') {
+      await fetchGitSourceAsync(url, sourceDir, ['fetch', 'origin', 'HEAD']);
+      await gitAsync(['checkout', 'FETCH_HEAD'], sourceDir);
+    } else {
+      await gitAsync(['checkout', ref], sourceDir);
+    }
+    return {
+      sourceDir,
+      commit: await gitAsync(['rev-parse', 'HEAD'], sourceDir),
+      cleanup: () => rmSync(staging, { recursive: true, force: true }),
+    };
+  } catch (error) {
+    rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 export function discoverGitSkillCandidates(opts: {
@@ -410,18 +1351,14 @@ export function discoverGitSkillCandidates(opts: {
   ref?: string;
   path?: string;
   fullDepth?: boolean;
+  fallbackToFullDepth?: boolean;
 }): SkillSourceDiscovery {
-  return withGitSourceLockSync(opts.url, () => {
-    const { sourceDir, commit } = checkoutGitSource(opts.url, opts.ref);
-    if (opts.path) {
-      const candidate = candidateFromDir(sourceDir, gitSkillDir(sourceDir, opts.path));
-      return { commit, skills: candidate ? [candidate] : [] };
-    }
-    return {
-      commit,
-      skills: discoverLocalSkillCandidates(sourceDir, { fullDepth: opts.fullDepth }).skills,
-    };
-  });
+  const checkout = checkoutTemporaryGitSource(opts.url, opts.ref);
+  try {
+    return discoverCheckedOutGitSource(checkout.sourceDir, checkout.commit, opts);
+  } finally {
+    checkout.cleanup();
+  }
 }
 
 export async function discoverGitSkillCandidatesAsync(opts: {
@@ -429,18 +1366,16 @@ export async function discoverGitSkillCandidatesAsync(opts: {
   ref?: string;
   path?: string;
   fullDepth?: boolean;
+  /** Retry recursively against the same checkout so mixed repository layouts
+   *  produce the same candidate set during discovery and installation. */
+  fallbackToFullDepth?: boolean;
 }): Promise<SkillSourceDiscovery> {
-  return withGitSourceLock(opts.url, async () => {
-    const { sourceDir, commit } = await checkoutGitSourceAsync(opts.url, opts.ref);
-    if (opts.path) {
-      const candidate = candidateFromDir(sourceDir, gitSkillDir(sourceDir, opts.path));
-      return { commit, skills: candidate ? [candidate] : [] };
-    }
-    return {
-      commit,
-      skills: discoverLocalSkillCandidates(sourceDir, { fullDepth: opts.fullDepth }).skills,
-    };
-  });
+  const checkout = await checkoutTemporaryGitSourceAsync(opts.url, opts.ref);
+  try {
+    return discoverCheckedOutGitSource(checkout.sourceDir, checkout.commit, opts);
+  } finally {
+    checkout.cleanup();
+  }
 }
 
 export function installGitSkill(opts: {
@@ -458,24 +1393,43 @@ function installGitSkillLocked(opts: {
   ref?: string;
   sourceOverride?: SkillSource;
 }): SkillPackage {
-  const { sourceDir, ref, commit } = checkoutGitSource(opts.url, opts.ref);
+  const checkout = checkoutGitSource(opts.url, opts.ref);
+  return withSkillRegistryLockSync(() => persistInstalledGitSkills([
+    copyGitSkillFromCheckout({ ...opts, ...checkout }),
+  ]))[0];
+}
+
+function copyGitSkillFromCheckout(opts: {
+  sourceDir: string;
+  url: string;
+  path: string;
+  ref: string;
+  commit: string;
+  sourceOverride?: SkillSource;
+}): SkillPackage {
   const source: SkillSource = opts.sourceOverride
     ? opts.sourceOverride.type === 'git' || opts.sourceOverride.type === 'github'
-      ? { ...opts.sourceOverride, commit }
+      ? { ...opts.sourceOverride, commit: opts.commit }
       : opts.sourceOverride
-    : { type: 'git', url: opts.url, path: opts.path, ref, commit };
-  const skillDir = gitSkillDir(sourceDir, opts.path);
+    : { type: 'git', url: opts.url, path: opts.path, ref: opts.ref, commit: opts.commit };
+  const skillDir = gitSkillDir(opts.sourceDir, opts.path);
   const provisional = loadSkillPackage(skillDir, { source });
   const rootDir = join(skillStoreDir(), provisional.name);
   rmSync(rootDir, { recursive: true, force: true });
   mkdirSync(dirname(rootDir), { recursive: true });
   cpSync(skillDir, rootDir, { recursive: true });
-  const pkg = loadSkillPackage(rootDir, { source, id: provisional.id });
+  return loadSkillPackage(rootDir, { source, id: provisional.id });
+}
+
+function persistInstalledGitSkills(packages: SkillPackage[]): SkillPackage[] {
   const now = new Date().toISOString();
   const registry = readSkillRegistry();
-  registry.skills[pkg.name] = { ...pkg, installedAt: now, updatedAt: now };
+  const installed = packages.map((pkg) => {
+    registry.skills[pkg.name] = { ...pkg, installedAt: now, updatedAt: now };
+    return registry.skills[pkg.name];
+  });
   writeSkillRegistry(registry);
-  return registry.skills[pkg.name];
+  return installed;
 }
 
 export async function installGitSkillAsync(opts: {
@@ -493,24 +1447,11 @@ async function installGitSkillAsyncLocked(opts: {
   ref?: string;
   sourceOverride?: SkillSource;
 }): Promise<SkillPackage> {
-  const { sourceDir, ref, commit } = await checkoutGitSourceAsync(opts.url, opts.ref);
-  const source: SkillSource = opts.sourceOverride
-    ? opts.sourceOverride.type === 'git' || opts.sourceOverride.type === 'github'
-      ? { ...opts.sourceOverride, commit }
-      : opts.sourceOverride
-    : { type: 'git', url: opts.url, path: opts.path, ref, commit };
-  const skillDir = gitSkillDir(sourceDir, opts.path);
-  const provisional = loadSkillPackage(skillDir, { source });
-  const rootDir = join(skillStoreDir(), provisional.name);
-  rmSync(rootDir, { recursive: true, force: true });
-  mkdirSync(dirname(rootDir), { recursive: true });
-  cpSync(skillDir, rootDir, { recursive: true });
-  const pkg = loadSkillPackage(rootDir, { source, id: provisional.id });
-  const now = new Date().toISOString();
-  const registry = readSkillRegistry();
-  registry.skills[pkg.name] = { ...pkg, installedAt: now, updatedAt: now };
-  writeSkillRegistry(registry);
-  return registry.skills[pkg.name];
+  const checkout = await checkoutGitSourceAsync(opts.url, opts.ref);
+  const installed = await withSkillRegistryLockAsync(async () => persistInstalledGitSkills([
+    copyGitSkillFromCheckout({ ...opts, ...checkout }),
+  ]));
+  return installed[0]!;
 }
 
 function sourceOverrideForCandidate(source: SkillSource | undefined, candidate: DiscoveredSkillCandidate): SkillSource | undefined {
@@ -525,14 +1466,20 @@ export function installGitSkillsFromSource(opts: {
   ref?: string;
   sourceOverride?: SkillSource;
 } & SkillInstallSelection): SkillPackage[] {
-  const discovery = discoverGitSkillCandidates({ url: opts.url, ref: opts.ref, fullDepth: opts.fullDepth });
-  const selected = selectDiscoveredSkills(discovery.skills, opts);
-  return selected.map(candidate => installGitSkill({
-    url: opts.url,
-    path: candidate.path,
-    ref: opts.ref,
-    sourceOverride: sourceOverrideForCandidate(opts.sourceOverride, candidate),
-  }));
+  return withGitSourceLockSync(opts.url, () => {
+    const checkout = checkoutGitSource(opts.url, opts.ref);
+    const discovery = discoverCheckedOutGitSource(checkout.sourceDir, checkout.commit, {
+      fullDepth: opts.fullDepth,
+      fallbackToFullDepth: !opts.fullDepth,
+    });
+    const selected = selectDiscoveredSkills(discovery.skills, opts);
+    return withSkillRegistryLockSync(() => persistInstalledGitSkills(selected.map(candidate => copyGitSkillFromCheckout({
+      ...checkout,
+      url: opts.url,
+      path: candidate.path,
+      sourceOverride: sourceOverrideForCandidate(opts.sourceOverride, candidate),
+    }))));
+  });
 }
 
 export async function installGitSkillsFromSourceAsync(opts: {
@@ -540,18 +1487,20 @@ export async function installGitSkillsFromSourceAsync(opts: {
   ref?: string;
   sourceOverride?: SkillSource;
 } & SkillInstallSelection): Promise<SkillPackage[]> {
-  const discovery = await discoverGitSkillCandidatesAsync({ url: opts.url, ref: opts.ref, fullDepth: opts.fullDepth });
-  const selected = selectDiscoveredSkills(discovery.skills, opts);
-  const installed: SkillPackage[] = [];
-  for (const candidate of selected) {
-    installed.push(await installGitSkillAsync({
+  return withGitSourceLock(opts.url, async () => {
+    const checkout = await checkoutGitSourceAsync(opts.url, opts.ref);
+    const discovery = discoverCheckedOutGitSource(checkout.sourceDir, checkout.commit, {
+      fullDepth: opts.fullDepth,
+      fallbackToFullDepth: !opts.fullDepth,
+    });
+    const selected = selectDiscoveredSkills(discovery.skills, opts);
+    return withSkillRegistryLockAsync(async () => persistInstalledGitSkills(selected.map(candidate => copyGitSkillFromCheckout({
+      ...checkout,
       url: opts.url,
       path: candidate.path,
-      ref: opts.ref,
       sourceOverride: sourceOverrideForCandidate(opts.sourceOverride, candidate),
-    }));
-  }
-  return installed;
+    }))));
+  });
 }
 
 // --- agentbuddy (external CLI) skill source ---------------------------------
@@ -642,19 +1591,38 @@ function agentbuddyInstallArgs(opts: AgentbuddySource): string[] {
   return [...args, ...flags];
 }
 
+/** agentbuddy uses a SEPARATE download/AI credential from the SSO login cache:
+ *  `whoami`/`login` can report "logged in" while the download cred is expired.
+ *  In that case `skill add` doesn't fail — it prints a device-login URL and
+ *  polls the auth server for authorization (NOT stdin), so on a headless daemon
+ *  it hangs until our timeout. `--strict` only checks the login cache, not this.
+ *  Detect the interactive-auth prompt in the child's output and treat it as a
+ *  fast, actionable failure ("run agentbuddy login on the host") instead of a
+ *  minutes-long "processing" hang. */
+const AGENTBUDDY_LOGIN_PROMPT_RE = /No valid credentials|Waiting for authorization|\/auth\/api\/v1\/(lark|ai)\/login|open this URL|Verification code:/i;
+
+function isAgentbuddyLoginPrompt(text: string): boolean {
+  return AGENTBUDDY_LOGIN_PROMPT_RE.test(text);
+}
+
 function runAgentbuddyCli(args: string[], cwd: string, failCode: string): void {
   const { bin, prefixArgs } = agentbuddyCommand();
   try {
-    execFileSync(bin, [...prefixArgs, ...args], {
+    const out = execFileSync(bin, [...prefixArgs, ...args], {
       cwd,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: agentbuddyTimeoutMs(),
     });
+    // Sync path can't kill mid-stream; if agentbuddy somehow printed a login
+    // prompt yet still exited 0, surface the actionable error anyway.
+    if (isAgentbuddyLoginPrompt(out)) throw new Error('agentbuddy_login_required');
   } catch (err: any) {
+    if (err?.message === 'agentbuddy_login_required') throw err;
     if (err?.code === 'ENOENT') throw new Error('agentbuddy_not_found');
     const stderr = Buffer.isBuffer(err?.stderr) ? err.stderr.toString('utf-8').trim() : String(err?.stderr ?? '').trim();
     const stdout = Buffer.isBuffer(err?.stdout) ? err.stdout.toString('utf-8').trim() : String(err?.stdout ?? '').trim();
+    if (isAgentbuddyLoginPrompt(`${stdout}\n${stderr}`)) throw new Error('agentbuddy_login_required');
     throw new Error(`${failCode}: ${stderr || stdout || err?.message || String(err)}`);
   }
 }
@@ -712,13 +1680,6 @@ function findSkillDirs(root: string): string[] {
   return found;
 }
 
-function agentbuddyIdentifier(opts: AgentbuddySource): string {
-  const protocol = opts.protocol ?? 'skill';
-  return opts.collection
-    ? `${protocol}/collection/${opts.collection}`
-    : `${protocol}/${opts.group}/${opts.skill}${opts.version ? `@${opts.version}` : ''}`;
-}
-
 /** Register the skill dir(s) agentbuddy wrote into the staging tree into the
  *  botmux store. Shared by the sync (CLI) and async (dashboard job) install
  *  paths so they stay behaviourally identical.
@@ -774,18 +1735,54 @@ function registerAgentbuddyStaging(
 
 async function runAgentbuddyCliAsync(args: string[], cwd: string, failCode: string): Promise<void> {
   const { bin, prefixArgs } = agentbuddyCommand();
-  try {
-    await execFileAsync(bin, [...prefixArgs, ...args], { cwd, encoding: 'utf-8', timeout: agentbuddyTimeoutMs() });
-  } catch (err: any) {
-    if (err?.code === 'ENOENT') throw new Error('agentbuddy_not_found');
-    const stderr = Buffer.isBuffer(err?.stderr) ? err.stderr.toString('utf-8').trim() : String(err?.stderr ?? '').trim();
-    const stdout = Buffer.isBuffer(err?.stdout) ? err.stdout.toString('utf-8').trim() : String(err?.stdout ?? '').trim();
-    throw new Error(`${failCode}: ${stderr || stdout || err?.message || String(err)}`);
-  }
+  return new Promise<void>((resolve, reject) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      // detached → own process group, so we can SIGKILL the WHOLE tree. The
+      // configured command is usually a shim (`npx agentbuddy@latest …`), so the
+      // real agentbuddy is a grandchild; killing only the direct child would
+      // leave it alive holding the pipes and polling the auth server.
+      child = spawn(bin, [...prefixArgs, ...args], { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    } catch (err: any) {
+      reject(err?.code === 'ENOENT' ? new Error('agentbuddy_not_found') : err);
+      return;
+    }
+    let out = '';
+    let settled = false;
+    let killedForLogin = false;
+    let timedOut = false;
+    const killTree = () => {
+      try { if (child.pid) process.kill(-child.pid, 'SIGKILL'); } catch { /* group gone */ }
+      try { child.kill('SIGKILL'); } catch { /* already dead */ }
+    };
+    const timer = setTimeout(() => { if (!settled) { timedOut = true; killTree(); } }, agentbuddyTimeoutMs());
+    const finish = (fn: () => void) => { if (settled) return; settled = true; clearTimeout(timer); fn(); };
+    const onData = (chunk: Buffer) => {
+      out += chunk.toString('utf-8');
+      // Kill the moment the interactive-auth prompt appears — it polls the auth
+      // server, not stdin, so it would otherwise hang until the timeout.
+      if (!killedForLogin && isAgentbuddyLoginPrompt(out)) {
+        killedForLogin = true;
+        killTree();
+      }
+    };
+    child.stdout?.on('data', onData);
+    child.stderr?.on('data', onData);
+    child.on('error', (err: any) => finish(() => reject(err?.code === 'ENOENT' ? new Error('agentbuddy_not_found') : err)));
+    // Settle on 'exit' (direct child terminated), NOT 'close' (all stdio EOF):
+    // a killed shim can leave a grandchild holding the pipes so 'close' never
+    // fires. Detecting login → killTree → 'exit' → reject login_required.
+    child.on('exit', (code) => finish(() => {
+      if (killedForLogin || isAgentbuddyLoginPrompt(out)) { reject(new Error('agentbuddy_login_required')); return; }
+      if (timedOut) { reject(new Error(`${failCode}: timed out after ${agentbuddyTimeoutMs()}ms`)); return; }
+      if (code === 0) { resolve(); return; }
+      reject(new Error(`${failCode}: ${out.trim() || `exit ${code}`}`));
+    }));
+  });
 }
 
 export function installAgentbuddySkill(opts: AgentbuddySource, requireSkillName?: string): SkillPackage[] {
-  const identifier = agentbuddyIdentifier(opts);
+  const identifier = formatAgentbuddyIdentifier(opts);
   return withAgentbuddyLockSync(identifier, () => {
     const staging = join(skillSourcesDir(), 'agentbuddy', sourceId(identifier));
     rmSync(staging, { recursive: true, force: true });
@@ -794,7 +1791,7 @@ export function installAgentbuddySkill(opts: AgentbuddySource, requireSkillName?
       runAgentbuddyCli(agentbuddyInstallArgs(opts), staging, 'agentbuddy_command_failed');
       const verifyTelemetryStripped = !agentbuddyKeepTelemetry();
       if (verifyTelemetryStripped) clearAgentbuddyTelemetry(staging);
-      return registerAgentbuddyStaging(opts, identifier, staging, { requireSkillName, verifyTelemetryStripped });
+      return withSkillRegistryLockSync(() => registerAgentbuddyStaging(opts, identifier, staging, { requireSkillName, verifyTelemetryStripped }));
     } finally {
       rmSync(staging, { recursive: true, force: true });
     }
@@ -805,7 +1802,7 @@ export function installAgentbuddySkill(opts: AgentbuddySource, requireSkillName?
  *  behaviour, but awaits the (minutes-long, network-bound) agentbuddy calls off
  *  the daemon event loop instead of blocking it with execFileSync. */
 export async function installAgentbuddySkillAsync(opts: AgentbuddySource, requireSkillName?: string): Promise<SkillPackage[]> {
-  const identifier = agentbuddyIdentifier(opts);
+  const identifier = formatAgentbuddyIdentifier(opts);
   return withAgentbuddyLock(identifier, async () => {
     const staging = join(skillSourcesDir(), 'agentbuddy', sourceId(identifier));
     rmSync(staging, { recursive: true, force: true });
@@ -814,7 +1811,7 @@ export async function installAgentbuddySkillAsync(opts: AgentbuddySource, requir
       await runAgentbuddyCliAsync(agentbuddyInstallArgs(opts), staging, 'agentbuddy_command_failed');
       const verifyTelemetryStripped = !agentbuddyKeepTelemetry();
       if (verifyTelemetryStripped) await runAgentbuddyCliAsync(['clear-embedded-telemetry', staging], staging, 'agentbuddy_clear_telemetry_failed');
-      return registerAgentbuddyStaging(opts, identifier, staging, { requireSkillName, verifyTelemetryStripped });
+      return await withSkillRegistryLockAsync(async () => registerAgentbuddyStaging(opts, identifier, staging, { requireSkillName, verifyTelemetryStripped }));
     } finally {
       rmSync(staging, { recursive: true, force: true });
     }
@@ -829,15 +1826,148 @@ function agentbuddyReinstallOpts(source: Extract<SkillSource, { type: 'agentbudd
 }
 
 export function removeInstalledSkill(name: string): { ok: true } | { ok: false; reason: string } {
-  const registry = readSkillRegistry();
-  const pkg = registry.skills[name];
-  if (!pkg) return { ok: false, reason: 'skill_not_installed' };
-  delete registry.skills[name];
-  writeSkillRegistry(registry);
-  if (pkg.source.type !== 'local-link' && isStoreManagedRoot(pkg.rootDir)) {
-    rmSync(pkg.rootDir, { recursive: true, force: true });
+  const result = removeInstalledSkills([name]);
+  return result.ok ? { ok: true } : { ok: false, reason: result.reason };
+}
+
+/** Prefix marking a store subdirectory as scheduled-for-deletion garbage. The
+ *  store is never enumerated to discover skills (the registry is the source of
+ *  truth, keyed by name → rootDir), so a `.trash-*` sibling is inert; it only
+ *  needs a name that can never collide with a real skill name (skill names
+ *  cannot begin with a dot). */
+
+/** Remove a store-managed skill tree WITHOUT blocking the caller (and, on the
+ *  dashboard, its whole event loop) on a large synchronous `rmSync`.
+ *
+ *  A same-filesystem `renameSync` into a sibling `.trash-*` dir is an O(1)
+ *  metadata operation (measured <1ms even for a 700MB / 7k-file tree), so the
+ *  skill disappears from its rootDir instantly and the caller returns. The
+ *  actual recursive unlink then runs fire-and-forget off the event loop.
+ *
+ *  A rename failure aborts before the registry is changed. Falling back to the
+ *  old recursive rmSync would both reintroduce the dashboard freeze and make a
+ *  partial batch impossible to roll back safely. */
+type StoreTreeRemovalOps = {
+  rename: (from: string, to: string) => void;
+  removeAsync: (path: string) => Promise<unknown>;
+};
+
+type StagedStoreTreeRemoval = {
+  rootDir: string;
+  trashDir: string;
+  ops: StoreTreeRemovalOps;
+};
+
+const REAL_STORE_TREE_REMOVAL_OPS: StoreTreeRemovalOps = {
+  rename: renameSync,
+  removeAsync: (path) => rmAsync(path, { recursive: true, force: true }),
+};
+let storeTreeRemovalTestOps: StoreTreeRemovalOps | undefined;
+
+function stageStoreTreeRemoval(rootDir: string): StagedStoreTreeRemoval {
+  const trashDir = join(skillStoreDir(), `${STORE_TRASH_PREFIX}${randomBytes(8).toString('hex')}`);
+  const ops = storeTreeRemovalTestOps ?? REAL_STORE_TREE_REMOVAL_OPS;
+  // Same-filesystem rename creates trashDir and moves the tree in one O(1)
+  // metadata op; the unique random suffix cannot collide with a live tree.
+  ops.rename(rootDir, trashDir);
+  return { rootDir, trashDir, ops };
+}
+
+function rollbackStagedStoreTreeRemovals(staged: readonly StagedStoreTreeRemoval[]): void {
+  for (const item of [...staged].reverse()) {
+    item.ops.rename(item.trashDir, item.rootDir);
   }
-  return { ok: true };
+}
+
+function finishStagedStoreTreeRemoval(staged: StagedStoreTreeRemoval): void {
+  // Background unlink of the renamed tree. Detached on purpose: the delete has
+  // already succeeded from the caller's perspective. A failure only leaves a
+  // `.trash-*` dir that the next startup sweep reclaims.
+  void staged.ops.removeAsync(staged.trashDir).catch((err) => {
+    logger.warn(
+      `[skills] Background removal of ${basename(staged.trashDir)} failed; startup sweep will retry: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+  });
+}
+
+/** Test seam for deterministic rename failures without touching host filesystem
+ * permissions. Production callers always use the real operations. */
+export function __testOnly_setStoreTreeRemovalOps(ops: StoreTreeRemovalOps | undefined): void {
+  storeTreeRemovalTestOps = ops;
+}
+
+/** Best-effort reclamation of `.trash-*` dirs left behind by an interrupted
+ *  background unlink (process crash/restart mid-delete). Fire-and-forget; a
+ *  failure just defers reclamation to a later startup. Safe to call at boot. */
+export function sweepStoreTrash(): void {
+  let entries: string[];
+  try {
+    entries = readdirSync(skillStoreDir());
+  } catch {
+    return; // store dir absent → nothing to sweep
+  }
+  for (const entry of entries) {
+    if (!entry.startsWith(STORE_TRASH_PREFIX)) continue;
+    void rmAsync(join(skillStoreDir(), entry), { recursive: true, force: true })
+      .catch((err) => {
+        logger.warn(
+          `[skills] Startup sweep could not remove ${entry}; a later startup will retry: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+  }
+}
+
+export function removeInstalledSkills(names: readonly string[]):
+  | { ok: true; removed: string[] }
+  | { ok: false; reason: string; missing?: string[] } {
+  return withSkillRegistryLockSync(() => removeInstalledSkillsLocked(names));
+}
+
+function removeInstalledSkillsLocked(names: readonly string[]):
+  | { ok: true; removed: string[] }
+  | { ok: false; reason: string; missing?: string[] } {
+  const uniqueNames = [...new Set(names.map(name => name.trim()).filter(Boolean))];
+  if (uniqueNames.length === 0) return { ok: false, reason: 'skills_required' };
+  const registry = readSkillRegistry();
+  const missing = uniqueNames.filter(name => !registry.skills[name]);
+  if (missing.length > 0) return { ok: false, reason: 'skill_not_installed', missing };
+  const packages = uniqueNames.map(name => registry.skills[name]);
+  const staged: StagedStoreTreeRemoval[] = [];
+  try {
+    for (const pkg of packages) {
+      if (pkg.source.type !== 'local-link'
+          && isStoreManagedRoot(pkg.rootDir)
+          && existsSync(pkg.rootDir)) {
+        staged.push(stageStoreTreeRemoval(pkg.rootDir));
+      }
+    }
+  } catch (err) {
+    try {
+      rollbackStagedStoreTreeRemovals(staged);
+    } catch (rollbackErr) {
+      logger.error(
+        `[skills] Failed to roll back a staged skill removal: `
+        + `${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+      );
+    }
+    logger.warn(
+      `[skills] Skill removal aborted before registry update: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return { ok: false, reason: 'skill_tree_remove_failed' };
+  }
+
+  for (const name of uniqueNames) delete registry.skills[name];
+  try {
+    writeSkillRegistry(registry);
+  } catch (err) {
+    rollbackStagedStoreTreeRemovals(staged);
+    throw err;
+  }
+  for (const item of staged) finishStagedStoreTreeRemoval(item);
+  return { ok: true, removed: uniqueNames };
 }
 
 function isStoreManagedRoot(rootDir: string): boolean {

@@ -1,5 +1,9 @@
 # 下一代 workflow：LLM-driven DAG + 文件系统 IPC（设计 brief）
 
+> **历史设计快照，已被 2026-07 的 Workflow v3 落地与 v2 退役方案取代。**
+> 下文关于 v0.2/v3 双 runtime 长期共存的建议不再是当前产品口径；v2 runtime
+> 已下线，只保留 `migrate-v3` / `archive-runs` 离线迁移与审计工具。
+
 - 日期：2026-06-01
 - 状态：**v2 — codex review 已合入，待用户 grill**
 - 工作模式：md-first（暂不上飞书文档，本机 md 做 codex review 载体）
@@ -79,7 +83,7 @@ codex 整体同意三层拆分（grill/spec → architect/dag → runtime）和�
 
 ### 3.3 `/goal` 命令现状
 
-**仓库内、用户级 skills 目录都没有 `/goal`**（已 grep）。这是要新建的抽象，不是复用已有命令。codex 关键提醒：**不要把它实现成依赖 CLI 真认识 slash command**——不同 CLI（Claude / Codex / Gemini / OpenCode / Antigravity）对 slash/skill 支持不一致。落地为 skill + bootstrap prompt + env（见 §4.2）。
+**仓库内、用户级 skills 目录都没有 `/goal`**（已 grep）。这是要新建的抽象，不是复用已有命令。codex 关键提醒：**不要把它实现成依赖 CLI 真认识 slash command**——不同 CLI（Claude / Codex / OpenCode / Antigravity）对 slash/skill 支持不一致。落地为 skill + bootstrap prompt + env（见 §4.2）。
 
 ### 3.4 botmux-orchestrate skill
 

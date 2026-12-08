@@ -1,16 +1,45 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  describeSendFailure,
   dispatchPrimaryMessage,
   findStdinAliasAttachment,
   normalizeInteractiveCardInput,
+  primaryCardBodyMissing,
   sendFileAttachments,
   sendVideoAttachments,
   shouldSendAsPureVideo,
+  validateSlashSend,
   validateVideoAttachments,
 } from '../src/cli/send-dispatch.js';
 
 class MessageWithdrawnError extends Error {}
+
+describe('describeSendFailure', () => {
+  it('preserves Lark business details instead of falling back to the HTTP message', () => {
+    const err = {
+      isAxiosError: true,
+      message: 'Request failed with status code 400',
+      config: { method: 'post', url: 'https://open.feishu.cn/open-apis/im/v1/messages' },
+      response: {
+        status: 400,
+        data: {
+          code: 230022,
+          msg: 'content contains sensitive information',
+          log_id: 'LOGREAL123',
+        },
+      },
+    };
+
+    expect(describeSendFailure(err)).toBe(
+      'POST im/v1/messages → 400 code=230022 "content contains sensitive information" log_id=LOGREAL123',
+    );
+  });
+
+  it('falls back to a plain Error message for non-Lark failures', () => {
+    expect(describeSendFailure(new Error('upload boom'))).toBe('upload boom');
+  });
+});
 
 describe('dispatchPrimaryMessage hook context wiring', () => {
   const baseOptions = {
@@ -24,6 +53,24 @@ describe('dispatchPrimaryMessage hook context wiring', () => {
     },
     MessageWithdrawnError,
   };
+
+  it.each([false, true])('keeps the exact native author on a quote and withdrawn fallback=%s', async withdrawn => {
+    const groupContextAuthorOrigin = {
+      appId: 'cli_app', chatId: 'oc_chat', sessionId: 'sid_1', turnId: 'om_turn', epoch: 'native_epoch',
+    };
+    const replyMessage = vi.fn(async () => {
+      if (withdrawn) throw new MessageWithdrawnError('withdrawn');
+      return 'om_reply';
+    });
+    const sendMessage = vi.fn(async () => 'om_send');
+    await dispatchPrimaryMessage({ replyMessage, sendMessage }, {
+      ...baseOptions, quoteTargetId: 'om_quote', content: 'Authored answer', msgType: 'text',
+      groupContextAuthorOrigin, suppressHook: true, dispatch: vi.fn(async () => 'unused'),
+    });
+    expect(replyMessage.mock.calls[0]?.at(-1)).toEqual({ suppressHook: true, groupContextAuthorOrigin });
+    if (withdrawn) expect(sendMessage.mock.calls[0]?.at(-1)).toEqual({ suppressHook: true, groupContextAuthorOrigin });
+    else expect(sendMessage).not.toHaveBeenCalled();
+  });
 
   it('passes hookContext when quote reply succeeds', async () => {
     const replyMessage = vi.fn(async () => 'om_reply');
@@ -53,6 +100,56 @@ describe('dispatchPrimaryMessage hook context wiring', () => {
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
+  it('passes a stable provider uuid through the primary quote path', async () => {
+    const replyMessage = vi.fn(async () => 'om_reply');
+    await dispatchPrimaryMessage(
+      { replyMessage, sendMessage: vi.fn(async () => 'om_send') },
+      {
+        ...baseOptions,
+        quoteTargetId: 'om_quote',
+        uuid: 'vcp_stable_reply',
+        dispatch: vi.fn(async () => 'om_dispatch'),
+        content: '{"schema":"2.0"}',
+        msgType: 'interactive',
+      },
+    );
+    expect(replyMessage).toHaveBeenCalledWith(
+      'cli_app',
+      'om_quote',
+      '{"schema":"2.0"}',
+      'interactive',
+      false,
+      'vcp_stable_reply',
+      baseOptions.hookContext,
+    );
+  });
+
+  it('suppresses a second outbound hook during provider UUID reconciliation', async () => {
+    const replyMessage = vi.fn(async () => 'om_reply');
+    await dispatchPrimaryMessage(
+      { replyMessage, sendMessage: vi.fn(async () => 'om_send') },
+      {
+        ...baseOptions,
+        quoteTargetId: 'om_quote',
+        uuid: 'vcp_stable_reply',
+        suppressHook: true,
+        dispatch: vi.fn(async () => 'om_dispatch'),
+        content: 'canonical answer',
+        msgType: 'text',
+      },
+    );
+    expect(replyMessage).toHaveBeenCalledWith(
+      'cli_app',
+      'om_quote',
+      'canonical answer',
+      'text',
+      false,
+      'vcp_stable_reply',
+      baseOptions.hookContext,
+      { suppressHook: true },
+    );
+  });
+
   it('passes hookContext when withdrawn quote falls back to plain send', async () => {
     const replyMessage = vi.fn(async () => {
       throw new MessageWithdrawnError('withdrawn');
@@ -79,6 +176,31 @@ describe('dispatchPrimaryMessage hook context wiring', () => {
       undefined,
       baseOptions.hookContext,
     );
+  });
+
+  it('awaits authority revalidation before a withdrawn quote falls back', async () => {
+    const replyMessage = vi.fn(async () => {
+      throw new MessageWithdrawnError('withdrawn');
+    });
+    const sendMessage = vi.fn(async () => 'om_send');
+    const beforeQuoteFallback = vi.fn(async () => {
+      throw new Error('membership authority expired');
+    });
+
+    await expect(dispatchPrimaryMessage(
+      { replyMessage, sendMessage },
+      {
+        ...baseOptions,
+        quoteTargetId: 'om_quote',
+        dispatch: vi.fn(async () => 'om_dispatch'),
+        beforeQuoteFallback,
+        content: 'answer',
+        msgType: 'text',
+      },
+    )).rejects.toThrow('membership authority expired');
+
+    expect(beforeQuoteFallback).toHaveBeenCalledTimes(1);
+    expect(sendMessage).not.toHaveBeenCalled();
   });
 });
 
@@ -143,6 +265,28 @@ describe('sendFileAttachments (best-effort, never throws after primary send)', (
       { path: '/y', error: 'dispatch down' },
     ]);
   });
+
+  it('surfaces the Lark business error (code/log_id) instead of a bare HTTP message', async () => {
+    const uploadFile = vi.fn(async (_app: string, p: string) => {
+      if (p === '/bad') {
+        throw {
+          isAxiosError: true,
+          config: { method: 'post', url: 'https://open.feishu.cn/open-apis/im/v1/messages' },
+          response: { status: 400, data: { code: 230022, msg: 'content contains sensitive information', log_id: 'LOG789' } },
+          message: 'Request failed with status code 400',
+        };
+      }
+      return `key:${p}`;
+    });
+    const dispatch = vi.fn(async (content: string) => `om:${content}`);
+
+    const res = await sendFileAttachments({ uploadFile, dispatch }, 'cli_app', ['/bad']);
+
+    expect(res.failed).toEqual([{
+      path: '/bad',
+      error: 'POST im/v1/messages → 400 code=230022 "content contains sensitive information" log_id=LOG789',
+    }]);
+  });
 });
 
 describe('shouldSendAsPureVideo', () => {
@@ -168,6 +312,32 @@ describe('shouldSendAsPureVideo', () => {
 
   it('is NOT pure-video when there is no video at all', () => {
     expect(shouldSendAsPureVideo({ ...base, videoCount: 0 })).toBe(false);
+  });
+});
+
+describe('primaryCardBodyMissing (no reply card without a body)', () => {
+  const none = { hasBodyText: false, imageCount: 0, fileCount: 0, videoCount: 0, mentionCount: 0 };
+
+  it('lets the media-primary shapes go without a body', () => {
+    // One file, nothing else: the file message is the primary message.
+    expect(primaryCardBodyMissing({ ...none, fileCount: 1 })).toBe(false);
+    // Videos only: the first video is the primary message.
+    expect(primaryCardBodyMissing({ ...none, videoCount: 2 })).toBe(false);
+  });
+
+  it('needs a body whenever the attachments would trail a reply card', () => {
+    expect(primaryCardBodyMissing({ ...none, fileCount: 2 })).toBe(true);
+    expect(primaryCardBodyMissing({ ...none, fileCount: 1, videoCount: 1 })).toBe(true);
+    // A mention can only live on a card, never on a media message.
+    expect(primaryCardBodyMissing({ ...none, fileCount: 1, mentionCount: 1 })).toBe(true);
+    expect(primaryCardBodyMissing({ ...none, videoCount: 1, mentionCount: 1 })).toBe(true);
+    expect(primaryCardBodyMissing(none)).toBe(true);
+  });
+
+  it('treats text or an inline image as card content', () => {
+    expect(primaryCardBodyMissing({ ...none, fileCount: 2, mentionCount: 1, hasBodyText: true })).toBe(false);
+    expect(primaryCardBodyMissing({ ...none, fileCount: 2, mentionCount: 1, imageCount: 1 })).toBe(false);
+    expect(primaryCardBodyMissing({ ...none, imageCount: 1 })).toBe(false);
   });
 });
 
@@ -206,6 +376,23 @@ describe('validateVideoAttachments', () => {
 });
 
 describe('normalizeInteractiveCardInput', () => {
+  it('rejects a forged completion proposal callback from a custom card', () => {
+    const res = normalizeInteractiveCardInput(JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{
+        tag: 'button',
+        text: { tag: 'plain_text', content: '继续处理' },
+        behaviors: [{ type: 'callback', value: {
+          action: 'completion_proposal_decide',
+          proposal_id: 'cp_0123456789abcdef0123456789abcdef',
+          decision: 'accept',
+        } }],
+      }] },
+    }));
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toContain('callback');
+  });
+
   const card = {
     schema: '2.0',
     body: {
@@ -259,6 +446,78 @@ describe('normalizeInteractiveCardInput', () => {
 
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.error).toContain('callback');
+  });
+
+  it('accepts Card 2.0 callback behaviors only for the selected plugin', () => {
+    const raw = JSON.stringify({ schema: '2.0', body: { elements: [{
+      tag: 'button', text: { tag: 'plain_text', content: 'approve' },
+      behaviors: [{ type: 'callback', value: { action: 'example.approve' } }],
+    }] } });
+    const accepted = normalizeInteractiveCardInput(raw, {
+      callbackPolicy: { allowsAction: action => action === 'example.approve' },
+    });
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok) expect(accepted.cardJson).toBe(raw);
+    expect(normalizeInteractiveCardInput(raw).ok).toBe(false);
+    expect(normalizeInteractiveCardInput(raw, {
+      callbackPolicy: { allowsAction: action => action === 'another.submit' },
+    }).ok).toBe(false);
+  });
+
+  it('accepts form callbacks only through an explicitly selected plugin action route', () => {
+    const pluginAction = 'example_plugin_review_submit';
+    const raw = JSON.stringify({
+      schema: '2.0',
+      body: {
+        elements: [{
+          tag: 'form',
+          name: 'review_form',
+          elements: [
+            {
+              tag: 'select_static',
+              name: 'finding_action',
+              options: [{ text: { tag: 'plain_text', content: 'fix' }, value: 'fix' }],
+            },
+            { tag: 'input', name: 'reason' },
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: 'submit' },
+              action_type: 'form_submit',
+              value: { action: pluginAction, request_id: 'request-1' },
+            },
+          ],
+        }],
+      },
+    });
+
+    const accepted = normalizeInteractiveCardInput(raw, {
+      callbackPolicy: { allowsAction: action => action === pluginAction },
+    });
+    expect(accepted.ok).toBe(true);
+
+    const denied = normalizeInteractiveCardInput(raw, {
+      callbackPolicy: { allowsAction: action => action === 'another_plugin_action' },
+    });
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) expect(denied.error).toContain('callback');
+  });
+
+  it('keeps built-in key/root routing sealed in plugin-card mode', () => {
+    const res = normalizeInteractiveCardInput(JSON.stringify({
+      schema: '2.0',
+      body: {
+        elements: [{
+          tag: 'select_static',
+          options: [{ text: { tag: 'plain_text', content: 'x' }, value: 'x' }],
+          value: { action: 'example_plugin_action', key: 'repo_worktree' },
+        }],
+      },
+    }), {
+      callbackPolicy: { allowsAction: action => action === 'example_plugin_action' },
+    });
+
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.error).toContain('value.key');
   });
 
   it('rejects value.key dropdowns (adopt/worktree namespace, not just value.action)', () => {
@@ -505,6 +764,44 @@ describe('sendVideoAttachments (best-effort media messages)', () => {
     expect(res.sent[1]).toBe('plain:{"file_key":"file:/tmp/b.mp4","image_key":"image:/tmp/b.png","duration":0}');
   });
 
+  it('fails a managed multi-video primary before any upload or dispatch', async () => {
+    const uploadFile = vi.fn(async () => 'file:key');
+    const uploadImage = vi.fn(async () => 'image:key');
+    const primaryDispatch = vi.fn(async () => 'om_primary');
+    const dispatch = vi.fn(async () => 'om_plain');
+
+    await expect(sendVideoAttachments(
+      { uploadFile, uploadImage, dispatch, primaryDispatch, maxMessages: 1 },
+      'cli_app',
+      [
+        { videoPath: '/tmp/a.mp4', coverPath: '/tmp/a.png', durationMs: 0 },
+        { videoPath: '/tmp/b.mp4', coverPath: '/tmp/b.png', durationMs: 0 },
+      ],
+    )).rejects.toThrow('受管 VC 回复一次最多发送 1 个视频');
+
+    expect(uploadFile).not.toHaveBeenCalled();
+    expect(uploadImage).not.toHaveBeenCalled();
+    expect(primaryDispatch).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('keeps one managed video on the primary provider-identity dispatch', async () => {
+    const uploadFile = vi.fn(async () => 'file:key');
+    const uploadImage = vi.fn(async () => 'image:key');
+    const primaryDispatch = vi.fn(async () => 'om_provider_keyed');
+    const dispatch = vi.fn(async () => 'om_unkeyed');
+
+    const result = await sendVideoAttachments(
+      { uploadFile, uploadImage, dispatch, primaryDispatch, maxMessages: 1 },
+      'cli_app',
+      [{ videoPath: '/tmp/a.mp4', coverPath: '/tmp/a.png', durationMs: 0 }],
+    );
+
+    expect(result).toMatchObject({ sent: ['om_provider_keyed'], failed: [] });
+    expect(primaryDispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it('hands the primary (quote) slot to the next video when the first one fails to send', async () => {
     const uploadFile = vi.fn(async (_app: string, p: string) => {
       if (p === '/tmp/a.mp4') throw new Error('upload failed');
@@ -528,5 +825,23 @@ describe('sendVideoAttachments (best-effort media messages)', () => {
     expect(dispatch).not.toHaveBeenCalled();
     expect(res.sent).toEqual(['primary:{"file_key":"file:/tmp/b.mp4","image_key":"image:/tmp/b.png","duration":0}']);
     expect(res.failed).toEqual([{ path: '/tmp/a.mp4', coverPath: '/tmp/a.png', error: 'upload failed' }]);
+  });
+});
+
+describe('validateSlashSend', () => {
+  it('accepts bare commands, arguments, and surrounding whitespace', () => {
+    expect(validateSlashSend('/clear')).toEqual({ ok: true, command: '/clear' });
+    expect(validateSlashSend('/model opus')).toEqual({ ok: true, command: '/model opus' });
+    expect(validateSlashSend('  /compact \n')).toEqual({ ok: true, command: '/compact' });
+    expect(validateSlashSend('/clear\n')).toEqual({ ok: true, command: '/clear' });
+  });
+
+  it('rejects empty, non-slash, leading-mention, and multi-line inputs', () => {
+    for (const bad of ['', '   ', '\n\n', '@Bot /clear', '/clear\nextra line', '/clear\r\nextra']) {
+      expect(validateSlashSend(bad), JSON.stringify(bad)).toMatchObject({ ok: false });
+    }
+    const r = validateSlashSend('clear');
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toContain('/');
   });
 });

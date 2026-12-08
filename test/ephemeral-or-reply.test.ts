@@ -14,9 +14,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { DaemonSession } from '../src/core/types.js';
 
-const { sendEphemeralCardMock } = vi.hoisted(() => ({
-  sendEphemeralCardMock: vi.fn(),
-}));
+const sendEphemeralCardMock = vi.fn();
 
 vi.mock('../src/bot-registry.js', () => ({
   getBot: vi.fn(() => ({ resolvedAllowedUsers: [], config: {} })),
@@ -27,7 +25,7 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(),
   deleteMessage: vi.fn(),
-  sendEphemeralCard: sendEphemeralCardMock,
+  sendEphemeralCard: (...a: any[]) => sendEphemeralCardMock(...a),
   sendUserMessage: vi.fn(),
   addReaction: vi.fn(),
   MessageWithdrawnError: class extends Error {},
@@ -68,6 +66,26 @@ describe('deliverEphemeralOrReply', () => {
     expect(sendEphemeralCardMock.mock.calls[0][0]).toBe('app');
     expect(sendEphemeralCardMock.mock.calls[0][1]).toBe('oc_here');
     expect(sendEphemeralCardMock.mock.calls[0][2]).toBe(OP);
+    expect(reply).not.toHaveBeenCalled();
+  });
+
+  it('REGRESSION: a chat-scope session with a frozen thread reply target must stay visible in that thread', async () => {
+    const reply = vi.fn().mockResolvedValue('reply_id');
+    await deliverEphemeralOrReply(ds({ scope: 'chat' }), OP, 'restarted', 'text', reply, {
+      mode: 'thread',
+      rootMessageId: 'om_topic',
+    });
+    expect(sendEphemeralCardMock).not.toHaveBeenCalled();
+    expect(reply).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps ephemeral delivery for an explicitly frozen flat-chat target', async () => {
+    const reply = vi.fn().mockResolvedValue('reply_id');
+    await deliverEphemeralOrReply(ds({ scope: 'chat' }), OP, 'restarted', 'text', reply, {
+      mode: 'plain',
+      chatId: 'oc_here',
+    });
+    expect(sendEphemeralCardMock).toHaveBeenCalledTimes(1);
     expect(reply).not.toHaveBeenCalled();
   });
 

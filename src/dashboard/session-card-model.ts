@@ -10,24 +10,12 @@
  */
 
 import type { SessionRow } from '../core/dashboard-rows.js';
+import { backendSupportsWebTerminal } from '../adapters/backend/capabilities.js';
 import type {
   ButtonState,
   PaginationMeta,
   StatusDot,
 } from './card-model-types.js';
-
-/** Concrete status values a SessionRow can carry (mirrors `StreamStatus | 'closed' | 'dormant'`). */
-export type SessionStatus =
-  | 'working'
-  | 'idle'
-  | 'analyzing'
-  | 'limited'
-  | 'starting'
-  | 'dormant'
-  | 'closed';
-
-/** Status-chip filter value — all StreamStatus + 'closed' + 'all'. */
-export type StatusChip = SessionStatus | 'all';
 
 /** A single row projected for the sessions list card. Keeps `raw` for downstream renderers. */
 export interface SessionRowDto {
@@ -83,6 +71,8 @@ export function statusToDot(status: string): StatusDot {
       return { tone: 'success', pulse: true, label: 'sessions.status.working' };
     case 'analyzing':
       return { tone: 'info', pulse: true, label: 'sessions.status.analyzing' };
+    case 'stalled':
+      return { tone: 'danger', pulse: false, label: 'sessions.status.stalled' };
     case 'starting':
       return { tone: 'info', pulse: true, label: 'sessions.status.starting' };
     case 'idle':
@@ -121,6 +111,7 @@ function formatRelative(fromMs: number, nowMs: number): string {
 function buildSecondary(row: SessionRow, nowMs?: number): string {
   const parts: string[] = [];
   if (row.cliId) parts.push(String(row.cliId));
+  if (row.cliInstanceSource) parts.push(`instance:${row.cliInstanceId ?? 'legacy'} (${row.cliInstanceSource})`);
   if (row.workingDir) parts.push(row.workingDir);
   if (typeof nowMs === 'number' && Number.isFinite(row.lastMessageAt)) {
     parts.push(formatRelative(row.lastMessageAt, nowMs));
@@ -153,41 +144,15 @@ export function composeEntries(rows: ReadonlyArray<SessionRow>, nowMs?: number):
   return out;
 }
 
-/**
- * Filter entries by status chip. `all` short-circuits with a shallow copy
- * (same content + order, but a fresh array so downstream pipelines can rely
- * on a non-aliased reference).
- */
-export function filterByStatus(entries: ReadonlyArray<SessionRowDto>, chip: StatusChip): SessionRowDto[] {
-  if (chip === 'all') return entries.slice();
-  return entries.filter(e => e.status === chip);
-}
-
-/** Filter entries by case-insensitive substring against sessionId / title / chatId / workingDir. */
-export function filterBySearch(entries: ReadonlyArray<SessionRowDto>, query: string | undefined): SessionRowDto[] {
-  if (!query) return entries.slice();
-  const needle = query.trim().toLowerCase();
-  if (needle.length === 0) return entries.slice();
-  return entries.filter(e => {
-    const hay = `${e.sessionId} ${e.raw.title ?? ''} ${e.raw.chatId} ${e.raw.workingDir ?? ''}`.toLowerCase();
-    return hay.includes(needle);
-  });
-}
-
-/** Filter entries by CLI id. `undefined` / empty string returns input unchanged. */
-export function filterByCli(entries: ReadonlyArray<SessionRowDto>, cliId: string | undefined): SessionRowDto[] {
-  if (cliId === undefined || cliId === '') return entries.slice();
-  return entries.filter(e => e.cliId === cliId);
-}
-
 const STATUS_ORDER: Record<string, number> = {
   working: 0,
   analyzing: 1,
-  starting: 2,
-  idle: 3,
-  dormant: 4,
-  limited: 5,
-  closed: 6,
+  stalled: 2,
+  starting: 3,
+  idle: 4,
+  dormant: 5,
+  limited: 6,
+  closed: 7,
 };
 
 function statusRank(status: string): number {
@@ -237,13 +202,15 @@ export function composeDetail(row: SessionRow, _nowMs?: number): SessionDetailDt
   const isClosed = row.status === 'closed';
   const isStarting = row.status === 'starting';
   const canCloseNow = !isClosed && !isStarting;
+  const supportsWebTerminal = row.backendType === undefined
+    || backendSupportsWebTerminal(row.backendType);
   // Closed sessions can still carry a stale
   // webPort (closeSession / dashboard close don't null the field), so a
   // simple `webPort != null` check would surface a dead terminal link on
   // the closed detail card. Gate openTerminal on status too — terminals
   // are only meaningful on a live worker.
   const canOpenTerminal =
-    !isClosed && row.webPort !== null && row.webPort !== undefined;
+    supportsWebTerminal && !isClosed && row.webPort !== null && row.webPort !== undefined;
   const locateMode: LocateMode = row.scope === 'chat' ? 'openChat' : 'openTopic';
 
   const actions: SessionActionMatrix = {
@@ -252,7 +219,12 @@ export function composeDetail(row: SessionRow, _nowMs?: number): SessionDetailDt
       enabled: false,
       reasonKey: isStarting ? 'sessions.action.close.starting' : 'sessions.action.close.alreadyClosed',
     },
-    openTerminal: canOpenTerminal ? { enabled: true } : { enabled: false, reasonKey: 'sessions.action.terminal.noPort' },
+    openTerminal: canOpenTerminal ? { enabled: true } : {
+      enabled: false,
+      reasonKey: supportsWebTerminal
+        ? 'sessions.action.terminal.noPort'
+        : 'sessions.action.terminal.unsupported',
+    },
     locate: { enabled: true },
     locateMode,
   };

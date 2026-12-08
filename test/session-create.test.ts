@@ -1,20 +1,20 @@
 import { describe, it, expect } from 'vitest';
 import {
-  normalizeCreateMode,
   normalizeCreateColumn,
   deriveSessionTitleFromContent,
+  deriveCreateGroupName,
+  selectCreateSessionTargets,
   parseSpawnRequest,
+  composeSpawnCodexAppContext,
   composeSpawnUserContent,
+  applyQueuedCodexAppLegacyFallback,
+  mergeQueuedCodexAppTurn,
   buildLeadDispatchPreamble,
   buildCollabNote,
 } from '../src/core/session-create.js';
 
-describe('normalizeCreateMode / normalizeCreateColumn', () => {
+describe('normalizeCreateColumn', () => {
   it('accepts only the valid literals', () => {
-    expect(normalizeCreateMode('all')).toBe('all');
-    expect(normalizeCreateMode('lead')).toBe('lead');
-    expect(normalizeCreateMode('solo')).toBeNull();
-    expect(normalizeCreateMode(123)).toBeNull();
     expect(normalizeCreateColumn('in_progress')).toBe('in_progress');
     expect(normalizeCreateColumn('backlog')).toBe('backlog');
     expect(normalizeCreateColumn('todo')).toBeNull();
@@ -32,8 +32,45 @@ describe('deriveSessionTitleFromContent', () => {
     expect(title.length).toBe(51); // 50 chars + …
     expect(title.endsWith('…')).toBe(true);
   });
+  it('does not split an emoji at the title boundary', () => {
+    const title = deriveSessionTitleFromContent('a'.repeat(49) + '😀x');
+    expect(title.isWellFormed()).toBe(true);
+    expect(title).toBe('a'.repeat(49) + '…');
+  });
+  it('repairs an isolated surrogate in a short title', () => {
+    const title = deriveSessionTitleFromContent('短标题\ud83d');
+    expect(title.isWellFormed()).toBe(true);
+    expect(title).toBe('短标题\ufffd');
+  });
   it('falls back to a placeholder for blank content', () => {
     expect(deriveSessionTitleFromContent('   \n  ')).toBeTruthy();
+  });
+});
+
+describe('deriveCreateGroupName', () => {
+  it('uses the explicit trimmed name when present', () => {
+    expect(deriveCreateGroupName('  自定义群名  ', '内容首行')).toBe('自定义群名');
+  });
+  it('falls back to the first non-empty content line when blank', () => {
+    expect(deriveCreateGroupName('   ', '\n  修复创建会话  \n详情')).toBe('修复创建会话');
+  });
+  it('does not split an emoji at the explicit-name boundary', () => {
+    const name = deriveCreateGroupName('a'.repeat(59) + '😀x', '内容首行');
+    expect(name.isWellFormed()).toBe(true);
+    expect(name).toBe('a'.repeat(59));
+  });
+});
+
+describe('selectCreateSessionTargets', () => {
+  const joined = ['lead', 'sub-a', 'sub-b'];
+  it('Lead mode starts only the Lead even when task content may mention subs', () => {
+    expect(selectCreateSessionTargets('lead', joined, 'lead')).toEqual(['lead']);
+  });
+  it('all mode starts every joined bot', () => {
+    expect(selectCreateSessionTargets('all', joined, 'lead')).toEqual(joined);
+  });
+  it('does not start a Lead that failed to join', () => {
+    expect(selectCreateSessionTargets('lead', ['sub-a'], 'lead')).toEqual([]);
   });
 });
 
@@ -68,6 +105,15 @@ describe('parseSpawnRequest', () => {
     const r = parseSpawnRequest({ ...base, content: huge });
     expect(r.ok).toBe(true);
     if (r.ok) expect(r.value.content.length).toBe(50000);
+  });
+
+  it('does not split an emoji in the explicit title', () => {
+    const r = parseSpawnRequest({ ...base, title: 'a'.repeat(199) + '😀x' });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value.title?.isWellFormed()).toBe(true);
+      expect(r.value.title).toBe('a'.repeat(199));
+    }
   });
 
   it('rejects bad column / role', () => {
@@ -119,6 +165,73 @@ describe('composeSpawnUserContent', () => {
 
   it('collab with no peers degrades to plain content (no note)', () => {
     expect(composeSpawnUserContent({ content: 'solo work', role: 'collab', coworkers: [] })).toBe('solo work');
+  });
+});
+
+describe('Codex App dashboard input composition', () => {
+  it('keeps role metadata separate from the raw dashboard task', () => {
+    const context = composeSpawnCodexAppContext({
+      role: 'lead', coworkers: [{ name: 'Coder', openId: 'ou_c' }],
+    });
+    expect(context).toContain('<botmux_lead_dispatch>');
+    expect(context).toContain('Coder');
+    expect(context).not.toContain('用户原始任务');
+    expect(composeSpawnCodexAppContext({ role: 'solo' })).toBeUndefined();
+  });
+
+  it('same-process activation merges queued and current raw text without leaking wrappers', () => {
+    const merged = mergeQueuedCodexAppTurn({
+      queued: true,
+      queuedText: '最初 dashboard 任务',
+      queuedMessageContext: '<botmux_lead_dispatch>协调信息</botmux_lead_dispatch>',
+      currentText: '群里的第一条补充',
+      currentMessageContext: '<sender>晓雪</sender>',
+    });
+    expect(merged.text).toBe('最初 dashboard 任务\n\n群里的第一条补充');
+    expect(merged.text).not.toContain('botmux_lead_dispatch');
+    expect(merged.messageContext).toBe(
+      '<botmux_lead_dispatch>协调信息</botmux_lead_dispatch>\n\n<sender>晓雪</sender>',
+    );
+  });
+
+  it('drops an incomplete sidecar only for a legacy queued snapshot', () => {
+    const structured = {
+      content: '<user_message>最初任务\n\n开始吧</user_message>',
+      codexAppInput: { text: '开始吧' },
+    };
+    expect(applyQueuedCodexAppLegacyFallback(structured, {
+      queued: true,
+      queuedText: undefined,
+    })).toEqual({ content: structured.content });
+    expect(applyQueuedCodexAppLegacyFallback(structured, {
+      queued: true,
+      queuedText: 42,
+    })).toEqual({ content: structured.content });
+
+    // Presence, not truthiness, identifies the new persisted schema.
+    expect(applyQueuedCodexAppLegacyFallback(structured, {
+      queued: true,
+      queuedText: '',
+    })).toBe(structured);
+    expect(applyQueuedCodexAppLegacyFallback(structured, {
+      queued: false,
+      queuedText: undefined,
+    })).toBe(structured);
+
+    const legacyOnly = { content: structured.content };
+    expect(applyQueuedCodexAppLegacyFallback(legacyOnly, {
+      queued: true,
+      queuedText: undefined,
+    })).toBe(legacyOnly);
+  });
+
+  it('non-queued turns keep the current clean input unchanged', () => {
+    expect(mergeQueuedCodexAppTurn({
+      queued: false,
+      queuedText: '不应出现',
+      currentText: '本轮消息',
+      currentMessageContext: '<sender>A</sender>',
+    })).toEqual({ text: '本轮消息', messageContext: '<sender>A</sender>' });
   });
 });
 

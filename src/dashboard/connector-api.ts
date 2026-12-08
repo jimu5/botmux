@@ -1,16 +1,25 @@
+import { parseAgentAliases } from '../core/agent-template-selector.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { parseEntryAgent } from '../core/entry-agent.js';
+import { validateEntryAgent } from '../core/resolve-entry-agent.js';
 import {
   deleteConnector,
   getConnector,
   listConnectors,
   newConnectorId,
   upsertConnector,
+  connectorPayloadTrustBlocker,
   type ConnectorDefinition,
 } from '../services/connector-store.js';
+import {
+  CONNECTOR_LIFECYCLE_GROUP_NAME_MAX_LENGTH,
+  isValidConnectorLifecycleGroupNameTemplate,
+} from '../services/connector-lifecycle-group-name.js';
 import {
   createWebhookSecret,
   deleteWebhookSecret,
   generateWebhookSecretPlaintext,
+  getWebhookSecret,
   listWebhookSecretRefs,
   setWebhookSecret,
 } from '../services/webhook-key.js';
@@ -25,7 +34,7 @@ import {
   type TriggerLogStats,
 } from '../services/trigger-log-store.js';
 import type { TriggerAction, TriggerErrorCode } from '../services/trigger-types.js';
-import { jsonRes } from './workflow-api.js';
+import { jsonRes } from './http.js';
 
 const DEFAULT_VERIFY_HEADERS = {
   signatureHeader: 'x-botmux-signature',
@@ -103,13 +112,175 @@ function normalizeLifecycleExtractors(v: unknown): ConnectorDefinition['lifecycl
   return { dedupKey: r.dedupKey.trim() };
 }
 
+function normalizeLifecycleGroupName(
+  value: unknown,
+  prior: ConnectorDefinition['lifecycleGroupName'] | undefined,
+): { ok: true; value?: ConnectorDefinition['lifecycleGroupName'] } | { ok: false; error: string } {
+  const raw = record(value ?? prior);
+  const mode = typeof raw.mode === 'string' ? raw.mode : prior?.mode ?? 'default';
+  if (!['default', 'fixed', 'template'].includes(mode)) {
+    return { ok: false, error: 'bad_lifecycle_group_name_mode' };
+  }
+  if (mode === 'default') return { ok: true };
+
+  const text = typeof raw.text === 'string' ? raw.text.trim() : prior?.text?.trim() ?? '';
+  if (!text) return { ok: false, error: 'lifecycle_group_name_required' };
+  if (Array.from(text).length > CONNECTOR_LIFECYCLE_GROUP_NAME_MAX_LENGTH) {
+    return { ok: false, error: 'lifecycle_group_name_too_long' };
+  }
+  if (mode === 'template' && !isValidConnectorLifecycleGroupNameTemplate(text)) {
+    return { ok: false, error: 'lifecycle_group_name_template_invalid' };
+  }
+  return { ok: true, value: { mode: mode as 'fixed' | 'template', text } };
+}
+
+/** Inbound idempotency config. Both knobs are optional and the whole object is
+ *  omitted when neither is set, so existing stores stay byte-identical (and
+ *  header/query carriage needs no config at all — it is always honoured). An
+ *  invalid `keyPath` is dropped rather than rejected: the field only ADDS a
+ *  carriage option, so a typo must not make an otherwise-valid connector
+ *  unsavable. Path syntax matches the dedupKey extractor's own grammar. */
+function normalizeIdempotency(v: unknown): ConnectorDefinition['idempotency'] | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const r = v as Record<string, unknown>;
+  const rawPath = typeof r.keyPath === 'string' ? r.keyPath.trim() : '';
+  const pathPattern = /^(?:\$\.)?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+  const unsafeSegments = new Set(['__proto__', 'prototype', 'constructor']);
+  const keyPath = rawPath && pathPattern.test(rawPath)
+    && (rawPath.startsWith('$.') ? rawPath.slice(2) : rawPath).split('.').every(s => !unsafeSegments.has(s))
+    ? rawPath
+    : undefined;
+  const disabled = r.disabled === true;
+  if (!keyPath && !disabled) return undefined;
+  return { ...(keyPath ? { keyPath } : {}), ...(disabled ? { disabled: true } : {}) };
+}
+
+function normalizeTopicMessage(
+  value: unknown,
+  prior: ConnectorDefinition['topicMessage'] | undefined,
+): { ok: true; value: NonNullable<ConnectorDefinition['topicMessage']> } | { ok: false; error: string } {
+  const raw = record(value ?? prior);
+  const mode = typeof raw.mode === 'string' ? raw.mode : prior?.mode ?? 'default';
+  if (!['default', 'custom', 'template', 'none'].includes(mode)) {
+    return { ok: false, error: 'bad_topic_message_mode' };
+  }
+  if (mode !== 'custom' && mode !== 'template') {
+    return { ok: true, value: { mode } as NonNullable<ConnectorDefinition['topicMessage']> };
+  }
+
+  const text = typeof raw.text === 'string' ? raw.text.trim() : prior?.text?.trim() ?? '';
+  if (!text) return { ok: false, error: mode === 'template' ? 'topic_message_template_required' : 'topic_message_required' };
+  if (Array.from(text).length > 200) {
+    return { ok: false, error: mode === 'template' ? 'topic_message_template_too_long' : 'topic_message_too_long' };
+  }
+  if (mode === 'custom') return { ok: true, value: { mode: 'custom', text } };
+
+  const extractorsInput = raw.extractors ?? (prior?.mode === 'template' ? prior.extractors : undefined) ?? {};
+  if (!extractorsInput || typeof extractorsInput !== 'object' || Array.isArray(extractorsInput)) {
+    return { ok: false, error: 'topic_message_template_extractors_invalid' };
+  }
+  const extractorEntries = Object.entries(extractorsInput as Record<string, unknown>);
+  if (extractorEntries.length > 20) return { ok: false, error: 'topic_message_template_extractors_too_many' };
+
+  const extractors: NonNullable<ConnectorDefinition['topicMessage']>['extractors'] = {};
+  const aliasPattern = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+  const pathPattern = /^(?:\$\.)?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+  const unsafePathSegments = new Set(['__proto__', 'prototype', 'constructor']);
+  const validPath = (path: string): boolean => {
+    if (!pathPattern.test(path)) return false;
+    const normalized = path.startsWith('$.') ? path.slice(2) : path;
+    return normalized.split('.').every(segment => !unsafePathSegments.has(segment));
+  };
+
+  for (const [alias, value] of extractorEntries) {
+    if (!aliasPattern.test(alias) || !value || typeof value !== 'object' || Array.isArray(value)) {
+      return { ok: false, error: 'topic_message_template_extractor_invalid' };
+    }
+    const extractor = value as Record<string, unknown>;
+    const path = typeof extractor.path === 'string' ? extractor.path.trim() : '';
+    const kind = extractor.kind;
+    const identityPath = typeof extractor.identityPath === 'string' ? extractor.identityPath.trim() : undefined;
+    const namePath = typeof extractor.namePath === 'string' ? extractor.namePath.trim() : undefined;
+    if (!validPath(path) || (kind !== 'text' && kind !== 'mention')) {
+      return { ok: false, error: 'topic_message_template_extractor_invalid' };
+    }
+    if (kind === 'text' && (identityPath || namePath)) {
+      return { ok: false, error: 'topic_message_template_extractor_invalid' };
+    }
+    if ((identityPath && !validPath(identityPath)) || (namePath && !validPath(namePath))) {
+      return { ok: false, error: 'topic_message_template_extractor_invalid' };
+    }
+    extractors[alias] = {
+      path,
+      kind,
+      ...(identityPath ? { identityPath } : {}),
+      ...(namePath ? { namePath } : {}),
+    };
+  }
+
+  const tokenPattern = /{{\s*(?:(mention)\s+)?([A-Za-z][A-Za-z0-9_.-]{0,63})\s*}}/g;
+  const stripped = text.replace(tokenPattern, (_token, mention: string | undefined, alias: string) => {
+    if (alias === 'source') return mention ? '{{invalid}}' : '';
+    const extractor = extractors[alias];
+    if (!extractor) return '{{missing}}';
+    if ((mention ? 'mention' : 'text') !== extractor.kind) return '{{mismatch}}';
+    return '';
+  });
+  if (stripped.includes('{{') || stripped.includes('}}')) {
+    return { ok: false, error: 'topic_message_template_token_invalid' };
+  }
+  return { ok: true, value: { mode: 'template', text, extractors } };
+}
+
+function sameStringSet(left: string[] | undefined, right: string[] | undefined): boolean {
+  return JSON.stringify([...new Set(left ?? [])].sort())
+    === JSON.stringify([...new Set(right ?? [])].sort());
+}
+
+function sameConnectorTarget(
+  left: ConnectorDefinition['target'],
+  right: ConnectorDefinition['target'],
+): boolean {
+  return left.mode === right.mode
+    && left.kind === right.kind
+    && left.botId === right.botId
+    && left.chatId === right.chatId
+    && left.workflowId === right.workflowId
+    && sameStringSet(left.botIds, right.botIds)
+    && sameStringSet(left.allowChats, right.allowChats);
+}
+
+/** Human-readable reasons for normalize errors whose code alone does not tell
+ *  the API caller what to change. */
+const NORMALIZE_ERROR_MESSAGES: Record<string, string> = {
+  trust_payload_requires_turn_target:
+    'promptEnvelope.trustPayload only applies to turn connectors; legacy workflow targets never render a trusted payload.',
+  trust_payload_requires_verification:
+    'promptEnvelope.trustPayload can only be enabled on a connector verified by token or hmac-sha256 with a stored secret: '
+    + 'a trusted payload is executed as instructions, so unauthenticated deliveries must not be able to reach it.',
+};
+
+function normalizeErrorBody(error: string): { ok: false; error: string; message?: string } {
+  const message = NORMALIZE_ERROR_MESSAGES[error];
+  return message ? { ok: false, error, message } : { ok: false, error };
+}
+
 function normalizeConnectorInput(
   raw: unknown,
-  opts: { id?: string; prior?: ConnectorDefinition | null; secretRef?: string },
+  opts: {
+    id?: string;
+    prior?: ConnectorDefinition | null;
+    secretRef?: string;
+    /** This request will (re)write the secret after validation (PUT with
+     *  `secret` / `rotateSecret`): count it as present for the trust gate, so
+     *  a trusted connector whose secret went missing can still be repaired. */
+    secretWillBeWritten?: boolean;
+  },
 ): { ok: true; connector: ConnectorDefinition } | { ok: false; error: string } {
   const body = record(raw);
   const c = record(body.connector ?? body);
   const prior = opts.prior ?? null;
+  const targetProvided = hasOwn(c, 'target');
   const verify = record(c.verify ?? prior?.verify);
   const target = record(c.target ?? prior?.target);
   const promptEnvelope = record(c.promptEnvelope ?? prior?.promptEnvelope);
@@ -117,6 +288,12 @@ function normalizeConnectorInput(
   const rateLimitCleared = c.rateLimit === null;
   const rateLimit = rateLimitCleared ? null : record(c.rateLimit ?? prior?.rateLimit);
   const id = opts.id ?? (typeof c.id === 'string' && c.id.trim() ? c.id.trim() : prior?.id ?? newConnectorId());
+  // The reserved id blocks new connectors and renames onto it, but a connector
+  // persisted before the reservation keeps the same id for PUT maintenance
+  // (name/target edits, secret rotation); its webhook URLs must stay workable.
+  const touchesReservedId = id.toLowerCase() === 'plugin';
+  const isSamePersistedConnector = prior !== null && prior.id === id;
+  if (touchesReservedId && !isSamePersistedConnector) return { ok: false, error: 'reserved_connector_id' };
   const name = typeof c.name === 'string' && c.name.trim() ? c.name.trim() : prior?.name;
   if (!name) return { ok: false, error: 'name_required' };
 
@@ -126,6 +303,35 @@ function normalizeConnectorInput(
   if (!['turn', 'workflow'].includes(targetKind)) return { ok: false, error: 'bad_target_kind' };
   const botId = typeof target.botId === 'string' && target.botId.trim() ? target.botId.trim() : prior?.target.botId;
   if (!botId) return { ok: false, error: 'target_bot_required' };
+  let agent = prior?.target.agent;
+  if (targetProvided && hasOwn(target, 'agent')) {
+    try {
+      agent = parseEntryAgent(target.agent);
+      if (agent && targetKind !== 'turn') return { ok: false, error: 'agent_requires_turn_target' };
+      if (agent && JSON.stringify(agent) !== JSON.stringify(prior?.target.agent)) validateEntryAgent(agent);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'invalid_entry_agent' };
+    }
+  }
+  let agentAliases = prior?.target.agentAliases;
+  let agentAliasPath = prior?.target.agentAliasPath;
+  try {
+    if (hasOwn(target, 'agentAliases')) {
+      agentAliases = parseAgentAliases(target.agentAliases);
+      for (const item of agentAliases ?? []) {
+        if (!prior?.target.agentAliases?.some(old => old.agentId === item.agentId)) {
+          validateEntryAgent({ kind: 'template', agentId: item.agentId });
+        }
+      }
+    }
+    if (hasOwn(target, 'agentAliasPath')) {
+      const path = target.agentAliasPath;
+      if (path != null && (typeof path !== 'string' || !/^(?:\$\.)?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(path))) throw new Error('Invalid Agent alias field path');
+      agentAliasPath = path ?? undefined;
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'invalid_agent_alias' };
+  }
   const botIds = hasOwn(target, 'botIds')
     ? Array.from(new Set(stringList(target.botIds).map(x => x.trim()).filter(Boolean)))
     : prior?.target.botIds;
@@ -143,6 +349,10 @@ function normalizeConnectorInput(
       ? (prior?.lifecycleExtractors ?? null)
       : normalizeLifecycleExtractors(c.lifecycleExtractors))
     : null;
+  const lifecycleGroupName = targetMode === 'new-group'
+    ? normalizeLifecycleGroupName(c.lifecycleGroupName, prior?.lifecycleGroupName)
+    : null;
+  if (lifecycleGroupName && !lifecycleGroupName.ok) return lifecycleGroupName;
 
   const secretRef =
     opts.secretRef ||
@@ -154,6 +364,14 @@ function normalizeConnectorInput(
     verify.type === 'hmac-sha256' || verify.type === 'token'
       ? verify.type
       : prior?.verify.type ?? 'token';
+  const topicMessage = normalizeTopicMessage(c.topicMessage, prior?.topicMessage);
+  if (!topicMessage.ok) return topicMessage;
+  if (c.hideThinking !== undefined && typeof c.hideThinking !== 'boolean') {
+    return { ok: false, error: 'invalid_hide_thinking' };
+  }
+  if (c.hideThinking === true && targetKind !== 'turn') {
+    return { ok: false, error: 'hide_thinking_requires_turn_target' };
+  }
 
   const now = new Date().toISOString();
   const next: ConnectorDefinition = {
@@ -174,10 +392,12 @@ function normalizeConnectorInput(
         : prior?.verify.nonceHeader ?? DEFAULT_VERIFY_HEADERS.nonceHeader,
       toleranceSeconds: positiveInt(verify.toleranceSeconds, prior?.verify.toleranceSeconds ?? DEFAULT_VERIFY_HEADERS.toleranceSeconds, 30, 86_400),
     },
-    target: {
+    target: prior?.target.kind === 'workflow' && !targetProvided ? { ...prior.target } : {
       mode: targetMode as ConnectorDefinition['target']['mode'],
       kind: targetKind as ConnectorDefinition['target']['kind'],
       botId,
+      ...(agentAliases && targetKind === 'turn' ? { agentAliases, ...(agentAliasPath ? { agentAliasPath } : {}) } : {}),
+      ...(agent && targetKind === 'turn' ? { agent } : {}),
       ...(botIds && botIds.length > 0 ? { botIds: botIds.includes(botId) ? botIds : [botId, ...botIds] } : {}),
       ...(chatId ? { chatId } : {}),
       ...(targetMode === 'dynamic'
@@ -199,13 +419,25 @@ function normalizeConnectorInput(
       ...(typeof promptEnvelope.instruction === 'string'
         ? (promptEnvelope.instruction.trim() ? { instruction: promptEnvelope.instruction.trim().slice(0, 8000) } : {})
         : prior?.promptEnvelope.instruction ? { instruction: prior.promptEnvelope.instruction } : {}),
+      // Default off; only persisted when on so existing stores stay byte-identical.
+      ...(bool(promptEnvelope.trustPayload, prior?.promptEnvelope.trustPayload === true) ? { trustPayload: true } : {}),
     },
+    topicMessage: topicMessage.value,
+    ...(targetKind === 'turn' && (c.hideThinking ?? prior?.hideThinking) === true ? { hideThinking: true } : {}),
+    ...(bool(c.suppressFinalOutput, prior?.suppressFinalOutput ?? false) ? { suppressFinalOutput: true } : {}),
     loggingPolicy: {
       storePayload: bool(loggingPolicy.storePayload, prior?.loggingPolicy.storePayload ?? true),
       storeHeaders: bool(loggingPolicy.storeHeaders, prior?.loggingPolicy.storeHeaders ?? true),
       retentionDays: positiveInt(loggingPolicy.retentionDays, prior?.loggingPolicy.retentionDays ?? 14, 1, 365),
     },
     lifecycleExtractors,
+    ...(lifecycleGroupName?.ok && lifecycleGroupName.value ? { lifecycleGroupName: lifecycleGroupName.value } : {}),
+    // Absent in the request → keep whatever the stored connector had (a PATCH
+    // that doesn't mention idempotency must not silently turn it off).
+    ...(() => {
+      const idempotency = c.idempotency === undefined ? prior?.idempotency : normalizeIdempotency(c.idempotency);
+      return idempotency ? { idempotency } : {};
+    })(),
     ...(rateLimitCleared ? {} : rateLimit && Object.keys(rateLimit).length > 0 ? {
       rateLimit: {
         windowSeconds: positiveInt(rateLimit.windowSeconds, prior?.rateLimit?.windowSeconds ?? 60, 1, 86_400),
@@ -215,6 +447,31 @@ function normalizeConnectorInput(
     createdAt: prior?.createdAt ?? now,
     updatedAt: prior?.updatedAt ?? now,
   };
+
+  // Workflow targets belong to the retiring v2 engine. Keep existing assets
+  // maintainable during the migration window, but never create a new entry,
+  // convert a turn connector into one, or let an existing workflow connector
+  // drift to a different target. Non-target fields (name, prompt, secret,
+  // enabled state, logging policy, etc.) remain editable.
+  if (!prior && next.target.kind === 'workflow') {
+    return { ok: false, error: 'legacy_workflow_connector_creation_disabled' };
+  }
+  if (prior?.target.kind === 'turn' && next.target.kind === 'workflow') {
+    return { ok: false, error: 'legacy_workflow_connector_creation_disabled' };
+  }
+  if (prior?.target.kind === 'workflow' && !sameConnectorTarget(next.target, prior.target)) {
+    return { ok: false, error: 'legacy_workflow_connector_target_immutable' };
+  }
+  if (next.promptEnvelope.trustPayload) {
+    // Only turn targets render through the trusted prompt; refuse it elsewhere
+    // rather than show a setting that silently does nothing.
+    if (next.target.kind !== 'turn') return { ok: false, error: 'trust_payload_requires_turn_target' };
+    const blocker = connectorPayloadTrustBlocker(
+      next,
+      opts.secretWillBeWritten === true || !!getWebhookSecret(next.verify.secretRef),
+    );
+    if (blocker) return { ok: false, error: blocker };
+  }
   return { ok: true, connector: next };
 }
 
@@ -309,7 +566,7 @@ export async function handleConnectorApi(
       const normalized = normalizeConnectorInput(body, { secretRef: record.ref });
       if (!normalized.ok) {
         deleteWebhookSecret(record.ref);
-        jsonRes(res, 400, { ok: false, error: normalized.error });
+        jsonRes(res, 400, normalizeErrorBody(normalized.error));
         return true;
       }
       const connector = upsertConnector(normalized.connector);
@@ -338,6 +595,19 @@ export async function handleConnectorApi(
       }
       try {
         const body = await readJsonBody<any>(req);
+        // Validate the complete update before rotating the secret. In
+        // particular, a rejected legacy-workflow target mutation must not
+        // leave behind an otherwise successful credential side effect.
+        const preflight = normalizeConnectorInput({ ...body, id }, {
+          id,
+          prior,
+          secretRef: prior.verify.secretRef,
+          secretWillBeWritten: (typeof body.secret === 'string' && !!body.secret) || body.rotateSecret === true,
+        });
+        if (!preflight.ok) {
+          jsonRes(res, 400, normalizeErrorBody(preflight.error));
+          return true;
+        }
         let generatedSecret: string | undefined;
         let secretRef: string | undefined;
         let plaintextForUrl: string | undefined;
@@ -353,7 +623,7 @@ export async function handleConnectorApi(
         }
         const normalized = normalizeConnectorInput({ ...body, id }, { id, prior, secretRef });
         if (!normalized.ok) {
-          jsonRes(res, 400, { ok: false, error: normalized.error });
+          jsonRes(res, 400, normalizeErrorBody(normalized.error));
           return true;
         }
         const connector = upsertConnector(normalized.connector);

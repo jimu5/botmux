@@ -1,8 +1,9 @@
+import type React from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { DropdownMenu, LoadingState, dropdownLabel } from './dashboard-components.js';
 import { jget } from './dashboard-api.js';
-import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { useT } from './react-hooks.js';
+import { copyText } from './clipboard.js';
 
 type LogStatus = '' | 'ok' | 'error';
 type TimeWindow = '24h' | '7d' | '30d' | 'all';
@@ -109,7 +110,7 @@ function formatBytes(value: number | undefined): string {
   return `${(value / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function JsonBlock(props: { value: unknown; empty: string; fullHeight?: boolean }): JSX.Element {
+function JsonBlock(props: { value: unknown; empty: string; fullHeight?: boolean }): React.JSX.Element {
   if (props.value === undefined || props.value === null) return <p className="webhook-log-detail-empty">{props.empty}</p>;
   if (typeof props.value === 'object' && !Array.isArray(props.value) && Object.keys(props.value as object).length === 0) {
     return <p className="webhook-log-detail-empty">{props.empty}</p>;
@@ -117,7 +118,7 @@ function JsonBlock(props: { value: unknown; empty: string; fullHeight?: boolean 
   return <pre className={`webhook-log-json${props.fullHeight ? ' full-height' : ''}`}><code>{JSON.stringify(props.value, null, 2)}</code></pre>;
 }
 
-function TargetFacts(props: { value: TriggerLogEntry['target'] }): JSX.Element {
+function TargetFacts(props: { value: TriggerLogEntry['target'] }): React.JSX.Element {
   const items = [
     ['kind', props.value?.kind],
     ['mode', props.value?.mode],
@@ -146,11 +147,11 @@ function LogFilterMenu<T extends string>(props: {
   value: T;
   options: Array<{ value: T; label: ReactNode }>;
   onChange(value: T): void;
-}): JSX.Element {
+}): React.JSX.Element {
   return (
     <DropdownMenu
       id={props.id}
-      className="webhook-log-filter-menu"
+      className="webhook-log-filter-menu dashboard-toolbar-menu"
       ariaLabel={props.label}
       style={{ width: '100%', minWidth: 0 }}
       value={props.value}
@@ -161,7 +162,7 @@ function LogFilterMenu<T extends string>(props: {
   );
 }
 
-function MetricCard(props: { label: string; value: string | number; tone?: 'ok' | 'error'; hint?: string }): JSX.Element {
+function MetricCard(props: { label: string; value: string | number; tone?: 'ok' | 'error'; hint?: string }): React.JSX.Element {
   return (
     <article className={`card webhook-log-metric${props.tone ? ` ${props.tone}` : ''}`}>
       <span>{props.label}</span>
@@ -171,10 +172,12 @@ function MetricCard(props: { label: string; value: string | number; tone?: 'ok' 
   );
 }
 
-export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Element {
+export function WebhookLogsContent(props: { embedded?: boolean } = {}): React.JSX.Element {
   const tr = useT();
   const mountedRef = useRef(false);
   const logsRef = useRef<TriggerLogEntry[]>([]);
+  const requestId = useRef(0);
+  const pendingRequest = useRef(false);
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [logs, setLogs] = useState<TriggerLogEntry[]>([]);
   const [summary, setSummary] = useState<TriggerLogSummary>(EMPTY_SUMMARY);
@@ -185,7 +188,8 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
   const [hasMore, setHasMore] = useState(false);
   const [total, setTotal] = useState(0);
   const [error, setError] = useState('');
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<TriggerLogEntry | null>(null);
+  const [browsingHistory, setBrowsingHistory] = useState(false);
 
   const connectorNames = useMemo(() => new Map(connectors.map(connector => [connector.id, connector.name])), [connectors]);
   const selected = useMemo(() => logs.find(log => log.triggerId === selectedId) ?? logs[0] ?? null, [logs, selectedId]);
@@ -205,7 +209,13 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
     { value: 'all' as TimeWindow, label: tr('webhookLogs.allTime') },
   ], [tr]);
 
-  const load = useCallback(async (append = false, quiet = false) => {
+  const load = useCallback(async (mode: 'first' | 'next' | 'refresh' | 'poll') => {
+    const append = mode === 'next';
+    const quiet = mode === 'refresh' || mode === 'poll';
+    // A background poll must not supersede an explicit refresh or next page.
+    if (mode === 'poll' && pendingRequest.current) return;
+    const id = ++requestId.current;
+    pendingRequest.current = true;
     quiet ? setRefreshing(true) : setLoading(true);
     setError('');
     const offset = append ? logsRef.current.length : 0;
@@ -218,12 +228,13 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
         jget(`/api/trigger-logs?${params}`),
         append ? Promise.resolve(null) : jget(`/api/trigger-logs/summary?${summaryParams}`),
       ]);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || id !== requestId.current) return;
       if (logResult.status !== 200) throw new Error(String(logResult.body?.error || logResult.status));
       const next = Array.isArray(logResult.body?.logs) ? logResult.body.logs as TriggerLogEntry[] : [];
       const merged = append ? [...logsRef.current, ...next] : next;
       logsRef.current = merged;
       setLogs(merged);
+      setBrowsingHistory(append && offset > 0);
       setTotal(Number(logResult.body?.total ?? next.length));
       setHasMore(logResult.body?.hasMore === true);
       if (!append) {
@@ -231,9 +242,10 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
         setSelectedId(current => next.some(log => log.triggerId === current) ? current : (next[0]?.triggerId ?? null));
       }
     } catch (cause: any) {
-      if (mountedRef.current) setError(cause?.message || tr('webhookLogs.loadFailed'));
+      if (mountedRef.current && id === requestId.current) setError(cause?.message || tr('webhookLogs.loadFailed'));
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && id === requestId.current) {
+        pendingRequest.current = false;
         setLoading(false);
         setRefreshing(false);
       }
@@ -249,20 +261,39 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
   }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => void load(false), filters.query ? 260 : 0);
-    return () => clearTimeout(timer);
+    // The selected request and its copy action belong to these exact filters,
+    // including the debounce window before the replacement request starts.
+    logsRef.current = [];
+    setLogs([]);
+    setSelectedId(null);
+    setBrowsingHistory(false);
+    setSummary(EMPTY_SUMMARY);
+    setTotal(0);
+    setHasMore(false);
+    setError('');
+    setRefreshing(false);
+    setLoading(true);
+    const timer = setTimeout(() => void load('first'), filters.query ? 260 : 0);
+    return () => {
+      clearTimeout(timer);
+      requestId.current++;
+      pendingRequest.current = false;
+    };
   }, [filters, load]);
 
   useEffect(() => {
-    const timer = setInterval(() => void load(false, true), 15_000);
+    // Keep the selected older request in view until the reader refreshes.
+    if (browsingHistory) return;
+    const timer = setInterval(() => void load('poll'), 15_000);
     return () => clearInterval(timer);
-  }, [load]);
+  }, [load, browsingHistory]);
 
   async function copySelected(): Promise<void> {
     if (!selected) return;
-    await navigator.clipboard?.writeText(JSON.stringify(selected, null, 2));
-    setCopied(true);
-    setTimeout(() => mountedRef.current && setCopied(false), 1200);
+    const didCopy = await copyText(JSON.stringify(selected, null, 2), tr('webhookLogs.copyJson'));
+    if (!didCopy) return;
+    setCopied(selected);
+    setTimeout(() => mountedRef.current && setCopied(previous => previous === selected ? null : previous), 1200);
   }
 
   const payloadMessage = selected?.request?.payloadOmittedReason === 'disabled'
@@ -281,7 +312,7 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
             <p className="webhook-log-heading-copy">{tr('webhookLogs.subtitle')}</p>
           </div>
           <div className="page-heading-actions">
-            <span className={`webhook-log-live${refreshing ? ' refreshing' : ''}`}><i />{tr('webhookLogs.autoRefresh')}</span>
+            <span className={`webhook-log-live${refreshing ? ' refreshing' : ''}`}><i />{tr(browsingHistory ? 'webhookLogs.browsingHistory' : 'webhookLogs.autoRefresh')}</span>
             <a className="button page-primary-action" href="#/connectors">{tr('webhookLogs.manage')}</a>
           </div>
         </div>
@@ -311,7 +342,7 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
         <LogFilterMenu id="webhook-log-connector" label={tr('webhookLogs.connector')} value={filters.connectorId} options={connectorOptions} onChange={connectorId => setFilters(current => ({ ...current, connectorId }))} />
         <LogFilterMenu id="webhook-log-status" label={tr('webhookLogs.status')} value={filters.status} options={statusOptions} onChange={status => setFilters(current => ({ ...current, status }))} />
         <LogFilterMenu id="webhook-log-window" label={tr('webhookLogs.timeRange')} value={filters.timeWindow} options={timeOptions} onChange={timeWindow => setFilters(current => ({ ...current, timeWindow }))} />
-        <button type="button" className="ghost webhook-log-refresh" disabled={refreshing} onClick={() => void load(false, true)}>{tr('webhookLogs.refresh')}</button>
+        <button type="button" className="ghost webhook-log-refresh" disabled={refreshing} onClick={() => void load('refresh')}>{tr('webhookLogs.refresh')}</button>
       </form>
 
       {error ? <p className="err webhook-log-error">{tr('webhookLogs.loadFailed')}: {error}</p> : null}
@@ -349,7 +380,7 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
               );
             })}
           </div>
-          {hasMore ? <button type="button" className="ghost webhook-log-more" disabled={loading} onClick={() => void load(true)}>{tr('webhookLogs.loadMore')}</button> : null}
+          {hasMore ? <button type="button" className="ghost webhook-log-more" disabled={loading} onClick={() => void load('next')}>{tr('webhookLogs.loadMore')}</button> : null}
         </article>
 
         <article className="card webhook-log-detail-panel">
@@ -361,7 +392,7 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
                   <h2>{connectorNames.get(selected.connectorId || '') || selected.connectorId || tr('webhookLogs.unknownConnector')}</h2>
                   <p>{formatDate(selected.createdAt)} · {selected.request?.method || 'POST'} {selected.request?.path || '/webhook/…'}</p>
                 </div>
-                <button type="button" className="ghost" onClick={() => void copySelected()}>{copied ? tr('webhookLogs.copied') : tr('webhookLogs.copyJson')}</button>
+                <button type="button" className="ghost" onClick={() => void copySelected()}>{copied === selected ? tr('webhookLogs.copied') : tr('webhookLogs.copyJson')}</button>
               </header>
 
               {selected.error ? <div className="webhook-log-failure"><strong>{selected.errorCode || tr('webhookLogs.failureReason')}</strong><span>{selected.error}</span></div> : null}
@@ -405,8 +436,4 @@ export function WebhookLogsContent(props: { embedded?: boolean } = {}): JSX.Elem
   return props.embedded
     ? <section className="webhook-logs-content webhook-logs-panel">{body}</section>
     : <section className="page webhook-logs-content webhook-logs-page">{body}</section>;
-}
-
-export function renderWebhookLogsPage(root: HTMLElement): PageDisposer {
-  return mountReactPage(root, <WebhookLogsContent />);
 }

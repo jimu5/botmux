@@ -7,7 +7,7 @@
  * place so host commands do not hand-roll goal-mode env/layout details.
  */
 
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { createEphemeralPool, type EphemeralPoolDeps } from './ephemeral-pool.js';
@@ -22,13 +22,27 @@ import {
   type ValidateManifest,
   type WorkerSessionInfo,
 } from './contract.js';
+import type { V3ArchitectBotAssignment, V3RosterBot, V3SketchAssignee } from './bot-assignment.js';
 
 const ARCHITECT_NODE_ID = 'architect';
-const ARCHITECT_ATTEMPT_ID = 'architect/attempts/001';
+const MAX_UNAVAILABLE_CHARS = 200;
+const ATTEMPT_NUMBER_RE = /^\d{3,}$/;
+/** Bounds on the previous attempt's problems quoted back to the Architect. */
+const MAX_PREVIOUS_PROBLEMS = 20;
+const MAX_PREVIOUS_PROBLEM_CHARS = 500;
+
+export interface ArchitectAttempt {
+  /** e.g. `architect/attempts/002`; the pool derives the worker's sessionId
+   *  (and so its tmux session name) from it. */
+  attemptId: string;
+  attemptDir: string;
+}
 
 export interface RunArchitectInput {
   runId: string;
   runDir: string;
+  /** From {@link allocateArchitectAttempt}: a fresh, empty directory. */
+  attempt: ArchitectAttempt;
   specPath: string;
   specJsonPath: string;
   botSnapshot: BotSnapshot;
@@ -41,6 +55,13 @@ export interface RunArchitectInput {
   runNode?: RunNode;
   resolveLarkAppSecret?: EphemeralPoolDeps['resolveLarkAppSecret'];
   validateManifest?: ValidateManifest;
+  /** Present only when the run's goal nodes will be handed to bots in the
+   *  group chat (design 2026-11-03 §6): the roster to assign from. Absent =
+   *  today's prompt, unchanged. */
+  botAssignment?: V3ArchitectBotAssignment;
+  /** Why the host turned down the previous attempt of this run (the problems
+   *  it left in grill.state.json), so this attempt can fix them. */
+  previousProblems?: readonly string[];
 }
 
 export interface RunArchitectResult {
@@ -52,7 +73,12 @@ export interface RunArchitectResult {
   sessionInfo?: WorkerSessionInfo;
 }
 
-export function buildArchitectGoal(specPath: string, specJsonPath: string): string {
+export function buildArchitectGoal(
+  specPath: string,
+  specJsonPath: string,
+  botAssignment?: V3ArchitectBotAssignment,
+  previousProblems?: readonly string[],
+): string {
   const sketchFields = [
     'sketchId',
     'goal',
@@ -61,6 +87,7 @@ export function buildArchitectGoal(specPath: string, specJsonPath: string): stri
     'acceptance',
     'risk_gate',
     'unknowns',
+    ...(botAssignment ? ['assignee'] : []),
   ].join(', ');
   return [
     'You are the botmux v3 workflow architect.',
@@ -73,21 +100,39 @@ export function buildArchitectGoal(specPath: string, specJsonPath: string): stri
     `- Read the canonical spec first; it must use schemaVersion ${SPEC_SCHEMA_VERSION}. Use the narrative spec only for context.`,
     `- Each node sketch has these fields: ${sketchFields}.`,
     '- Compile the spec into a valid botmux v3 DAG JSON.',
-    '- Write exactly two primary files under the output directory:',
-    '  1. dag.json',
-    '  2. architect-notes.md',
+    '- Resolve the exact output directory from `$BOTMUX_GOAL_OUTPUT_DIR`; do not infer it from `$BOTMUX_GOAL_MANIFEST_PATH`, the attempt directory, or previous runs.',
+    '- Write exactly two primary files under `$BOTMUX_GOAL_OUTPUT_DIR`:',
+    '  1. `$BOTMUX_GOAL_OUTPUT_DIR/dag.json`',
+    '  2. `$BOTMUX_GOAL_OUTPUT_DIR/architect-notes.md`',
+    '- Write the manifest only to `$BOTMUX_GOAL_MANIFEST_PATH`. Every `files[].path` in the manifest is relative to `$BOTMUX_GOAL_OUTPUT_DIR`, not relative to the manifest directory.',
     '- Do not start or run the workflow. Do not call botmux v3 run.',
     '- The host will validate dag.json with botmux v3 DAG validation and ask the human to review it.',
     '',
     'dag.json requirements:',
-    '- Use the v3 DAG schema: { runId, nodes: [{ id, type:"goal", goal, bot?, depends, inputs, timeoutSec?, humanGate?, resultSchema?, triggerRule? }] }.',
-    '- Convert each spec node sketch into one goal node unless the spec explicitly says to merge or drop it.',
+    '- Use the v3 DAG schema: { "schemaVersion": 2, runId, nodes: [ goal | host | loop ] }.',
+    '- Convert each spec node sketch into one goal node unless it is one of the narrow deterministic host effects below, or the spec explicitly says to merge/drop it.',
     '- Treat input_needs as free-text requirements, NOT as pre-authored edges. Infer depends/inputs only when the dependency is justified by the spec.',
-    '- An inputs entry may select ONE named product instead of the whole manifest: { "from": "<nodeId>", "select": { "name": "<manifest file name>" } } (or { "path": ... }). Prefer a selector when the downstream goal only needs a specific file — it keeps the worker\'s context small.',
+    '- Public artifact contract: a producing goal node declares `"outputs": { "<stable-output-key>": { "path": "relative/file.json", "kind": "json" } }` for every file consumed downstream.',
+    '- A consuming node references one public product as `{ "from": "<nodeId>", "output": "<stable-output-key>" }`. The key is the stable interface; Manifest name is presentation-only.',
+    '- Do not emit legacy `select.name` or `select.path` in schemaVersion 2. Use `{from}` only when the downstream intentionally consumes the entire manifest.',
+    '- Every declared output is required: make the node goal explicitly require writing that path and listing it in the success Manifest with the declared kind. Extra private Manifest files are allowed.',
     '- Preserve risk_gate=true as a humanGate prompt on the corresponding node.',
     '- Estimate a per-node timeoutSec from the task size — err on the GENEROUS side (completion is detected early via the manifest, so an oversized budget costs nothing): quick single-file edits ~600, typical research/writing ~1800, long research / refactor / audit tasks 3600-7200. Hard ceiling 14400 (4h). Omit it only for trivially small nodes (default is 1800).',
     '- Keep node ids path-safe: [A-Za-z0-9._-].',
     '- Ensure the graph is acyclic and every inputs.from also appears in depends.',
+    '',
+    'Deterministic external effects (type:"host"):',
+    '- Use a host node ONLY for one of: feishu-send, feishu-reply, botmux-schedule. Shape: { id, type:"host", executor, depends, inputs:[], input:<JSON>, humanGate:{prompt} }. It has no goal/bot/override/resultSchema/revisitTo.',
+    '- Every host node MUST have a runtime humanGate. The prompt is static; the runtime automatically appends a trusted preview + hash of the exact frozen provider input. Never interpolate dynamic data into humanGate.prompt.',
+    '- Keep host humanGate approval semantics fixed: use the default options, or explicitly set options containing "approve" with approveOptions exactly ["approve"]. Never authorize a custom-labelled/reject choice.',
+    '- Host input supports exact typed refs {"$ref":"context.chatId"}, {"$ref":"context.larkAppId"}, {"$ref":"context.rootMessageId"}, {"$ref":"<dependency>.result.<field>"}. A result source MUST also be in depends and MUST emit result.json.',
+    '- `${...}` inside host input strings is scalar-only. Prefer exact $ref for whole values/objects/arrays.',
+    '- feishu-send identity must come from context.larkAppId + context.chatId; feishu-reply from context.larkAppId + context.rootMessageId. Do not hard-code or parameterize chat identity.',
+    '- feishu-send input: `{ larkAppId:{"$ref":"context.larkAppId"}, chatId:{"$ref":"context.chatId"}, content:<string>, msgType?:<string> }`.',
+    '- feishu-reply input: `{ larkAppId:{"$ref":"context.larkAppId"}, rootMessageId:{"$ref":"context.rootMessageId"}, content:<string>, msgType?:<string>, replyInThread?:<boolean> }`.',
+    '- Never put `botmux send`, `botmux reply`, direct Feishu/Lark OpenAPI send/reply, or `bytedcli feishu ...` messaging commands in a goal node. Goal nodes only write artifacts such as result.json/final_message.md; add a downstream feishu-send/feishu-reply host node for the notification.',
+    '- botmux-schedule input: `{ name:<string>, schedule:<string>, prompt:<string>, workingDir:<string>, larkAppId:{"$ref":"context.larkAppId"}, chatId:{"$ref":"context.chatId"}, chatType:{"$ref":"context.chatType"}, rootMessageId?:{"$ref":"context.rootMessageId"}, ownerOpenId?:{"$ref":"context.initiatorOpenId"}, scope?:"thread"|"chat", executionPosition?:"top-level"|"topic"|"new-topic"|"task", topicTitle?:<string>, silent?:<boolean>, repeat?:{times:number|null} }`. OMIT `parsed`: runtime derives and freezes it once per run. `ownerOpenId`, when included, MUST be the exact `{"$ref":"context.initiatorOpenId"}` — never a literal or a params ref (the scheduled turns run authenticated as that identity); omit it for ownerless templates. `topic` requires rootMessageId; `task` runs in its own independent session, is single-chat only, and MUST NOT carry rootMessageId; non-silent `new-topic`/`task` topicTitle supports fire-time `{{date}}`, signed offsets such as `{{date:-1d}}`, and `{{owner}}` (which requires ownerOpenId); dynamic titles are rejected with `silent`; `new-topic` creates a fresh topic each run; silent static `new-topic` defers the visible root until the first botmux send; only `top-level` consults ordinary-group reply mode.',
+    '- Never place host nodes inside a structured loop or in a revisit cone: a fresh replay could duplicate an external effect.',
     '',
     'Structured rework loops (type:"loop"):',
     '- When the spec means "rework until verification passes" (fix→test, implement→review, generate→critique→revise), model it as ONE composite loop node — NEVER as a back-edge (the outer graph must stay acyclic; the validator rejects cycles).',
@@ -108,34 +153,154 @@ export function buildArchitectGoal(specPath: string, specJsonPath: string): stri
     '- Conditional edges are not allowed inside a loop body (first cut).',
     '',
     'Per-node capability override (optional):',
-    '- A goal node (incl. loop body nodes) may set `override: { model?, permissionMode?, systemPromptAppend? }` — restrict or redirect only, never escalate.',
+    '- A goal node (incl. loop body nodes) may set `override: { model?, systemPromptAppend? }`.',
     '- `model`: pick a cheaper/faster model for light nodes (research, summarize, verify) and reserve the strong default for code/synthesis nodes — state the cost reasoning in architect-notes.md.',
-    '- `permissionMode: "restricted"`: use for read-only analysis/review nodes that must not modify files or run privileged commands. There is NO "bypass" value — a node can never gain more permission than its bot.',
+    '- Permission is NOT configurable per node: every workflow worker requires CLI bypass permissions; never emit `permissionMode`.',
     '- `systemPromptAppend`: short node-specific guardrails (≤8000 bytes), e.g. "只读分析，不要修改文件". Do not duplicate the goal text here.',
     '',
     'architect-notes.md requirements:',
     '- Summarize the DAG structure and the reasoning for dependencies/gates.',
     '- For each loop: why a loop, the exit condition, and the worst-case cost estimate (maxIterations × body nodes).',
     '- For each conditional branch: the decision field + its enum, which path each value takes, and confirmation that every value reaches some sink (no allSinksSkipped hole).',
+    '- Include an artifact contract table listing producer node, output key, path, kind, and every consumer.',
     '- List any assumptions or unresolved risks for human review.',
+    ...(botAssignment ? architectBotAssignmentLines(botAssignment) : []),
+    ...previousProblemLines(previousProblems),
   ].join('\n');
 }
 
+/** The host's refusal of the previous attempt, one quoted line each. */
+function previousProblemLines(problems: readonly string[] | undefined): string[] {
+  const lines = (problems ?? [])
+    .map((problem) => problem.replace(/\s+/g, ' ').trim())
+    .filter((problem) => problem.length > 0)
+    .slice(0, MAX_PREVIOUS_PROBLEMS)
+    .map((problem) => `  - ${JSON.stringify(problem.slice(0, MAX_PREVIOUS_PROBLEM_CHARS))}`);
+  if (lines.length === 0) return [];
+  return [
+    '',
+    'Previous attempt:',
+    '- The host rejected the previous attempt of this run for these reasons. Produce a DAG that fixes every one of them (if a reason is about the spec rather than the DAG, mention it in architect-notes.md):',
+    ...lines,
+  ];
+}
+
+function rosterEntry(bot: V3RosterBot): Record<string, unknown> {
+  return {
+    larkAppId: bot.larkAppId,
+    name: bot.name,
+    cli: bot.cli,
+    ...(bot.model ? { model: bot.model } : {}),
+    ...(bot.role ? { role: bot.role } : {}),
+    ...(bot.main ? { main: true } : {}),
+  };
+}
+
+function assigneeLine(entry: V3SketchAssignee): string {
+  const sketch = `sketch ${JSON.stringify(entry.sketchId)}`;
+  const named = `the user named ${JSON.stringify(entry.assignee)}`;
+  const fallback = 'assign that node like any other and say so in its reason';
+  if (entry.target.kind === 'bot' && !entry.unavailable) return `  - ${sketch} → ${entry.target.larkAppId} (${named})`;
+  if (entry.target.kind === 'bot') {
+    // The reason may carry probe / Lark error text: keep it one quoted value.
+    const why = JSON.stringify((entry.unavailable ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_UNAVAILABLE_CHARS));
+    return `  - ${sketch}: ${named} (${entry.target.larkAppId}), which cannot execute nodes here (${why}); ${fallback}.`;
+  }
+  if (entry.target.kind === 'ambiguous') {
+    return `  - ${sketch}: ${named}, which matches several bots (${entry.target.larkAppIds.join(', ')}); ${fallback}.`;
+  }
+  return `  - ${sketch}: ${named}, which matches no bot on this host; ${fallback}.`;
+}
+
+/** The bot-run-only part of the prompt (design 2026-11-03 §6.1/§6.2). */
+function architectBotAssignmentLines(assignment: V3ArchitectBotAssignment): string[] {
+  const main = assignment.roster.mainLarkAppId;
+  return [
+    '',
+    'Bot assignment (each goal node of this run is executed by one bot in the group chat, in its own session):',
+    '- Roster — the ONLY bots that may execute a node (one JSON object per line; "main": true is the bot running this workflow):',
+    ...assignment.roster.bots.map((bot) => `  ${JSON.stringify(rosterEntry(bot))}`),
+    '- Set `"bot": "<larkAppId>"` on every goal node (loop body nodes included), using only roster larkAppIds; the host rejects any other value.',
+    '- Keep each sketch\'s sketchId as the id of the goal node that implements it.',
+    ...(assignment.assignees.length > 0
+      ? ['- The user named bots for these sketches (`assignee`, already resolved by the host); a resolved assignment is binding:',
+        ...assignment.assignees.map(assigneeLine)]
+      : []),
+    `- Otherwise pick the roster bot whose CLI, model and role best fit the node; when unsure, use the main bot (${main}).`,
+    '- architect-notes.md MUST contain a `## Bot assignments` section with exactly one line per goal node: `- <nodeId> → <larkAppId>: <one-line reason>` (a loop body node as `<loopId>.<bodyNodeId>`).',
+    '- Optionally mark a goal node `"checkpoint": true` where, once it is done, its result should be looked at before deciding how the rest goes (e.g. an investigation whose findings decide the next steps). When it completes, the nodes that depend on it wait while the main bot reviews the result (it may change the rest of the flow), then the flow goes on. At least one node must depend on a checkpoint — the main bot is only woken while the run goes on, so the host rejects a checkpoint nothing depends on (add a downstream summary node, or drop the mark). Do not mark routine nodes; loop body nodes cannot be checkpoints.',
+    ...architectPlacementLines(assignment),
+  ];
+}
+
+/** The bot-run-only placement part of the prompt (design 2026-11-03 §5.2). */
+function architectPlacementLines(assignment: V3ArchitectBotAssignment): string[] {
+  const mainTopic = assignment.mainTopic;
+  if (!mainTopic?.available) {
+    const why = JSON.stringify((mainTopic?.why ?? 'unknown').replace(/\s+/g, ' ').trim().slice(0, MAX_UNAVAILABLE_CHARS));
+    return [
+      `- Placement: this run has no usable main topic (${why}), so every node is handed off in a node topic of its own. Do not set \`placement\`.`,
+    ];
+  }
+  return [
+    '',
+    'Placement (where each top-level goal node is handed off):',
+    '- `"placement": "topic"` (the default; omit the field) opens a node topic: the node\'s handoff, the bot\'s progress messages, questions and report all live there. `"placement": "main"` hands the node off right in the main topic (no node topic) — for small steps whose result the people in the main topic want to see directly.',
+    '- Use a node topic when ANY of these holds: likely over ~10 minutes or several rounds of back-and-forth; may need to ask a person or discuss; many progress messages (editing code, running tests, fetching data); may be reworked by a revisit; runs in parallel with other nodes.',
+    '- Use the main topic only when ALL of these hold: a one-step small job (summarize, rewrite, format, look up one number); strictly serial with the other main-topic nodes; its result is what the main topic wants to read.',
+    '- Hard rules (the host rejects the DAG otherwise): (1) two main-topic nodes executed by the same bot must be ordered — one a transitive `depends` ancestor of the other — because a bot has only one session in the main topic; (2) the main bot\'s own main-topic nodes run in the main session itself, so rule 1 applies to them as well. Loop body nodes, loop and host nodes never take `placement`.',
+    '- architect-notes.md MUST contain a `## Placements` section with exactly one line per top-level goal node: `- <nodeId> → main|topic: <one-line reason>`.',
+  ];
+}
+
+/**
+ * Reserve the run's next Architect attempt, one past the highest number on
+ * disk (a run that only has `001` gets `002`). Every attempt needs its own id:
+ * a reused one gives the worker the same sessionId — and tmux session name —
+ * as an earlier attempt whose session may still be alive. The exclusive mkdir
+ * hands out an empty directory that is never another attempt's, so no stale
+ * manifest can finish the new worker early; earlier attempts stay as they are.
+ * Names whose number is outside the safe-integer range are ignored: past
+ * MAX_SAFE_INTEGER `n + 1` can equal `n`, which would make the EEXIST retry
+ * loop spin forever while holding the run's host mutation lock.
+ * Callers hold the run's host mutation lock.
+ */
+export function allocateArchitectAttempt(runDir: string): ArchitectAttempt {
+  const attemptsDir = join(runDir, ARCHITECT_NODE_ID, 'attempts');
+  mkdirSync(attemptsDir, { recursive: true });
+  let n = readdirSync(attemptsDir)
+    .filter((name) => ATTEMPT_NUMBER_RE.test(name))
+    .reduce((max, name) => {
+      const parsed = parseInt(name, 10);
+      return Number.isSafeInteger(parsed) ? Math.max(max, parsed) : max;
+    }, 0) + 1;
+  for (;;) {
+    // Defense in depth: with unsafe names filtered above, n starts safe and
+    // only advances by one, so this throws instead of looping on a stuck n.
+    if (!Number.isSafeInteger(n)) {
+      throw new Error(`architect attempt 编号超出安全整数范围：${attemptsDir}`);
+    }
+    const number = String(n).padStart(3, '0');
+    const attemptDir = join(attemptsDir, number);
+    try {
+      mkdirSync(attemptDir);
+      return { attemptId: `${ARCHITECT_NODE_ID}/attempts/${number}`, attemptDir };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      n += 1;
+    }
+  }
+}
+
 export async function runArchitect(input: RunArchitectInput): Promise<RunArchitectResult> {
-  const attemptDir = join(input.runDir, 'architect', 'attempts', '001');
+  const { attemptId, attemptDir } = input.attempt;
   const outputDir = join(attemptDir, 'work');
   const inputsPath = join(attemptDir, 'inputs.json');
   const manifestPath = join(attemptDir, 'manifest.json');
   const goalPath = join(attemptDir, 'goal.txt');
-  // Architect always reuses attempt 001 (no nextAttemptId increment). Wipe any
-  // prior attempt first: otherwise a `revise-dag` re-architect leaves the old
-  // manifest.json + work/dag.json in place, the pool's manifest watcher sees a
-  // stable manifest and immediately finishes 'ok' WITHOUT running the new
-  // worker, so the revision silently validates the previous dag and never takes.
-  rmSync(attemptDir, { recursive: true, force: true });
   mkdirSync(outputDir, { recursive: true });
 
-  const goal = buildArchitectGoal(input.specPath, input.specJsonPath);
+  const goal = buildArchitectGoal(input.specPath, input.specJsonPath, input.botAssignment, input.previousProblems);
   const inputs = {
     inputs: [
       { from: 'grill', name: 'spec.json', path: input.specJsonPath, kind: 'json' },
@@ -145,7 +310,7 @@ export async function runArchitect(input: RunArchitectInput): Promise<RunArchite
 
   const req: RunNodeRequest = {
     runId: input.runId,
-    attemptId: ARCHITECT_ATTEMPT_ID,
+    attemptId,
     node: {
       id: ARCHITECT_NODE_ID,
       type: 'goal',

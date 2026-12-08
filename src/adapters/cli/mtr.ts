@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
 import { resolveCommand } from './registry.js';
 import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
-import type { CliAdapter, PtyHandle } from './types.js';
+import { writeTextThenEnter } from './tui-input.js';
+import { TMUX_INITIAL_PROMPT_ARG_BUDGET, type CliAdapter } from './types.js';
 
 const BASE62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 
-import { delay } from '../../utils/timing.js';
 
 function isMtrSessionId(value: string | undefined): value is string {
   return typeof value === 'string' && /^ses_[0-9A-Za-z]+$/.test(value);
@@ -34,8 +34,9 @@ export function createMtrAdapter(pathOverride?: string): CliAdapter {
   return {
     id: 'mtr',
     // Whole dir kept REAL: mtr shares opencode's data dir and keeps its own SQLite
-    // DB there (mtr.db, WAL mode) — the sandbox home overlay lacks the fcntl locks
-    // SQLite needs (same failure as codex, see codex.ts).
+    // DB there (mtr.db, WAL mode) — under the deny-by-default file sandbox a path
+    // not in authPaths doesn't exist, so the DB is unreachable / lacks the fcntl
+    // locks SQLite needs (same failure as codex, see codex.ts).
     authPaths: ['~/.local/share/opencode'],
     get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
 
@@ -56,18 +57,11 @@ export function createMtrAdapter(pathOverride?: string): CliAdapter {
     },
 
     passesInitialPromptViaArgs: true,
+    // `--prompt` bakes the full first prompt into argv. Keep the historical
+    // OpenCode/Cursor budget so over-limit prompts use the post-start queue.
+    maxInitialPromptArgBytes: TMUX_INITIAL_PROMPT_ARG_BUDGET,
 
-    async writeInput(pty: PtyHandle, content: string) {
-      if (pty.sendText && pty.sendSpecialKeys) {
-        pty.sendText(content);
-        await delay(200);
-        pty.sendSpecialKeys('Enter');
-      } else {
-        pty.write(content);
-        await delay(1000);
-        pty.write('\r');
-      }
-    },
+    writeInput: writeTextThenEnter,
 
     completionPattern: undefined,
     readyPattern: undefined,
@@ -76,5 +70,3 @@ export function createMtrAdapter(pathOverride?: string): CliAdapter {
     skillsDir: '~/.config/opencode/skills',
   };
 }
-
-export const create = createMtrAdapter;

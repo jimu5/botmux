@@ -6,7 +6,8 @@ import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, beforeEach } from 'vitest';
-import { buildTeamRoster } from '../src/services/team-roster.js';
+import { buildFederatedRoster } from '../src/services/federation-roster.js';
+import { buildTeamRoster, resolveLiveBotTransport } from '../src/services/team-roster.js';
 import { setBotCapability } from '../src/services/bot-profile-store.js';
 import { setBotOwner } from '../src/services/bot-owner-store.js';
 import { ensureDefaultTeam, addMember, DEFAULT_TEAM_ID } from '../src/services/team-store.js';
@@ -59,6 +60,54 @@ describe('buildTeamRoster', () => {
     expect(buildTeamRoster(dataDir).bots).toEqual([]);
   });
 
+  it('filters malformed bots-info rows without dropping valid fallback bots', () => {
+    writeBotsInfo([
+      null,
+      42,
+      { larkAppId: 'cli_bad_name', botName: {}, cliId: 'claude-code' },
+      { larkAppId: 'cli_ok', botOpenId: 'ou_ok', botName: 'OK', cliId: 'codex' },
+    ]);
+
+    expect(buildTeamRoster(dataDir).bots).toMatchObject([
+      { larkAppId: 'cli_ok', name: 'OK', cliId: 'codex' },
+    ]);
+  });
+
+  it('normalizes a non-string cliId instead of leaking it into the roster', () => {
+    writeBotsInfo([
+      { larkAppId: 'cli_ok', botOpenId: 'ou_ok', botName: 'OK', cliId: 42 },
+    ]);
+
+    expect(buildTeamRoster(dataDir).bots).toMatchObject([
+      { larkAppId: 'cli_ok', name: 'OK', cliId: '' },
+    ]);
+  });
+
+  it('filters malformed bots-info rows before enriching authoritative live bots', () => {
+    writeBotsInfo([
+      null,
+      { larkAppId: 'cli_ok', botOpenId: 'ou_ok', botName: 'Info', cliId: 'codex' },
+    ]);
+
+    expect(buildTeamRoster(dataDir, DEFAULT_TEAM_ID, undefined, [
+      { larkAppId: 'cli_ok', botName: 'Live' },
+    ]).bots).toMatchObject([
+      { larkAppId: 'cli_ok', name: 'Live', cliId: 'codex' },
+    ]);
+  });
+
+  it('filters malformed local bots-info rows in the federated roster', () => {
+    writeBotsInfo([
+      null,
+      { larkAppId: 'cli_ok', botOpenId: 'ou_ok', botName: 'OK', cliId: 'codex' },
+    ]);
+
+    const localBots = buildFederatedRoster(dataDir).bots.filter(bot => bot.deployment.local);
+    expect(localBots).toMatchObject([
+      { larkAppId: 'cli_ok', name: 'OK', cliId: 'codex' },
+    ]);
+  });
+
   it('liveBots is authoritative — shows running bots even when bots-info.json is empty', () => {
     // bots-info.json empty (e.g. probe lagged / write race) but daemons are running
     writeBotsInfo([]);
@@ -89,7 +138,7 @@ describe('buildTeamRoster', () => {
     writeBotsInfo([
       { larkAppId: 'cli_c', botOpenId: null, botName: 'C', cliId: 'codex' },
       { larkAppId: 'cli_a', botOpenId: null, botName: 'A', cliId: 'claude' },
-      { larkAppId: 'cli_x', botOpenId: null, botName: 'X', cliId: 'gemini' }, // not in config
+      { larkAppId: 'cli_x', botOpenId: null, botName: 'X', cliId: 'opencode' }, // not in config
       { larkAppId: 'cli_b', botOpenId: null, botName: 'B', cliId: 'coco' },
     ]);
     const r = buildTeamRoster(dataDir, DEFAULT_TEAM_ID, ['cli_a', 'cli_b', 'cli_c']);
@@ -97,5 +146,31 @@ describe('buildTeamRoster', () => {
     expect(r.bots.map(b => b.larkAppId)).toEqual(['cli_a', 'cli_b', 'cli_c', 'cli_x']);
     // no configOrder → unchanged bots-info order
     expect(buildTeamRoster(dataDir).bots.map(b => b.larkAppId)).toEqual(['cli_c', 'cli_a', 'cli_x', 'cli_b']);
+  });
+});
+
+describe('resolveLiveBotTransport（federated 出站 transport 标注，config 不可读时 fail-closed）', () => {
+  const bots = [{ larkAppId: 'cli_normal' }, { larkAppId: 'cli_core' }];
+
+  it('healthy config: per-bot flag — apiOnly=false-transport, normal=true-transport', () => {
+    const out = resolveLiveBotTransport(bots, new Set(['cli_core']));
+    expect(out.find(b => b.larkAppId === 'cli_normal')!.larkTransportEnabled).toBe(true);
+    expect(out.find(b => b.larkAppId === 'cli_core')!.larkTransportEnabled).toBe(false);
+  });
+
+  it('no apiOnly bots → all transport=true', () => {
+    expect(resolveLiveBotTransport(bots, new Set()).every(b => b.larkTransportEnabled === true)).toBe(true);
+  });
+
+  it('FAIL-CLOSED: config unreadable (null) → EVERY bot transport=false (never fail-open to true)', () => {
+    const out = resolveLiveBotTransport(bots, null);
+    expect(out.every(b => b.larkTransportEnabled === false)).toBe(true);
+    // 关键安全属性：不能因为读不到 config 就把 core-only bot 当 normal 放行。
+    expect(out.find(b => b.larkAppId === 'cli_normal')!.larkTransportEnabled).toBe(false);
+  });
+
+  it('preserves other fields (spread), only adds larkTransportEnabled', () => {
+    const out = resolveLiveBotTransport([{ larkAppId: 'cli_x', botName: 'X', cliId: 'claude-code' }], new Set());
+    expect(out[0]).toEqual({ larkAppId: 'cli_x', botName: 'X', cliId: 'claude-code', larkTransportEnabled: true });
   });
 });

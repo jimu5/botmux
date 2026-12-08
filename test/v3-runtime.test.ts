@@ -9,7 +9,16 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+  mkdirSync,
+  statSync,
+  symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, isAbsolute } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -17,7 +26,7 @@ import { createHash } from 'node:crypto';
 import { validateDag } from '../src/workflows/v3/dag.js';
 import { appendEvent, readJournal } from '../src/workflows/v3/journal.js';
 import { runWorkflow, revisitBudgetStatus, type V3RuntimeDeps } from '../src/workflows/v3/runtime.js';
-import { requestRevisitGrant } from '../src/workflows/v3/daemon-run.js';
+import { requestRevisitGrant, requestV3Retry } from '../src/workflows/v3/daemon-run.js';
 import { materialize } from '../src/workflows/v3/state.js';
 import { readAndValidateManifest, ManifestValidationError } from '../src/workflows/v3/manifest.js';
 import {
@@ -25,16 +34,26 @@ import {
   writePendingWait,
   readWait,
   resolveWait,
+  resolveWaitOnce,
   listPendingWaits,
+  waitPath,
+  waitsDir,
 } from '../src/workflows/v3/human-gate.js';
 import {
   GOAL_ENV,
+  V3_SUPPORTED_CLIS,
+  isV3SupportedCli,
   type BotSnapshot,
   type GoalInputs,
   type Manifest,
   type RunNode,
   type ValidateManifest,
 } from '../src/workflows/v3/contract.js';
+import {
+  freezeDagBotSnapshots,
+  parseFrozenBotSnapshots,
+  serializeFrozenBotSnapshots,
+} from '../src/workflows/v3/bot-resolve.js';
 
 const TWO_NODE = {
   runId: 'demo-001',
@@ -145,6 +164,91 @@ describe('runWorkflow — research→summarize 最小闭环', () => {
     }
   });
 
+  it('process failure without a manifest leads the nodeFailed message with its root cause', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-rt-detail-'));
+    try {
+      const runNode: RunNode = async (req) => ({
+        status: 'fail',
+        manifestPath: join(req.attemptDir, 'manifest.json'),
+        failureDetail: 'Goal cleared after an unrecoverable error (model unavailable)',
+      });
+      const deps: V3RuntimeDeps = { runNode, validateManifest, resolveBotSnapshot };
+      const outcome = await runWorkflow(validateDag(TWO_NODE), deps, { baseDir: base });
+      if (outcome.reason !== 'terminal') throw new Error('expected terminal outcome');
+      const failed = readJournal(join(outcome.runDir, 'journal.ndjson')).find((e) => e.type === 'nodeFailed') as any;
+      expect(failed.errorClass).toBe('workerError');
+      expect(failed.message).toMatch(/^Goal cleared after an unrecoverable error \(model unavailable\); ./);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('a goal the CLI aborted after an invalid manifest appeared names the abort in the block', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-rt-abort-invalid-'));
+    const dag = validateDag({ runId: 'abort-invalid-manifest', nodes: [TWO_NODE.nodes[0]] });
+    try {
+      const runNode: RunNode = async (req) => {
+        writeFileSync(req.env[GOAL_ENV.MANIFEST_PATH]!, '{"schemaVersion":1,"status":"ok"');
+        return { status: 'ok', manifestPath: req.env[GOAL_ENV.MANIFEST_PATH]!,
+          failureDetail: 'Goal cleared after an unrecoverable error (authentication failed)' };
+      };
+      const deps: V3RuntimeDeps = { runNode, validateManifest, resolveBotSnapshot };
+      expect(await runWorkflow(dag, deps, { baseDir: base })).toMatchObject({ runStatus: 'blocked' });
+      const blocked = readJournal(join(base, dag.runId, 'journal.ndjson')).find((e) => e.type === 'nodeBlocked') as any;
+      expect(blocked.errorClass).toBe('manifestInvalid');
+      expect(blocked.message).toMatch(/^Goal cleared after an unrecoverable error \(authentication failed\); ./);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('process failure with a valid ok manifest still leads with the root cause', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-rt-detail-ok-'));
+    const dag = validateDag({ runId: 'detail-ok-manifest', nodes: [TWO_NODE.nodes[0]] });
+    try {
+      const runNode: RunNode = async (req) => ({
+        status: 'fail',
+        manifestPath: writeManifest(req, { schemaVersion: 1, status: 'ok', summary: 'done',
+          files: [product(req.outputDir, 'report.md', '# Report')] }),
+        failureDetail: 'CLI exited code=1 signal=null',
+      });
+      const deps: V3RuntimeDeps = { runNode, validateManifest, resolveBotSnapshot };
+      await runWorkflow(dag, deps, { baseDir: base });
+      const failed = readJournal(join(base, dag.runId, 'journal.ndjson')).find((e) => e.type === 'nodeFailed') as any;
+      expect(failed.message).toBe('CLI exited code=1 signal=null; runNode reported process failure');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('retryable pool error (CLI startup dialog) blocks for a manual retry, never replays on its own', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-startup-recovery-'));
+    const dag = validateDag({ runId: 'startup-recovery', nodes: [TWO_NODE.nodes[0]] });
+    let calls = 0;
+    const runNode: RunNode = async (req) => {
+      calls++;
+      if (calls === 1) {
+        return { status: 'fail', manifestPath: join(req.attemptDir, 'manifest.json'),
+          error: { code: 'CLI_STARTUP_LOGIN', message: 'complete login then retry', retryable: true } };
+      }
+      return { status: 'ok', manifestPath: writeManifest(req, { schemaVersion: 1, status: 'ok', summary: 'done',
+        files: [product(req.outputDir, 'report.md', '# Report')] }) };
+    };
+    try {
+      const deps: V3RuntimeDeps = { runNode, validateManifest, resolveBotSnapshot };
+      expect(await runWorkflow(dag, deps, { baseDir: base })).toMatchObject({ runStatus: 'blocked' });
+      expect(calls).toBe(1);
+      const events = readJournal(join(base, dag.runId, 'journal.ndjson'));
+      expect(events.find((e) => e.type === 'nodeBlocked')).toMatchObject({ errorCode: 'CLI_STARTUP_LOGIN' });
+      expect(events.some((e) => e.type === 'nodeFailed' || e.type === 'nodeRetryRequested')).toBe(false);
+      expect(requestV3Retry(base, dag.runId)).toMatchObject({ kind: 'requested' });
+      expect(await runWorkflow(dag, deps, { baseDir: base })).toMatchObject({ runStatus: 'succeeded' });
+      expect(calls).toBe(2);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('fail-fast：research 进程失败 → 整 run 失败，summarize 不派', async () => {
     const base = mkdtempSync(join(tmpdir(), 'v3-rt-fail-'));
     try {
@@ -202,8 +306,116 @@ describe('runWorkflow — research→summarize 最小闭环', () => {
   });
 });
 
-describe('runWorkflow — capability downgrade reaches the worker snapshot (P2 安全红线看门测试)', () => {
-  it('restricted override → runNode 收到的 req.botSnapshot.disableCliBypass === true', async () => {
+describe('runWorkflow — Saved Workflow parameter isolation', () => {
+  it('delivers only explicitly referenced values to each node', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-rt-param-isolation-'));
+    try {
+      const dag = validateDag({
+        runId: 'param-isolation',
+        nodes: [
+          {
+            id: 'authorized',
+            type: 'goal',
+            goal: 'Fetch ${params.customer} for ${context.chatId}',
+            depends: [],
+            inputs: [],
+          },
+          {
+            id: 'unrelated',
+            type: 'goal',
+            goal: 'Produce an unrelated summary',
+            depends: [],
+            inputs: [],
+          },
+        ],
+      });
+      const seen: Record<string, GoalInputs> = {};
+      const runNode: RunNode = async (req) => {
+        seen[req.node.id] = JSON.parse(readFileSync(req.inputsPath, 'utf-8')) as GoalInputs;
+        const file = product(req.outputDir, 'out.md', `# ${req.node.id}`);
+        return {
+          status: 'ok',
+          manifestPath: writeManifest(req, {
+            schemaVersion: 1, status: 'ok', summary: 'done', files: [file],
+          }),
+        };
+      };
+
+      const outcome = await runWorkflow(
+        dag,
+        { runNode, validateManifest, resolveBotSnapshot },
+        {
+          baseDir: base,
+          resolvedWorkflowData: {
+            params: { customer: 'customer-private-value', unused: 'must-not-leak' },
+            context: { chatId: 'oc_private', initiatorOpenId: 'ou_private' },
+          },
+        },
+      );
+
+      expect(outcome).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
+      const authorizedInput = seen.authorized!.inputs.find((item) => item.from === 'workflow');
+      expect(authorizedInput).toBeTruthy();
+      expect(JSON.parse(readFileSync(authorizedInput!.path, 'utf-8'))).toEqual({
+        params: { customer: 'customer-private-value' },
+        context: { chatId: 'oc_private' },
+      });
+      expect(seen.unrelated!.inputs.some((item) => item.from === 'workflow')).toBe(false);
+      const unrelatedAttempt = join(base, dag.runId, 'unrelated#001', 'attempts', '001');
+      expect(() => readFileSync(join(unrelatedAttempt, 'workflow-inputs.json'), 'utf-8')).toThrow();
+      expect(readFileSync(join(unrelatedAttempt, 'goal.txt'), 'utf-8')).not.toContain('customer-private-value');
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('runWorkflow — model override reaches the worker snapshot', () => {
+  it('envelope-backed run uses frozen snapshots and never rewrites authorized artifacts', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-rt-pinned-'));
+    try {
+      const dag = validateDag({
+        runId: 'pinned-001',
+        nodes: [{ id: 'work', type: 'goal', goal: 'work', depends: [], inputs: [] }],
+      });
+      const runDir = join(base, dag.runId);
+      mkdirSync(runDir, { recursive: true });
+      const dagBytes = '{"authorized":"dag bytes"}\n';
+      const botBytes = '{"authorized":"bot bytes"}\n';
+      writeFileSync(join(runDir, 'dag.json'), dagBytes);
+      writeFileSync(join(runDir, 'bots.snapshot.json'), botBytes);
+
+      const runNode: RunNode = async (req) => {
+        expect(req.botSnapshot.workingDir).toBe('/frozen');
+        const file = product(req.outputDir, 'out.md', 'done');
+        return {
+          status: 'ok',
+          manifestPath: writeManifest(req, {
+            schemaVersion: 1, status: 'ok', summary: 'done', files: [file],
+          }),
+        };
+      };
+      const deps: V3RuntimeDeps = {
+        runNode,
+        validateManifest,
+        resolveBotSnapshot: () => { throw new Error('must not resolve live bot'); },
+      };
+      const outcome = await runWorkflow(dag, deps, {
+        baseDir: base,
+        authorizedArtifacts: true,
+        frozenBotSnapshots: new Map([['', {
+          larkAppId: 'cli_test', cliId: 'claude-code', workingDir: '/frozen',
+        }]]),
+      });
+      expect(outcome).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
+      expect(readFileSync(join(runDir, 'dag.json'), 'utf-8')).toBe(dagBytes);
+      expect(readFileSync(join(runDir, 'bots.snapshot.json'), 'utf-8')).toBe(botBytes);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('node model override is applied without changing the workflow-wide bypass posture', async () => {
     const base = mkdtempSync(join(tmpdir(), 'v3-rt-cap-'));
     try {
       const seen: Record<string, BotSnapshot> = {};
@@ -215,27 +427,22 @@ describe('runWorkflow — capability downgrade reaches the worker snapshot (P2 �
         });
         return { status: 'ok', manifestPath };
       };
-      // resolveBotSnapshot returns a FULL-power snapshot (no disableCliBypass):
-      // the node override must be what forces the restriction onto the worker.
-      const fullPowerResolve = (): BotSnapshot => ({ larkAppId: 'cli_test', cliId: 'claude-code', workingDir: '/tmp' });
+      const fullPowerResolve = (): BotSnapshot => ({
+        larkAppId: 'cli_test', cliId: 'claude-code', workingDir: '/tmp', model: 'base-model',
+      });
       const dag = validateDag({
         runId: 'cap-001',
         nodes: [
-          { id: 'open', type: 'goal', goal: 'full power', depends: [], inputs: [] },
-          { id: 'restricted', type: 'goal', goal: 'locked down', depends: [], inputs: [], override: { permissionMode: 'restricted' } },
+          { id: 'base', type: 'goal', goal: 'base model', depends: [], inputs: [] },
+          { id: 'redirected', type: 'goal', goal: 'different model', depends: [], inputs: [], override: { model: 'node-model' } },
         ],
       });
       const deps: V3RuntimeDeps = { runNode, validateManifest, resolveBotSnapshot: fullPowerResolve };
       const outcome = await runWorkflow(dag, deps, { baseDir: base });
       expect(outcome).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
 
-      // The restricted node's worker MUST receive disableCliBypass. A regression
-      // that wires the un-merged snapshot (botSnap instead of effSnap) at the
-      // runNode call site would run the restricted node at FULL permission while
-      // every mergeNodeCapability unit test still passes — this is its watchdog.
-      expect(seen['restricted']?.disableCliBypass).toBe(true);
-      // Sibling without override keeps the resolved (full) capability.
-      expect(seen['open']?.disableCliBypass).toBeUndefined();
+      expect(seen['redirected']?.model).toBe('node-model');
+      expect(seen['base']?.model).toBe('base-model');
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -653,6 +860,65 @@ describe('human-gate 文件等待存储', () => {
     }
   });
 
+  it('resolveWaitOnce 跨进程 CAS 以第一个决议为准', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'v3-gate-cas-'));
+    try {
+      writePendingWait(dir, { waitId: 'deploy#001-gate', nodeId: 'deploy', prompt: 'ship?' });
+      expect(resolveWaitOnce(dir, 'deploy#001-gate', 'rejected', 'ou_first')).toMatchObject({
+        changed: true,
+        wait: { status: 'rejected', by: 'ou_first' },
+      });
+      expect(resolveWaitOnce(dir, 'deploy#001-gate', 'approved', 'ou_second')).toMatchObject({
+        changed: false,
+        wait: { status: 'rejected', by: 'ou_first' },
+      });
+      expect(readWait(dir, 'deploy#001-gate')).toMatchObject({ status: 'rejected', by: 'ou_first' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('host wait 以 0600/0700 持久化，且拒绝 final/parent symlink', () => {
+    const root = mkdtempSync(join(tmpdir(), 'v3-gate-private-'));
+    const runDir = join(root, 'run');
+    const outside = join(root, 'outside');
+    mkdirSync(runDir, { mode: 0o700 });
+    mkdirSync(outside, { mode: 0o700 });
+    try {
+      const approval = {
+        attemptId: 'send#001/attempts/001',
+        approvalDigest: `sha256:${'a'.repeat(64)}`,
+        inputHash: `sha256:${'b'.repeat(64)}`,
+      };
+      writePendingWait(runDir, {
+        waitId: 'send#001-host-001-gate',
+        nodeId: 'send',
+        instanceId: 'send#001',
+        prompt: 'approve exact input',
+        hostApproval: approval,
+      });
+      expect(statSync(waitPath(runDir, 'send#001-host-001-gate')).mode & 0o077).toBe(0);
+      expect(statSync(waitsDir(runDir)).mode & 0o077).toBe(0);
+
+      const externalFile = join(outside, 'victim.json');
+      writeFileSync(externalFile, 'unchanged', { mode: 0o600 });
+      symlinkSync(externalFile, waitPath(runDir, 'evil'));
+      expect(() => writePendingWait(runDir, {
+        waitId: 'evil', nodeId: 'send', prompt: 'x', hostApproval: approval,
+      })).toThrow(/regular file/);
+      expect(readFileSync(externalFile, 'utf-8')).toBe('unchanged');
+
+      rmSync(waitsDir(runDir), { recursive: true, force: true });
+      symlinkSync(outside, waitsDir(runDir));
+      expect(() => writePendingWait(runDir, {
+        waitId: 'escape', nodeId: 'send', prompt: 'x', hostApproval: approval,
+      })).toThrow(/real directory/);
+      expect(existsSync(join(outside, 'escape.json'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('createFileGate：决策前已 pending，决策后落盘 resolved 并返回结果', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'v3-gate-f-'));
     try {
@@ -674,13 +940,18 @@ describe('human-gate 文件等待存储', () => {
 });
 
 describe('runtime CLI 白名单守卫', () => {
-  it('节点 bot 解析到非 claude-code/codex 的 CLI → run 启动即报错', async () => {
+  it('白名单里的 CLI 都通过守卫，未验证 /goal 的 CLI 被拒', () => {
+    for (const cliId of V3_SUPPORTED_CLIS) expect(isV3SupportedCli(cliId)).toBe(true);
+    expect(isV3SupportedCli('opencode')).toBe(false);
+  });
+
+  it('节点 bot 解析到未验证 /goal 的 CLI → run 启动即报错', async () => {
     const base = mkdtempSync(join(tmpdir(), 'v3-cli-guard-'));
     try {
       const deps: V3RuntimeDeps = {
         runNode: async () => ({ status: 'ok', manifestPath: '' }),
         validateManifest,
-        resolveBotSnapshot: () => ({ larkAppId: 'a', cliId: 'gemini', workingDir: '/tmp' }),
+        resolveBotSnapshot: () => ({ larkAppId: 'a', cliId: 'opencode', workingDir: '/tmp' }),
       };
       await expect(runWorkflow(validateDag(TWO_NODE), deps, { baseDir: base }))
         .rejects.toThrow(/not supported by v3 goal-mode/);
@@ -689,7 +960,7 @@ describe('runtime CLI 白名单守卫', () => {
     }
   });
 
-  it('codex CLI 放行', async () => {
+  it.each(V3_SUPPORTED_CLIS)('%s CLI 放行', async (cliId) => {
     const base = mkdtempSync(join(tmpdir(), 'v3-cli-ok-'));
     try {
       const runNode: RunNode = async (req) => {
@@ -699,9 +970,9 @@ describe('runtime CLI 白名单守卫', () => {
       };
       const deps: V3RuntimeDeps = {
         runNode, validateManifest,
-        resolveBotSnapshot: () => ({ larkAppId: 'a', cliId: 'codex', workingDir: '/tmp' }),
+        resolveBotSnapshot: () => ({ larkAppId: 'a', cliId, workingDir: '/tmp' }),
       };
-      const dag = validateDag({ runId: 'codex-run', nodes: [{ id: 'n', type: 'goal', goal: 'g', depends: [], inputs: [] }] });
+      const dag = validateDag({ runId: `cli-${cliId}`, nodes: [{ id: 'n', type: 'goal', goal: 'g', depends: [], inputs: [] }] });
       const outcome = await runWorkflow(dag, deps, { baseDir: base });
       expect(outcome).toMatchObject({ reason: 'terminal', runStatus: 'succeeded' });
     } finally {
@@ -727,6 +998,46 @@ describe('runtime CLI 白名单守卫', () => {
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  it('P2-1 契约：isV3SupportedCli 显式承认 minimax（不依赖允许列表派生）', () => {
+    expect(isV3SupportedCli('minimax')).toBe(true);
+  });
+
+  it('P2-1 行为：minimax bot 穿过 freezeDagBotSnapshots 真闸门并经 parseFrozenBotSnapshots 回读', () => {
+    const dag = validateDag({
+      runId: 'minimax-freeze',
+      nodes: [{ id: 'n', type: 'goal', goal: 'g', bot: 'cli_minimax', depends: [], inputs: [] }],
+    });
+    const bots = [{
+      larkAppId: 'cli_minimax',
+      larkAppSecret: 'secret',
+      cliId: 'minimax',
+      name: 'mmx',
+      workingDir: '/tmp',
+    }] as unknown as Parameters<typeof freezeDagBotSnapshots>[1];
+
+    // Goes through the real freeze gate (which throws on unsupported CLIs).
+    const snapshots = freezeDagBotSnapshots(dag, bots);
+    const frozen = snapshots.get('cli_minimax')!;
+    expect(frozen.cliId).toBe('minimax');
+
+    // And survives the real persisted-snapshot parse gate unchanged.
+    const restored = parseFrozenBotSnapshots(serializeFrozenBotSnapshots(snapshots)).get('cli_minimax')!;
+    expect(restored.cliId).toBe('minimax');
+    expect(restored.larkAppId).toBe('cli_minimax');
+  });
+
+  it('P2-1 守门：freezeDagBotSnapshots 对不在允许列表的 CLI 抛错（闸门真实生效）', () => {
+    const dag = validateDag({
+      runId: 'opencode-freeze',
+      nodes: [{ id: 'n', type: 'goal', goal: 'g', bot: 'cli_opencode', depends: [], inputs: [] }],
+    });
+    const bots = [{
+      larkAppId: 'cli_opencode', larkAppSecret: 'secret', cliId: 'opencode',
+      name: 'oc', workingDir: '/tmp',
+    }] as unknown as Parameters<typeof freezeDagBotSnapshots>[1];
+    expect(() => freezeDagBotSnapshots(dag, bots)).toThrow(/unsupported CLI/);
   });
 });
 
@@ -930,8 +1241,14 @@ describe('runWorkflow — 跨节点 revisit A→B→C', () => {
     try {
       const runId = 'g';
       const jp = join(base, runId, 'journal.ndjson');
-      // 造一个"卡在 REVISIT_BUDGET_EXHAUSTED"的 run:C#002 想回溯 A 但预算耗尽。
+      // First event creates the historical run directory; legacy mutation
+      // authorization then verifies the canonical DAG identity below.
       appendEvent(jp, { type: 'runStarted', runId });
+      writeFileSync(join(base, runId, 'dag.json'), JSON.stringify({
+        runId,
+        nodes: [{ id: 'C', type: 'goal', goal: 'c', depends: [], inputs: [] }],
+      }));
+      // 造一个"卡在 REVISIT_BUDGET_EXHAUSTED"的 run:C#002 想回溯 A 但预算耗尽。
       appendEvent(jp, { type: 'nodeDispatched', nodeId: 'C', instanceId: 'C#002', attemptId: 'C#002/attempts/001' });
       appendEvent(jp, { type: 'nodeRevisitRequested', nodeId: 'C', instanceId: 'C#001', attemptId: 'C#001/attempts/001', toNodeId: 'A' });
       appendEvent(jp, {
@@ -971,6 +1288,10 @@ describe('runWorkflow — 跨节点 revisit A→B→C', () => {
       const runId = 'g';
       const jp = join(base, runId, 'journal.ndjson');
       appendEvent(jp, { type: 'runStarted', runId });
+      writeFileSync(join(base, runId, 'dag.json'), JSON.stringify({
+        runId,
+        nodes: [{ id: 'C', type: 'goal', goal: 'c', depends: [], inputs: [] }],
+      }));
       appendEvent(jp, { type: 'nodeDispatched', nodeId: 'C', instanceId: 'C#002', attemptId: 'C#002/attempts/001' });
       appendEvent(jp, { type: 'nodeRevisitRequested', nodeId: 'C', instanceId: 'C#001', attemptId: 'C#001/attempts/001', toNodeId: 'A' });
       appendEvent(jp, {

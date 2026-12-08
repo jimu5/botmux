@@ -7,22 +7,38 @@
  * Run:  pnpm vitest run test/card-builder.test.ts
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   buildSessionCard,
   buildStreamingCard,
   buildRepoSelectCard,
+  REPO_SELECT_CARD_MAX_BYTES,
   buildSessionClosedCard,
   buildRelayPickerCard,
+  buildAdoptSelectCard,
+  adoptLiveKey,
+  buildAdoptBlockedCard,
   buildPrivateSnapshotCard,
   buildConfigCard,
+  buildConfigQuotaCard,
+  buildForkPanelCard,
+  buildTuiPromptFailedCard,
+  buildSlashListCard,
   getCliDisplayName,
+  frozenIdleLabel,
+  buildAdoptEntries,
 } from '../src/im/lark/card-builder.js';
 import type { RelayPickerEntry } from '../src/im/lark/card-builder.js';
+import { excludeOwnedHerdrAdoptTargets, type AdoptableSession } from '../src/core/session-discovery.js';
+import type { ZellijAdoptableSession } from '../src/core/zellij-adopt-discovery.js';
+import type { OrcaAdoptableSession } from '../src/core/orca-adopt-discovery.js';
 import type { ProjectInfo } from '../src/services/project-scanner.js';
-import { globalConfigPath } from '../src/global-config.js';
+import { LOCAL_CLI_IDS } from '../src/services/local-cli-opener.js';
+import { globalConfigPath, mergeDashboardConfig } from '../src/global-config.js';
+import { resolveCliRuntime } from '../src/adapters/cli/runtime.js';
+import { configuredRuntimeDisplayName } from '../src/core/cli-runtime-display.js';
 
 // The terminal button's URL wrapping now depends on the global dashboard
 // setting `openTerminalInFeishu` (read via readGlobalConfig at build time):
@@ -30,17 +46,15 @@ import { globalConfigPath } from '../src/global-config.js';
 // empty temp dir so these tests see the DEFAULT (no config.json → direct),
 // independent of whatever the test runner's real ~/.botmux/config.json holds.
 let cardTestHome: string;
+let platformSpy: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
   cardTestHome = mkdtempSync(join(tmpdir(), 'botmux-card-builder-'));
   vi.stubEnv('HOME', cardTestHome);
-  // The local-CLI button is currently hard-hidden (HIDE_OPEN_LOCAL_CLI_BUTTON),
-  // so its assertions no longer depend on localTerminalCapable(). Keep pinning a
-  // GUI-looking env anyway so the button-present assertions stay deterministic
-  // once the button is re-enabled.
-  vi.stubEnv('DISPLAY', ':0');
+  platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
   mkdirSync(dirname(globalConfigPath()), { recursive: true });
 });
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(cardTestHome, { recursive: true, force: true });
 });
@@ -62,11 +76,626 @@ function buttonTexts(actions: any[]): string[] {
     .map((a: any) => a.text.content);
 }
 
+describe('Kimi-compatible CodeM runtime cards', () => {
+  it('uses the configured distribution name for waiting, streaming and closed cards', () => {
+    const runtime = resolveCliRuntime({
+      cliId: 'kimi',
+      cliRuntime: { id: 'codem', displayName: 'CodeM', executable: 'codem-wrapper', update: { provider: 'none' } },
+    });
+    const name = configuredRuntimeDisplayName(runtime);
+    const session = parse(buildSessionCard('session', 'root', 'https://terminal.example', 'Review', 'kimi', false, false, 'en', false, name));
+    const streaming = parse(buildStreamingCard(
+      'session', 'root', 'https://terminal.example', 'Review', '', 'idle', 'kimi',
+      'hidden', undefined, undefined, false, false, 'en', undefined, undefined, false, undefined, name,
+    ));
+    for (const card of [session, streaming]) {
+      expect(card.header.title.content).toContain('CodeM');
+      expect(card.header.title.content).not.toContain('Kimi');
+    }
+    const closed = buildSessionClosedCard('session', 'root', 'Review', 'kimi', '/work', null, 'en', name);
+    expect(closed).toContain('CodeM');
+    expect(closed).not.toContain('Kimi');
+    const plain = parse(buildSessionCard('plain', 'root', '', 'Review', 'kimi', false, false, 'en'));
+    expect(plain.header.title.content).toContain('Kimi');
+  });
+});
+
+describe('buildTuiPromptFailedCard', () => {
+  it('renders an explicit red terminal state for unconfirmed TUI delivery', () => {
+    const card = parse(buildTuiPromptFailedCard('Input was not delivered', 'en'));
+
+    expect(card.header).toMatchObject({
+      template: 'red',
+      title: { content: 'Failed' },
+    });
+    expect(card.elements[0].text.content).toBe('Input was not delivered');
+  });
+});
+
 function allActions(card: any): any[] {
   return card.elements
     .filter((e: any) => e.tag === 'action')
     .flatMap((e: any) => e.actions ?? []);
 }
+
+/** Recursively flatten every card node, including column_set grids, action
+ *  containers and collapsible panels (the streaming card nests controls in
+ *  all three after the keys-panel redesign). */
+function walkNodes(nodes: any[]): any[] {
+  const out: any[] = [];
+  for (const n of nodes ?? []) {
+    if (!n || typeof n !== 'object') continue;
+    out.push(n);
+    if (Array.isArray(n.actions)) out.push(...walkNodes(n.actions));
+    if (Array.isArray(n.columns)) out.push(...walkNodes(n.columns.flatMap((c: any) => c.elements ?? [])));
+    if (Array.isArray(n.elements)) out.push(...walkNodes(n.elements));
+    if (Array.isArray(n.options)) out.push(...n.options);
+  }
+  return out;
+}
+
+function allButtons(card: any): any[] {
+  return walkNodes(card.elements).filter((n: any) => n.tag === 'button');
+}
+
+/** The streaming card's single collapsible panel holds the low-frequency
+ *  controls behind a titled 「更多操作」 header. */
+function morePanel(card: any): any {
+  return walkNodes(card.elements).find((n: any) => n.tag === 'collapsible_panel');
+}
+
+function panelButtons(card: any): any[] {
+  const panel = morePanel(card);
+  return panel ? walkNodes(panel.elements).filter((n: any) => n.tag === 'button') : [];
+}
+
+function findPanelButton(card: any, action: string): any {
+  return panelButtons(card).find((b: any) => b.value?.action === action);
+}
+
+describe('buildAdoptSelectCard (V2 picker)', () => {
+  // Helper: flatten the V2 card body to the markdown text of each session card.
+  const cardTexts = (card: any): string[] =>
+    (card.body?.elements ?? [])
+      .filter((e: any) => e.tag === 'interactive_container')
+      .map((e: any) => (e.elements ?? []).map((x: any) => x.content ?? '').join('\n'));
+
+  it('uses Card JSON 2.0 fill width instead of the legacy wide-screen field', () => {
+    const card = parse(buildAdoptSelectCard([], 'om_root', 'en'));
+    expect(card.schema).toBe('2.0');
+    expect(card.config).toEqual({ update_multi: true, width_mode: 'fill' });
+  });
+
+  it('renders a live session as a card showing CLI / source / path / target, not a dropdown option', () => {
+    const card = parse(buildAdoptSelectCard([{
+      source: 'herdr',
+      herdrSessionName: 'collie',
+      herdrPaneId: 'w3:p1',
+      cliId: 'pi',
+      cwd: '/Users/test/botmux',
+      paneCols: 200,
+      paneRows: 50,
+    }], 'om_root', 'en'));
+    // No legacy dropdown any more.
+    const hasSelectStatic = JSON.stringify(card).includes('select_static');
+    expect(hasSelectStatic).toBe(false);
+    const texts = cardTexts(card);
+    expect(texts.length).toBe(1);
+    expect(texts[0]).toContain('Pi');          // CLI name
+    expect(texts[0]).toContain('Source: 🟢 Running');
+    expect(texts[0]).toContain('collie:w3:p1'); // live target label
+    expect(texts[0]).not.toContain('Session ID:');
+  });
+
+  it('uses an Orca session title as the heading while keeping its handle internal', () => {
+    const card = parse(buildAdoptSelectCard([{
+      source: 'orca',
+      orcaInstance: 'server',
+      orcaTerminalHandle: 'term_ea5b26db-18f8-4f88-a7f9-4af1fbe9c02f',
+      orcaPtyId: 'serve-1',
+      orcaIncarnationId: 'inc_1',
+      orcaExecutionHostId: 'local',
+      orcaWorktreeId: 'repo::/work',
+      orcaAgentIdentity: 'claude',
+      orcaTerminalTitle: '修复登录问题',
+      cliId: 'claude-code',
+      cwd: '/Users/test/botmux-adopt-orca',
+      paneCols: 100,
+      paneRows: 40,
+      paneSizeVerified: true,
+    }], 'om_root', 'zh'));
+    const [text] = cardTexts(card);
+    expect(text).toContain('**修复登录问题**');
+    expect(text).toContain('来源: 🟢 运行中 · Orca（实验性）');
+    expect(text).not.toContain('位置:');
+    expect(text).not.toContain('term_ea5b26db');
+    const container = card.body.elements.find((e: any) => e.tag === 'interactive_container');
+    expect(container.behaviors[0].value.entry_key)
+      .toBe('live:orca:term_ea5b26db-18f8-4f88-a7f9-4af1fbe9c02f');
+  });
+
+  it('keeps underscores literal inside path and target code spans', () => {
+    const cwd = '/data00/home/test/governance_group_perception_faas-feat-aime-proxy';
+    const card = parse(buildAdoptSelectCard([{
+      source: 'tmux', tmuxTarget: 'a_b:0.0', cliPid: 42, cliId: 'traex', cwd,
+      paneCols: 100, paneRows: 40,
+    }], 'om_root', 'zh'));
+    const [text] = cardTexts(card);
+    expect(text).toContain(`路径: \`${cwd}\``);
+    expect(text).toContain('位置: `a_b:0.0`');
+    expect(text.split('\n').find(line => line.startsWith('路径:'))).not.toContain('\\_');
+    expect(text.split('\n').find(line => line.startsWith('位置:'))).not.toContain('\\_');
+  });
+
+  it('does not expose an Orca handle when the terminal has no readable title', () => {
+    const card = parse(buildAdoptSelectCard([{
+      source: 'orca',
+      orcaInstance: 'relay',
+      orcaTerminalHandle: 'term_internal_uuid',
+      orcaPtyId: 'ssh:h@@pty:1',
+      orcaIncarnationId: 'inc_1',
+      orcaWorktreeId: 'repo::/work',
+      orcaAgentIdentity: 'claude',
+      cliId: 'claude-code',
+      cwd: '/Users/test/botmux-adopt-orca',
+      paneCols: 100,
+      paneRows: 40,
+      paneSizeVerified: true,
+    }], 'om_root', 'zh'));
+    const [text] = cardTexts(card);
+    expect(text).not.toContain('位置:');
+    expect(text).not.toContain('term_internal_uuid');
+  });
+
+  it('renders a native title for a live TraeX session instead of the project directory', () => {
+    const card = parse(buildAdoptSelectCard([{
+      source: 'tmux',
+      tmuxTarget: 'traex:0.0',
+      cliPid: 42,
+      cliId: 'traex',
+      sessionId: 'traex-session-id',
+      title: 'Investigate rollout title metadata',
+      cwd: '/Users/test/project-dir',
+      paneCols: 120,
+      paneRows: 40,
+    }], 'om_root', 'en'));
+
+    const texts = cardTexts(card);
+    expect(texts).toHaveLength(1);
+    expect(texts[0]).toContain('Investigate rollout title metadata');
+    expect(texts[0]).not.toMatch(/^\*\*project-dir\*\*/);
+  });
+
+  it('renders a resume (history) session card with a hidden session id and a resume: key', () => {
+    const card = parse(buildAdoptSelectCard(
+      [],
+      'om_root',
+      'en',
+      [{ cliSessionId: 'codex-rollout-abc123', cwd: '/Users/test/proj', title: 'fix the thing', lastActivityAt: 1_700_000_000_000 }],
+    ));
+    const texts = cardTexts(card);
+    expect(texts.length).toBe(1);
+    expect(texts[0]).toContain('Source: 🕘 History');
+    expect(texts[0]).not.toContain('codex-rollout-abc123');
+    // The selectable container carries a resume: entry_key.
+    const container = card.body.elements.find((e: any) => e.tag === 'interactive_container');
+    expect(container.behaviors[0].value.entry_key).toBe('resume:codex-rollout-abc123');
+  });
+
+  it('distinguishes otherwise identical history candidates without showing their session ids', () => {
+    const card = parse(buildAdoptSelectCard([], 'om_root', 'en', [
+      { cliSessionId: 'hidden-one', cwd: '/work/proj', title: 'same task', lastActivityAt: 1 },
+      { cliSessionId: 'hidden-two', cwd: '/work/proj', title: 'same task', lastActivityAt: 1 },
+    ]));
+    const texts = cardTexts(card);
+    expect(texts).toHaveLength(2);
+    expect(texts[0]).toContain('Candidate: #1');
+    expect(texts[1]).toContain('Candidate: #2');
+    expect(JSON.stringify(texts)).not.toContain('hidden-one');
+    expect(JSON.stringify(texts)).not.toContain('hidden-two');
+  });
+
+  it('uses a configured runtime name for both live and resume rows', () => {
+    const live = {
+      source: 'tmux' as const,
+      tmuxTarget: 'dev:0.0',
+      cliPid: 42,
+      cliId: 'codex' as const,
+      cwd: '/work/live',
+      paneCols: 80,
+      paneRows: 24,
+    };
+    const resume = [{ cliSessionId: 'resume-1', cwd: '/work/resume', title: 'old task', lastActivityAt: 1 }];
+    const card = parse(buildAdoptSelectCard(
+      [live], 'om_root', 'en', resume, undefined, undefined, undefined,
+      'codex', 'Vendor Codex',
+    ));
+
+    const texts = cardTexts(card);
+    expect(texts).toHaveLength(2);
+    expect(texts.every(text => text.includes('Vendor Codex'))).toBe(true);
+    expect(texts.every(text => !text.includes('CLI: Codex\n'))).toBe(true);
+  });
+
+  it('shows the confirm button only after an entry is selected', () => {
+    const entry = { cliSessionId: 'sess-xyz', cwd: '/w', title: 't', lastActivityAt: 1 };
+    const unselected = parse(buildAdoptSelectCard([], 'om_root', 'en', [entry]));
+    const hasConfirmBefore = JSON.stringify(unselected).includes('adopt_confirm');
+    expect(hasConfirmBefore).toBe(false);
+    const selected = parse(buildAdoptSelectCard([], 'om_root', 'en', [entry], { selectedKey: 'resume:sess-xyz' }));
+    const hasConfirmAfter = JSON.stringify(selected).includes('adopt_confirm');
+    expect(hasConfirmAfter).toBe(true);
+  });
+
+  it('filters entries by the search query (matches title / cwd / session id)', () => {
+    const resumable = [
+      { cliSessionId: 'aaa', cwd: '/home/alpha', title: 'fix login', lastActivityAt: 3 },
+      { cliSessionId: 'bbb', cwd: '/home/beta', title: 'add cache', lastActivityAt: 2 },
+    ];
+    const card = parse(buildAdoptSelectCard([], 'om_root', 'en', resumable, { searchQuery: 'beta' }));
+    const containers = card.body.elements.filter((e: any) => e.tag === 'interactive_container');
+    expect(containers.length).toBe(1);
+    expect(containers[0].behaviors[0].value.entry_key).toBe('resume:bbb');
+  });
+
+  it('paginates at 5 per page and renders a paginator when there are more', () => {
+    const resumable = Array.from({ length: 7 }, (_, i) => ({
+      cliSessionId: `s${i}`, cwd: `/w${i}`, title: `t${i}`, lastActivityAt: i,
+    }));
+    const page0 = parse(buildAdoptSelectCard([], 'om_root', 'en', resumable, { page: 0 }));
+    const containers0 = page0.body.elements.filter((e: any) => e.tag === 'interactive_container');
+    expect(containers0.length).toBe(5);
+    // A paginator (column_set with adopt_page callbacks) is present.
+    const hasPager = JSON.stringify(page0).includes('adopt_page');
+    expect(hasPager).toBe(true);
+    // Page 1 shows the remaining 2.
+    const page1 = parse(buildAdoptSelectCard([], 'om_root', 'en', resumable, { page: 1 }));
+    const containers1 = page1.body.elements.filter((e: any) => e.tag === 'interactive_container');
+    expect(containers1.length).toBe(2);
+  });
+
+  it('shows a truncation hint when the resume list hit the cap', () => {
+    const resumable = Array.from({ length: 20 }, (_, i) => ({
+      cliSessionId: `s${i}`, cwd: `/w${i}`, title: `t${i}`, lastActivityAt: i,
+    }));
+    const card = parse(buildAdoptSelectCard([], 'om_root', 'en', resumable, undefined, undefined, 20));
+    // The truncation copy mentions the cap number.
+    const text = JSON.stringify(card);
+    expect(text).toContain('20');
+    expect(text.toLowerCase()).toContain('search'); // en copy points at search
+  });
+
+  it('escapes the echoed search query in the no-match message (defuses ![](url) image injection)', () => {
+    // A malicious query rendered raw into a markdown element would fetch an
+    // external image (tracking beacon / SSRF). The no-match copy must escape it.
+    // Needs ≥1 entry that DOESN'T match, so we reach the empty_filtered branch
+    // (an entirely empty list short-circuits to card.adopt.empty first).
+    const resumable = [{ cliSessionId: 'aaa', cwd: '/home/proj', title: 'unrelated', lastActivityAt: 1 }];
+    const card = parse(buildAdoptSelectCard([], 'om_root', 'en', resumable, { searchQuery: '![x](http://evil/beacon)' }));
+    const md = (card.body.elements ?? [])
+      .filter((e: any) => e.tag === 'markdown')
+      .map((e: any) => e.content).join('\n');
+    // The image/link brackets are backslash-escaped, so Lark parses them as
+    // literal text rather than an <img> / <a> — the external fetch never fires.
+    // Escaped form is "!\[x\](…)"; the unescaped "![x](" must NOT survive.
+    expect(md).toContain('\\[x\\]');
+    expect(md).not.toContain('![x](');
+  });
+
+  it('offers a clear-search button on no match that re-fires adopt_search', () => {
+    const resumable = [{ cliSessionId: 'aaa', cwd: '/home/proj', title: 'unrelated', lastActivityAt: 1 }];
+    const card = parse(buildAdoptSelectCard([], 'om_root', 'en', resumable, { searchQuery: 'ja' }));
+    const buttons = (card.body.elements ?? []).filter((e: any) => e.tag === 'button');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].behaviors[0].value.action).toBe('adopt_search');
+    expect(buttons[0].behaviors[0].value.selected).toBe('');
+  });
+
+  const herdrLive = (extra: Partial<AdoptableSession> = {}): AdoptableSession => ({
+    source: 'herdr',
+    herdrSessionName: 'collie',
+    herdrPaneId: 'w3:p1',
+    cliId: 'claude-code',
+    cwd: '/work/demo',
+    paneCols: 200,
+    paneRows: 50,
+    ...extra,
+  });
+
+  it('heads a titled live herdr entry with its escaped title, keeping the path and location lines', () => {
+    const titled = cardTexts(parse(buildAdoptSelectCard(
+      [herdrLive({ title: 'fix *login* _page_ [demo]' })], 'om_root', 'en',
+    )))[0]!.split('\n');
+    const untitled = cardTexts(parse(buildAdoptSelectCard([herdrLive()], 'om_root', 'en')))[0]!.split('\n');
+    expect(titled[0]).toBe('**fix \\*login\\* \\_page\\_ \\[demo\\]**');
+    expect(titled).toContain('Path: `/work/demo`');
+    expect(titled).toContain('Location: `collie:w3:p1`');
+    // Everything below the heading is identical to the untitled entry.
+    expect(titled.slice(1)).toEqual(untitled.slice(1));
+  });
+
+  it('falls back to the cwd basename for a live herdr entry without a title', () => {
+    const texts = cardTexts(parse(buildAdoptSelectCard([herdrLive()], 'om_root', 'en')));
+    expect(texts[0]!.split('\n')[0]).toBe('**demo**');
+  });
+
+  it('matches a titled live entry by a title fragment and still by its directory name', () => {
+    const titled = herdrLive({ title: '修复登录页样式' });
+    const other = herdrLive({ herdrPaneId: 'w3:p2', cwd: '/work/other' });
+    const keysFor = (searchQuery: string) => parse(buildAdoptSelectCard([titled, other], 'om_root', 'en', [], { searchQuery }))
+      .body.elements
+      .filter((e: any) => e.tag === 'interactive_container')
+      .map((e: any) => e.behaviors[0].value.entry_key);
+    expect(keysFor('登录页')).toEqual([adoptLiveKey(titled)]);
+    expect(keysFor('demo')).toEqual([adoptLiveKey(titled)]);
+  });
+
+  it('keeps tmux and zellij live entries titled by directory name', () => {
+    const tmux: AdoptableSession = {
+      source: 'tmux', tmuxTarget: 'dev:0.0', cliPid: 42, cliId: 'codex', cwd: '/work/alpha', paneCols: 80, paneRows: 24,
+    };
+    const zellij: ZellijAdoptableSession = {
+      zellijSession: 'mywork', zellijPaneId: 'terminal_1', cliPid: 7, cliId: 'codex',
+      cwd: '/work/beta', paneCols: 80, paneRows: 24,
+    };
+    const texts = cardTexts(parse(buildAdoptSelectCard([tmux, zellij], 'om_root', 'en')));
+    expect(texts).toEqual([
+      ['**alpha**', 'Source: 🟢 Running', 'CLI: Codex', 'Path: `/work/alpha`', 'Location: `dev:0.0`', 'Uptime: unknown'].join('\n'),
+      ['**beta**', 'Source: 🟢 Running', 'CLI: Codex', 'Path: `/work/beta`', 'Location: `mywork/terminal_1`', 'Uptime: unknown'].join('\n'),
+    ]);
+  });
+
+  it('titles a zellij TraeX entry by the native title its discovery resolved', () => {
+    // zellij discovery only sets `title` for TraeX, through traexLiveTitle
+    // (botmux-origin filtered, cleaned like herdr titles).
+    const zellij: ZellijAdoptableSession = {
+      zellijSession: 'mywork', zellijPaneId: 'terminal_2', cliPid: 8, cliId: 'traex',
+      cwd: '/work/gamma', paneCols: 80, paneRows: 24, title: '回复确认收到',
+    };
+    const texts = cardTexts(parse(buildAdoptSelectCard([zellij], 'om_root', 'en')));
+    expect(texts).toHaveLength(1);
+    expect(texts[0]!.split('\n')[0]).toBe('**回复确认收到**');
+    expect(texts[0]).toContain('Path: `/work/gamma`');
+  });
+
+  describe('live herdr entries named after their tab / workspace', () => {
+    /** A herdr entry whose tab the picker's enrichment found (given name 整理笔记). */
+    const tabbed = (extra: Partial<AdoptableSession> = {}): AdoptableSession => herdrLive({
+      herdrSessionName: 'default',
+      herdrPaneId: 'w1:p2',
+      herdrTabId: 'w1:t1',
+      herdrTabLabel: '整理笔记',
+      herdrTabAutoNamed: false,
+      ...extra,
+    });
+    const defaultTab = { herdrTabLabel: '1', herdrTabAutoNamed: true };
+    const lines = (sessions: AdoptableSession[], locale: 'zh' | 'en' = 'en', resumable: any[] = []) =>
+      cardTexts(parse(buildAdoptSelectCard(sessions, 'om_root', locale, resumable))).map(text => text.split('\n'));
+    const titles = (sessions: AdoptableSession[], locale: 'zh' | 'en' = 'en') => lines(sessions, locale).map(l => l[0]);
+
+    it('alone in its tab: pane label > given tab name > native title > default tab name', () => {
+      const native = { herdrNativeTitle: '示例标题', title: '示例标题' };
+      expect([
+        tabbed({ herdrPaneLabel: '修复登录页样式', title: '修复登录页样式', herdrNativeTitle: '示例标题' }),
+        tabbed(native),
+        tabbed({ ...defaultTab, ...native }),
+        // Claude without a usable terminal title: the first prompt stands in for it.
+        tabbed({ ...defaultTab, herdrFirstPrompt: '帮我整理示例数据' }),
+        tabbed(defaultTab),
+      ].map(s => titles([s])[0])).toEqual([
+        '**修复登录页样式**',
+        '**整理笔记**',
+        '**示例标题**',
+        '**帮我整理示例数据**',
+        '**1**',
+      ]);
+    });
+
+    it('without complete tab info keeps the pre-change title (discovery title, else directory name)', () => {
+      expect(titles([herdrLive({ herdrTabId: 'w1:t1', title: '示例标题', herdrNativeTitle: '示例标题' })])).toEqual(['**示例标题**']);
+      expect(titles([herdrLive({ herdrTabId: 'w1:t1', herdrFirstPrompt: '帮我整理示例数据' })])).toEqual(['**demo**']);
+      // A label without the default-name verdict is not complete tab info either.
+      expect(titles([herdrLive({ herdrTabId: 'w1:t1', herdrTabLabel: '整理笔记' })])).toEqual(['**demo**']);
+    });
+
+    it('sharing a tab: <tab> · pane label / native title / untitled, in zh and en, default tab name included', () => {
+      const shared = [
+        tabbed({ herdrPaneId: 'w1:p1', herdrPaneLabel: '修复登录页样式', title: '修复登录页样式' }),
+        tabbed({ herdrPaneId: 'w1:p2', herdrNativeTitle: '示例标题', title: '示例标题' }),
+        tabbed({ herdrPaneId: 'w1:p3', herdrFirstPrompt: '帮我整理示例数据' }),
+        tabbed({ herdrPaneId: 'w1:p4' }),
+      ];
+      expect(titles(shared, 'zh')).toEqual([
+        '**整理笔记 · 修复登录页样式**',
+        '**整理笔记 · 示例标题**',
+        '**整理笔记 · 帮我整理示例数据**',
+        '**整理笔记 · 新会话**',
+      ]);
+      expect(titles(shared, 'en')[3]).toBe('**整理笔记 · New session**');
+      expect(titles(shared.map(s => ({ ...s, ...defaultTab })), 'en')).toEqual([
+        '**1 · 修复登录页样式**',
+        '**1 · 示例标题**',
+        '**1 · 帮我整理示例数据**',
+        '**1 · New session**',
+      ]);
+    });
+
+    it('groups only by (herdr session, tab id): the same tab id in another session or a missing tab id stays alone', () => {
+      const here = tabbed({ herdrPaneId: 'w1:p1' });
+      const otherServer = tabbed({ herdrSessionName: 'side', herdrPaneId: 'w1:p1' });
+      const noTabId = herdrLive({ herdrSessionName: 'default', herdrPaneId: 'w1:p3', cwd: '/work/other' });
+      expect(titles([here, otherServer, noTabId])).toEqual(['**整理笔记**', '**整理笔记**', '**other**']);
+    });
+
+    it('counts only the entries the card shows: an excluded owned pane does not make its tab shared', () => {
+      const mine = tabbed({ herdrPaneId: 'w1:p1', herdrAgentName: 'demo-agent' });
+      const owned = tabbed({ herdrPaneId: 'w1:p2', herdrAgentName: 'botmux-owned' });
+      expect(titles([mine, owned])).toEqual(['**整理笔记 · New session**', '**整理笔记 · New session**']);
+      const shown = excludeOwnedHerdrAdoptTargets([mine, owned], [{ sessionName: 'default', agentName: 'botmux-owned' }]);
+      expect(titles(shown)).toEqual(['**整理笔记**']);
+    });
+
+    it('cuts a long shared tab name to 30 code points so the part that tells entries apart survives', () => {
+      const longTab = '长'.repeat(80);
+      const [a, b] = buildAdoptEntries([
+        tabbed({ herdrPaneId: 'w1:p1', herdrTabLabel: longTab, herdrPaneLabel: `😀修复${'页'.repeat(70)}` }),
+        tabbed({ herdrPaneId: 'w1:p2', herdrTabLabel: longTab, herdrPaneLabel: `${'x'.repeat(45)}😀😀😀` }),
+      ], [], undefined, undefined, 'zh').map(e => e.title);
+      expect(a).not.toBe(b);
+      for (const title of [a!, b!]) {
+        const [prefix] = title.split(' · ');
+        expect(Array.from(prefix!).length).toBeLessThanOrEqual(30);
+        expect(prefix).toBe(`${'长'.repeat(29)}…`);
+        expect(Array.from(title).length).toBeLessThanOrEqual(80);
+        expect(title).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+      }
+      expect(b).toBe(`${'长'.repeat(29)}… · ${'x'.repeat(45)}😀…`);
+    });
+
+    it('puts the workspace name ahead of the location (zh full-width, en half-width brackets), escaped', () => {
+      const s = tabbed({ herdrWorkspaceLabel: '示例空间' });
+      expect(lines([s], 'zh')[0]).toContain('位置: 示例空间（`default:w1:p2`）');
+      expect(lines([s], 'en')[0]).toContain('Location: 示例空间 (`default:w1:p2`)');
+      expect(lines([tabbed({ herdrWorkspaceLabel: 'demo*space_[x]' })])[0])
+        .toContain('Location: demo\\*space\\_\\[x\\] (`default:w1:p2`)');
+    });
+
+    it('keeps the location line unchanged without a workspace name', () => {
+      expect(lines([tabbed()])[0]).toContain('Location: `default:w1:p2`');
+      expect(lines([tabbed()])[0].slice(1)).toEqual(lines([herdrLive({ herdrSessionName: 'default', herdrPaneId: 'w1:p2' })])[0].slice(1));
+    });
+
+    it('finds entries by workspace name and by a tab name the title does not show', () => {
+      const named = tabbed({
+        herdrPaneId: 'w1:p1', herdrWorkspaceLabel: '示例空间', herdrPaneLabel: '修复登录页样式', title: '修复登录页样式',
+      });
+      const other = herdrLive({ herdrSessionName: 'default', herdrPaneId: 'w2:p1', cwd: '/work/other' });
+      const keysFor = (searchQuery: string) => parse(buildAdoptSelectCard([named, other], 'om_root', 'en', [], { searchQuery }))
+        .body.elements
+        .filter((e: any) => e.tag === 'interactive_container')
+        .map((e: any) => e.behaviors[0].value.entry_key);
+      expect(titles([named])).toEqual(['**修复登录页样式**']);
+      expect(keysFor('示例空间')).toEqual([adoptLiveKey(named)]);
+      expect(keysFor('整理笔记')).toEqual([adoptLiveKey(named)]);
+    });
+
+    it('leaves tmux, zellij and history entries byte-identical beside a named herdr entry', () => {
+      const tmux: AdoptableSession = {
+        source: 'tmux', tmuxTarget: 'dev:0.0', cliPid: 42, cliId: 'codex', cwd: '/work/alpha', paneCols: 80, paneRows: 24,
+      };
+      const zellij: ZellijAdoptableSession = {
+        zellijSession: 'mywork', zellijPaneId: 'terminal_1', cliPid: 7, cliId: 'codex',
+        cwd: '/work/beta', paneCols: 80, paneRows: 24,
+      };
+      const history = [
+        { cliSessionId: 'h1', cwd: '/work/gamma', title: '示例会话', lastActivityAt: 1 },
+        { cliSessionId: 'h2', cwd: '/work/delta', title: 'old task', lastActivityAt: 2 },
+      ];
+      const named = tabbed({ herdrWorkspaceLabel: '示例空间', herdrPaneLabel: '修复登录页样式' });
+      for (const locale of ['zh', 'en'] as const) {
+        const without = lines([tmux, zellij as any], locale, history);
+        const withHerdr = lines([named, tmux, zellij as any], locale, history);
+        expect(withHerdr).toHaveLength(5);
+        expect(withHerdr.slice(1)).toEqual(without);
+      }
+    });
+
+    it('leaves an Orca entry as it renders alone and keeps it out of herdr tab groups', () => {
+      const orca: OrcaAdoptableSession = {
+        source: 'orca',
+        orcaInstance: 'server',
+        orcaTerminalHandle: 'term_demo',
+        orcaWorktreeId: 'repo::/work',
+        orcaAgentIdentity: 'claude',
+        orcaTerminalTitle: '整理示例数据',
+        cliId: 'claude-code',
+        cwd: '/work/orca',
+        paneCols: 100,
+        paneRows: 40,
+        paneSizeVerified: true,
+      };
+      const shared = [
+        tabbed({ herdrPaneId: 'w1:p1', herdrWorkspaceLabel: '示例空间', herdrPaneLabel: '修复登录页样式' }),
+        tabbed({ herdrPaneId: 'w1:p2', herdrWorkspaceLabel: '示例空间' }),
+      ];
+      // Alone in a tab it was given a name: the tab name, not `<tab> · …`.
+      const solo = tabbed({ herdrPaneId: 'w1:p3', herdrTabId: 'w1:t2', herdrTabLabel: '示例分组' });
+      const mixed = [shared[0]!, orca as any, shared[1]!, solo];
+      const keysFor = (searchQuery: string) => parse(buildAdoptSelectCard(mixed, 'om_root', 'en', [], { searchQuery }))
+        .body.elements
+        .filter((e: any) => e.tag === 'interactive_container')
+        .map((e: any) => e.behaviors[0].value.entry_key);
+
+      for (const locale of ['zh', 'en'] as const) {
+        const rendered = lines(mixed, locale);
+        expect(rendered[1]).toEqual(lines([orca as any], locale)[0]);
+        expect(rendered[1]![0]).toBe('**整理示例数据**');
+        expect(rendered[1]!.some(l => l.startsWith(locale === 'zh' ? '位置:' : 'Location:'))).toBe(false);
+      }
+      const en = lines(mixed, 'en');
+      expect([en[0]![0], en[2]![0], en[3]![0]]).toEqual([
+        '**整理笔记 · 修复登录页样式**',
+        '**整理笔记 · New session**',
+        '**示例分组**',
+      ]);
+      expect(en[0]).toContain('Location: 示例空间 (`default:w1:p1`)');
+      // Workspace / tab names find only the herdr entries; the Orca title finds only Orca.
+      expect(keysFor('示例空间')).toEqual([adoptLiveKey(shared[0]!), adoptLiveKey(shared[1]!)]);
+      expect(keysFor('整理笔记')).toEqual([adoptLiveKey(shared[0]!), adoptLiveKey(shared[1]!)]);
+      expect(keysFor('整理示例数据')).toEqual([adoptLiveKey(orca as any)]);
+    });
+  });
+});
+
+describe('adoptLiveKey (synthetic confirm key)', () => {
+  // Regression guard for the confirm-path match. The card-handler confirm path
+  // re-discovers live sessions and matches `adoptLiveKey(fresh) === entryKey`,
+  // so the key MUST be stable across whatever legitimately shifts between the
+  // render snapshot and the click.
+  const zellijAt = (cliPid: number) => ({
+    zellijSession: 'mywork', zellijPaneId: 'terminal_1', cliPid,
+    cliId: 'codex' as const, sessionId: 'sess', cwd: '/w', paneCols: 80, paneRows: 24,
+  });
+
+  it('zellij key is pid-AGNOSTIC — same (session,paneId), different pid → SAME key', () => {
+    // This is the crux of fix 57dcbebbb: a zellij pane's resolved CLI pid can
+    // shift (wrapper⇄native collapse, re-fork) between render and confirm.
+    // Baking pid into the key would make the confirm match fail and surface a
+    // false "目标已退出". (session, paneId) alone uniquely identifies the pane.
+    expect(adoptLiveKey(zellijAt(111))).toBe(adoptLiveKey(zellijAt(222)));
+    expect(adoptLiveKey(zellijAt(111))).toBe('live:zellij:mywork/terminal_1');
+    expect(adoptLiveKey(zellijAt(111))).not.toContain(':111');
+  });
+
+  it('tmux key stays pid-SENSITIVE (adoptTargetKey includes pid; confirm fast-path parses it)', () => {
+    const tmuxAt = (cliPid: number) => ({
+      source: 'tmux' as const, tmuxTarget: '0:1.0', cliPid,
+      cliId: 'claude-code' as const, sessionId: 's', cwd: '/w', paneCols: 80, paneRows: 24,
+    });
+    expect(adoptLiveKey(tmuxAt(111))).toBe('live:tmux:0:1.0:111');
+    expect(adoptLiveKey(tmuxAt(111))).not.toBe(adoptLiveKey(tmuxAt(222)));
+  });
+});
+
+describe('buildAdoptBlockedCard', () => {
+  it('carries a close-session button bound to the session and a repo-select explanation', () => {
+    const card = parse(buildAdoptBlockedCard('om_root', 'sess-123', 'codex', 'en'));
+    const actions = allActions(card);
+    const closeBtn = actions.find((a: any) => a.value?.action === 'close');
+    expect(closeBtn).toBeDefined();
+    expect(closeBtn.type).toBe('danger');
+    expect(closeBtn.value).toMatchObject({ action: 'close', root_id: 'om_root', session_id: 'sess-123', cli_id: 'codex' });
+    // Body must explain the refusal (waiting on repo selection) so the tap is understood.
+    const body = card.elements.map((e: any) => e.content ?? '').join(' ');
+    expect(body.toLowerCase()).toContain('repository');
+  });
+
+  it('defaults cli_id to claude-code when unknown', () => {
+    const card = parse(buildAdoptBlockedCard('om_root', 'sess-9', undefined, 'en'));
+    const closeBtn = allActions(card).find((a: any) => a.value?.action === 'close');
+    expect(closeBtn.value.cli_id).toBe('claude-code');
+  });
+});
 
 function expectSidebarUrl(actual: string, targetUrl: string): void {
   const u = new URL(actual);
@@ -87,7 +716,12 @@ function expectDirectUrl(actual: string, targetUrl: string): void {
 
 /** Opt into the Feishu sidebar wrapper for the current (isolated) HOME. */
 function enableOpenTerminalInFeishu(): void {
-  writeFileSync(globalConfigPath(), JSON.stringify({ dashboard: { openTerminalInFeishu: true } }));
+  mergeDashboardConfig({ openTerminalInFeishu: true });
+}
+
+/** Explicitly opt in to native CLI opening for the isolated desktop host. */
+function enableLocalCliOpen(): void {
+  mergeDashboardConfig({ enableLocalCliOpen: true });
 }
 
 // ─── getCliDisplayName ────────────────────────────────────────────────────
@@ -109,10 +743,6 @@ describe('getCliDisplayName', () => {
     expect(getCliDisplayName('codex')).toBe('Codex');
   });
 
-  it('should return "Gemini" for gemini', () => {
-    expect(getCliDisplayName('gemini')).toBe('Gemini');
-  });
-
   it('should return "OpenCode" for opencode', () => {
     expect(getCliDisplayName('opencode')).toBe('OpenCode');
   });
@@ -132,11 +762,80 @@ describe('getCliDisplayName', () => {
   it('should return "Pi" for pi', () => {
     expect(getCliDisplayName('pi')).toBe('Pi');
   });
+
+  it('should return "Kiro" for kiro-cli', () => {
+    expect(getCliDisplayName('kiro-cli')).toBe('Kiro');
+  });
+});
+
+describe('buildSlashListCard', () => {
+  it('escapes a runtime display name only in Markdown fields', () => {
+    const displayName = 'Forge *Codex* <at id=all></at>';
+    const card = parse(buildSlashListCard({
+      cliName: displayName,
+      builtin: [],
+      custom: [],
+      discovered: [],
+      workingDir: '/workspace',
+      mcpServers: [],
+      discoverySupported: false,
+    }, 'en'));
+
+    expect(card.header.title).toEqual({
+      tag: 'plain_text',
+      content: `🧩 Slash commands available now (${displayName})`,
+    });
+    const markdown = card.body.elements
+      .filter((element: any) => element.tag === 'markdown')
+      .map((element: any) => element.content)
+      .join('\n');
+    expect(markdown).toContain('Forge \\*Codex\\* \\<at id=all\\>\\</at\\>');
+    expect(markdown).not.toContain('<at id=all></at>');
+  });
+
+  it('renders discovered commands in an auto-height table', () => {
+    const card = parse(buildSlashListCard({
+      cliName: 'codex',
+      builtin: [],
+      custom: [],
+      discovered: [{ name: 'review', description: 'review the current diff' }],
+      workingDir: '/workspace',
+      mcpServers: [],
+      discoverySupported: true,
+    }, 'en'));
+
+    const table = card.body.elements.find((element: any) => element.tag === 'table');
+    expect(table).toBeTruthy();
+    expect(table.row_height).toBe('auto');
+    expect(table.row_max_height).toBe('300px');
+    expect(table.header_style.lines).toBeGreaterThanOrEqual(2);
+    expect(table.rows).toEqual([{ cmd: '`review`', desc: 'review the current diff' }]);
+  });
+
+  it('renders excluded and disabled passthrough sections only when non-empty', () => {
+    const card = parse(buildSlashListCard({
+      cliName: 'Antigravity',
+      builtin: ['/clear'],
+      custom: ['/export'],
+      excluded: ['/usage', '/mcp'],
+      disabled: ['/compact'],
+      discovered: [],
+      workingDir: '/workspace',
+      mcpServers: [],
+      discoverySupported: false,
+    }, 'en'));
+    const md = card.body.elements
+      .filter((element: any) => element.tag === 'markdown')
+      .map((element: any) => element.content)
+      .join('\n');
+    expect(md).toContain('`/usage`  `/mcp`');
+    expect(md).toContain('`/compact`');
+    expect(md).toContain('disabledPassthroughCommands');
+  });
 });
 
 describe('buildConfigCard', () => {
-  it('renders silentTurnReactions as a card-behaviour toggle', () => {
-    const card = parse(buildConfigCard({
+  const configData = (quota: number | null) => ({
       larkAppId: 'app_cfg',
       botName: 'Config Bot',
       cliId: 'codex',
@@ -151,7 +850,7 @@ describe('buildConfigCard', () => {
       customPassthroughCommands: null,
       startupCommands: null,
       teamRole: null,
-      quota: null,
+      quota,
       admins: 1,
       booleans: [
         { key: 'disableStreamingCard', on: false },
@@ -162,14 +861,233 @@ describe('buildConfigCard', () => {
         { key: 'autoStartOnNewTopic', on: false },
         { key: 'disableCliBypass', on: false },
         { key: 'restrictGrantCommands', on: false },
+        { key: 'p2pOpen', on: true },
       ],
-    }, 'en'));
+    });
+
+  it('offers the reasoning-effort selector when the bot CLI supports it', () => {
+    const without = parse(buildConfigCard(configData(null), 'zh'));
+    expect(allActions(without).some((a: any) => a.value?.field === 'reasoningEffort')).toBe(false);
+
+    const card = parse(buildConfigCard({
+      ...configData(null), reasoningEfforts: ['low', 'high', 'max'], reasoningEffort: 'max',
+    }, 'zh'));
+    const select = allActions(card).find((a: any) => a.value?.field === 'reasoningEffort');
+    expect(select).toBeTruthy();
+    expect(select.value).toMatchObject({ action: 'config_set', field: 'reasoningEffort' });
+    // Sentinel first = "clear and follow the CLI/model default".
+    expect(select.options.map((o: any) => o.value)).toEqual(['__unset__', 'low', 'high', 'max']);
+    expect(select.initial_option).toBe('max');
+  });
+
+  it('shows the shared-bot sandbox advice only when the data carries it, as short lines plus a folded CLI list', () => {
+    const texts = (card: any) => JSON.stringify(card.elements ?? card.body?.elements ?? card);
+    const plain = parse(buildConfigCard(configData(null), 'zh'));
+    // CLI display names legitimately appear in the CLI dropdown; the advice
+    // block has its own markers that must be absent without sandboxAdvice.
+    expect(texts(plain)).not.toContain('建议开启白名单隔离');
+    expect(texts(plain)).not.toContain('已验证可用的 CLI');
+
+    const card = (cliSupport: 'verified' | 'unverified' | 'unsupported' | 'wrapper' | 'blocked', cliId: string, reasons: string[] = ['oncall']) =>
+      parse(buildConfigCard({ ...configData(null), sandboxAdvice: { reasons, cliSupport, cliId } }, 'zh'));
+    const elementsOf = (c: any): any[] => c.elements ?? c.body?.elements ?? [];
+    const adviceBlock = (c: any) => elementsOf(c).find((e: any) => e.tag === 'markdown' && String(e.content).includes('建议开启白名单隔离'));
+    const fold = (c: any) => elementsOf(c).find((e: any) => e.tag === 'collapsible_panel');
+
+    const verified = card('verified', 'codex', ['oncall', 'allowedUsers']);
+    // One fact per line: headline, why, the reasons, where to turn it on, the current CLI.
+    expect(String(adviceBlock(verified).content).split('\n')).toEqual([
+      '**⚠️ 建议开启白名单隔离**',
+      '这个 bot 被多人使用，群成员可以通过 agent 读到本机凭证。',
+      '原因：开了 Oncall 值班模式、allowedUsers 有多人',
+      '开启：Dashboard → Bot 配置 → 文件沙盒，新会话生效',
+      '当前 CLI：Codex，已验证可用',
+    ]);
+    // The verified list sits in a folded panel, not in the advice text.
+    // Literal list, not derived from the table: it must be the matrix result in table order.
+    expect(fold(verified).expanded).toBe(false);
+    expect(fold(verified).header.title.content).toBe('已验证可用的 CLI（Linux 实测）');
+    expect(fold(verified).elements[0].content).toBe('Claude、Codex、Antigravity、OpenCode、Pi、Oh My Pi、Grok Build、Kimi');
+    expect(String(adviceBlock(verified).content)).not.toContain('Grok Build');
+
+    // Each support state gets its own CLI line; the dynamic keys resolve to text.
+    const cliLine = (c: any) => String(adviceBlock(c).content).split('\n').at(-1);
+    expect(cliLine(card('unsupported', 'codex-app'))).toBe('当前 CLI：Codex App，暂不支持白名单隔离，请改用 Codex');
+    expect(cliLine(card('unverified', 'relay'))).toBe('当前 CLI：Relay，还没验证过，开启前先在测试会话里试一下');
+    expect(cliLine(card('wrapper', 'claude-code'))).toBe('当前 CLI：Claude，通过 wrapper 启动。开启白名单隔离后 wrapper 仍在沙盒内运行；若 wrapper 依赖的路径不在白名单内会明确报错拒绝启动，把这些路径加进沙盒白名单（只读/读写）即可');
+    expect(String(adviceBlock(card('verified', 'codex', ['allowedChatGroups'])).content)).toContain('原因：allowedChatGroups 授权了整群发言');
+    expect(texts(card('wrapper', 'claude-code'))).not.toContain('card.config.sandbox_advice');
+
+    // A local-but-sandbox-refusing backend (herdr/zellij/zmx/orca): no "turn it
+    // on" action line and no verified-list fold — they would brick sessions.
+    const backendBlocked = card('blocked', 'claude-code');
+    expect(String(adviceBlock(backendBlocked).content).split('\n')).toEqual([
+      '**⚠️ 建议开启白名单隔离**',
+      '这个 bot 被多人使用，群成员可以通过 agent 读到本机凭证。',
+      '原因：开了 Oncall 值班模式',
+      '当前会话后端不支持文件沙盒（开启后新会话会起不来）；请先把后端切换为 tmux 或 pty，再回来开启',
+    ]);
+    expect(fold(backendBlocked)).toBeUndefined();
+    expect(String(adviceBlock(backendBlocked).content)).not.toContain('开启：Dashboard');
+  });
+
+  it('renders card-behaviour toggles', () => {
+    const card = parse(buildConfigCard(configData(null), 'en'));
 
     const toggle = allActions(card).find((a: any) => a.value?.field === 'silentTurnReactions');
     expect(toggle).toBeTruthy();
     expect(toggle.value.action).toBe('config_toggle');
     expect(toggle.type).toBe('primary');
     expect(toggle.text.content).toContain('Disable status reactions');
+
+    // usageDisplay is an enum (streaming/footer/off), configured via dashboard
+    // and `/botconfig set` — like skillInjection it is intentionally NOT a
+    // config-card boolean quick-toggle.
+    const usageToggle = allActions(card).find(
+      (a: any) => a.value?.field === 'usageDisplay' || a.value?.field === 'showUsageInCardFooter',
+    );
+    expect(usageToggle).toBeFalsy();
+  });
+
+  it('renders the p2pOpen quick-toggle in the security section (zh + en)', () => {
+    const en = parse(buildConfigCard(configData(null), 'en'));
+    const toggle = allActions(en).find((a: any) => a.value?.field === 'p2pOpen');
+    expect(toggle).toBeTruthy();
+    expect(toggle.value.action).toBe('config_toggle');
+    // Fixture has it on → primary + 🟢, same convention as its neighbours.
+    expect(toggle.type).toBe('primary');
+    expect(toggle.text.content).toBe('🟢 Open DMs');
+
+    const zh = parse(buildConfigCard(configData(null), 'zh'));
+    expect(allActions(zh).find((a: any) => a.value?.field === 'p2pOpen').text.content).toBe('🟢 私聊全开');
+
+    // It rides the existing 安全/授权 group — three buttons, no new action row.
+    const securityRow = en.elements
+      .filter((e: any) => e.tag === 'action')
+      .find((e: any) => (e.actions ?? []).some((a: any) => a.value?.field === 'p2pOpen'));
+    expect((securityRow.actions ?? []).map((a: any) => a.value?.field))
+      .toEqual(['disableCliBypass', 'restrictGrantCommands', 'p2pOpen']);
+  });
+
+  it('renders the grantRequestToOwnerDm quick-toggle in the security section with a real label', () => {
+    const data = configData(null);
+    data.booleans = [...data.booleans, { key: 'grantRequestToOwnerDm', on: false }];
+    const en = parse(buildConfigCard(data, 'en'));
+    const toggle = allActions(en).find((a: any) => a.value?.field === 'grantRequestToOwnerDm');
+    expect(toggle.value.action).toBe('config_toggle');
+    expect(toggle.type).toBe('default');
+    expect(toggle.text.content).toBe('⚪ Forward requests to owner DM');
+    const zh = parse(buildConfigCard(data, 'zh'));
+    expect(allActions(zh).find((a: any) => a.value?.field === 'grantRequestToOwnerDm').text.content).toBe('⚪ 申请卡转投私聊');
+
+    const securityRow = en.elements
+      .filter((e: any) => e.tag === 'action')
+      .find((e: any) => (e.actions ?? []).some((a: any) => a.value?.field === 'grantRequestToOwnerDm'));
+    expect((securityRow.actions ?? []).map((a: any) => a.value?.field))
+      .toEqual(['disableCliBypass', 'restrictGrantCommands', 'p2pOpen', 'grantRequestToOwnerDm']);
+  });
+
+  it('shows the p2pOpen toggle as off when the bot has not opted in', () => {
+    const data = configData(null);
+    data.booleans = data.booleans.map(b => (b.key === 'p2pOpen' ? { key: 'p2pOpen', on: false } : b));
+    const toggle = allActions(parse(buildConfigCard(data, 'en'))).find((a: any) => a.value?.field === 'p2pOpen');
+    expect(toggle.type).toBe('default');
+    expect(toggle.text.content).toBe('⚪ Open DMs');
+  });
+
+  it('describes the built-in grant-card and Oncall quota defaults', () => {
+    const card = parse(buildConfigCard(configData(null), 'en'));
+    const quotaEdit = allActions(card).find((a: any) => a.value?.action === 'config_quota_open');
+    const text = card.elements
+      .filter((element: any) => element.tag === 'div')
+      .map((element: any) => element.text?.content ?? '')
+      .join('\n');
+
+    expect(quotaEdit.text.content).toBe('Set message quota');
+    expect(text).toContain('Default: grant card 3 / Oncall unmetered');
+    expect(allActions(card).some((a: any) => a.value?.action === 'config_quota')).toBe(false);
+  });
+
+  it.each([3, 12, 1000])('shows the arbitrary current quota %i without a fixed-options select', current => {
+    const card = parse(buildConfigCard(configData(current), 'en'));
+    const text = card.elements
+      .filter((element: any) => element.tag === 'div')
+      .map((element: any) => element.text?.content ?? '')
+      .join('\n');
+
+    expect(text).toContain(`${current} messages per person on grant cards (Oncall unmetered)`);
+    expect(allActions(card).some((a: any) => a.value?.action === 'config_quota')).toBe(false);
+  });
+
+  it('explains a legacy quota above the supported range without placing it in a select', () => {
+    const card = parse(buildConfigCard(configData(5000), 'en'));
+    const text = card.elements
+      .filter((element: any) => element.tag === 'div')
+      .map((element: any) => element.text?.content ?? '')
+      .join('\n');
+
+    expect(text).toContain('The quota 5000 exceeds the maximum, so grant cards use 1000');
+    expect(allActions(card).some((a: any) => a.value?.action === 'config_quota')).toBe(false);
+  });
+
+  it('renders a free-input quota card for the 1–1000 range', () => {
+    const card = parse(buildConfigQuotaCard(configData(12), 'en'));
+    const form = card.elements.find((element: any) => element.tag === 'form');
+    const input = form.elements.find((element: any) => element.tag === 'input');
+    const save = form.elements.find((element: any) => element.value?.action === 'config_quota_save');
+
+    expect(input).toMatchObject({ name: 'messageQuota', default_value: '12' });
+    expect(input.placeholder.content).toContain('1–1000');
+    expect(save.action_type).toBe('form_submit');
+  });
+
+  it('leaves the legacy quota input blank while retaining the compatibility explanation', () => {
+    const card = parse(buildConfigQuotaCard(configData(5000), 'en'));
+    const form = card.elements.find((element: any) => element.tag === 'form');
+    const input = form.elements.find((element: any) => element.tag === 'input');
+    const text = card.elements
+      .filter((element: any) => element.tag === 'div')
+      .map((element: any) => element.text?.content ?? '')
+      .join('\n');
+
+    expect(input.default_value).toBe('');
+    expect(text).toContain('The quota 5000 exceeds the maximum, so grant cards use 1000');
+  });
+});
+
+describe('buildForkPanelCard', () => {
+  it('renders an actionable row for each child and normalizes multiline tasks', () => {
+    const card = parse(buildForkPanelCard([
+      { instruction: 'investigate\ncleanup', status: 'active', link: 'https://example.test/thread/1' },
+      { instruction: 'ship fix', status: 'closed', link: 'https://example.test/thread/2' },
+    ], 'en'));
+    const table = card.body.elements.find((element: any) => element.tag === 'table');
+
+    expect(table.row_height).toBe('auto');
+    expect(table.row_max_height).toBe('300px');
+    expect(table.rows).toEqual([
+      {
+        instruction: 'investigate cleanup',
+        status: '🟢 running',
+        link: '[open](https://example.test/thread/1)',
+      },
+      {
+        instruction: 'ship fix',
+        status: '⚪ closed',
+        link: '[open](https://example.test/thread/2)',
+      },
+    ]);
+  });
+
+  it('renders an explicit empty state for /forklist', () => {
+    const card = parse(buildForkPanelCard([], 'en'));
+
+    expect(card.body.elements).toEqual([
+      {
+        tag: 'markdown',
+        content: 'This session has no forked tasks yet. Use `/fork <task>` to create one.',
+      },
+    ]);
   });
 });
 
@@ -198,10 +1116,15 @@ describe('buildSessionCard', () => {
     expect(card.header.title.content).toContain(TITLE);
   });
 
-  it('should escape markdown special characters in title', () => {
-    const card = parse(buildSessionCard(SID, ROOT, URL, 'Fix *bold* and [link]'));
-    expect(card.header.title.content).toContain('\\*bold\\*');
-    expect(card.header.title.content).toContain('\\[link\\]');
+  it('renders a plain_text title literally (no markdown backslashes) and strips <at> tags', () => {
+    // plain_text header is not markdown: markdown specials pass through as-is,
+    // and mention markup is stripped so no raw <at id=...></at> can leak.
+    const card = parse(buildSessionCard(SID, ROOT, URL, 'Fix *bold* <at id=ou_x></at> [link]'));
+    expect(card.header.title.content).toContain('*bold*');
+    expect(card.header.title.content).toContain('[link]');
+    expect(card.header.title.content).not.toContain('\\');
+    expect(card.header.title.content).not.toContain('<at');
+    expect(card.header.title.content).not.toContain('ou_x');
   });
 
   it('should default to "Claude" display name when cliId is omitted', () => {
@@ -216,6 +1139,20 @@ describe('buildSessionCard', () => {
   // ── Group card (showManageButtons = false / undefined) ─────────────────
 
   describe('group card (showManageButtons=false)', () => {
+    it('keeps native CLI opening hidden by default', () => {
+      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'codex', false, false, 'en'));
+      const actions = findActions(card);
+      expect(actions.some((a: any) => a.value?.action === 'open_local_cli')).toBe(false);
+    });
+
+    it('keeps native CLI opening hidden on Linux even when explicitly enabled', () => {
+      enableLocalCliOpen();
+      platformSpy.mockReturnValue('linux');
+      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'codex', false, false, 'en'));
+      const actions = findActions(card);
+      expect(actions.some((a: any) => a.value?.action === 'open_local_cli')).toBe(false);
+    });
+
     it('should have terminal button with primary type and multi_url', () => {
       const card = parse(buildSessionCard(SID, ROOT, URL, TITLE));
       const actions = findActions(card);
@@ -249,16 +1186,81 @@ describe('buildSessionCard', () => {
       expect(linkBtn.value.session_id).toBe(SID);
     });
 
-    // 「💻 打开 <CLI>」本机直开按钮当前经 card-builder 的 HIDE_OPEN_LOCAL_CLI_BUTTON
-    // 硬隐藏（打磨好前不放出来——会破坏飞书对话连续性），在所有平台、所有 CLI 都不再渲染。
-    // 重新启用时把这条改回「按钮存在 + 标签『打开 Codex』、codex-app 去掉 App 后缀」，
-    // 并恢复 headless-host 隐藏用例（localTerminalCapable() 的单元覆盖仍在
-    // local-terminal-opener.test.ts）。
-    it('hides the local-CLI open button on every host while HIDE_OPEN_LOCAL_CLI_BUTTON is set', () => {
-      for (const cli of ['codex', 'codex-app', undefined] as const) {
+    it('keeps native attach and close but hides Web Terminal controls without a URL', () => {
+      enableLocalCliOpen();
+      const card = parse(buildSessionCard(SID, ROOT, '', TITLE, 'codex', false, false, 'en', true));
+      const actions = findActions(card);
+
+      expect(actions.some((a: any) => a.multi_url)).toBe(false);
+      expect(actions.some((a: any) => a.value?.action === 'get_write_link')).toBe(false);
+      expect(actions.some((a: any) => a.value?.action === 'open_local_cli')).toBe(true);
+      expect(actions.some((a: any) => a.value?.action === 'close')).toBe(true);
+    });
+
+    it('includes Open Codex beside Web Terminal for codex sessions only', () => {
+      enableLocalCliOpen();
+      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'codex', false, false, 'en', true));
+      const actions = findActions(card);
+      expect(actions[0].text.content).toBe('🖥️ Open Web Terminal');
+      expect(actions[1].text.content).toBe('Open Codex');
+      expect(actions[1].value).toMatchObject({
+        action: 'open_local_cli',
+        root_id: ROOT,
+        session_id: SID,
+        cli_id: 'codex',
+      });
+    });
+
+    it('uses a configured runtime name in the header and local-open button', () => {
+      enableLocalCliOpen();
+      const card = parse(buildSessionCard(
+        SID, ROOT, URL, TITLE, 'codex', false, false, 'en', true, 'Vendor Codex',
+      ));
+      expect(card.header.title.content).toContain('Vendor Codex');
+      expect(buttonTexts(findActions(card))).toContain('💻 Open Vendor Codex');
+    });
+
+    it('includes Open TRAE beside Web Terminal for traex sessions', () => {
+      enableLocalCliOpen();
+      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'traex', false, false, 'en', true));
+      const actions = findActions(card);
+      expect(buttonTexts(actions)).toContain('Open TRAE');
+      expect(actions.find((a: any) => a.text.content === 'Open TRAE')?.value.action).toBe('open_local_cli');
+    });
+
+    it('shows native CLI opening only when local CLI readiness is true', () => {
+      enableLocalCliOpen();
+      const notReady = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'codex', false, false, 'en', false));
+      const ready = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'codex', false, false, 'en', true));
+
+      expect(findActions(notReady).some((a: any) => a.value?.action === 'open_local_cli')).toBe(false);
+      expect(findActions(ready).some((a: any) => a.value?.action === 'open_local_cli')).toBe(true);
+    });
+
+    it('includes a local-CLI open button for every adapter with a portable resume command', () => {
+      enableLocalCliOpen();
+      for (const cli of LOCAL_CLI_IDS) {
+        const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, cli, false, false, undefined, true));
+        const actions = findActions(card);
+        expect(actions.find((a: any) => a.value?.action === 'open_local_cli')?.value.cli_id).toBe(cli);
+      }
+    });
+
+    it('can include local attach buttons for non-resume CLIs when mode-aware readiness is true', () => {
+      enableLocalCliOpen();
+      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'mimocode', false, false, 'en', true));
+      const actions = findActions(card);
+      const btn = actions.find((a: any) => a.value?.action === 'open_local_cli');
+      expect(btn?.value.cli_id).toBe('mimocode');
+      expect(btn?.text.content).toBe('💻 Open MiMoCode');
+    });
+
+    it('does not include local-CLI open buttons when precise local resume is unavailable', () => {
+      enableLocalCliOpen();
+      for (const cli of ['codex-app', 'mimocode', 'mira', 'mir', undefined] as const) {
         const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, cli));
         const actions = findActions(card);
-        expect(actions.some((a: any) => a.value?.action === 'open_local_terminal')).toBe(false);
+        expect(actions.some((a: any) => a.value?.action === 'open_local_cli')).toBe(false);
       }
     });
 
@@ -280,11 +1282,18 @@ describe('buildSessionCard', () => {
       expect(closeBtn.value.session_id).toBe(SID);
     });
 
-    // local-terminal 按钮已隐藏（见上），故为 3：terminal + get_write_link + close
     it('should have exactly 3 buttons (terminal, get_write_link, close)', () => {
       const card = parse(buildSessionCard(SID, ROOT, URL, TITLE));
       const actions = findActions(card);
       expect(actions).toHaveLength(3);
+    });
+
+    it('should have exactly 4 buttons for codex (terminal, Open Codex, get_write_link, close)', () => {
+      enableLocalCliOpen();
+      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'codex', false, false, undefined, true));
+      const actions = findActions(card);
+      expect(actions).toHaveLength(4);
+      expect(actions.map((a: any) => a.value?.action ?? 'url')).toEqual(['url', 'open_local_cli', 'get_write_link', 'close']);
     });
   });
 
@@ -298,13 +1307,21 @@ describe('buildSessionCard', () => {
     });
 
     it('should include restart button with CLI display name', () => {
-      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'gemini', true));
+      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'opencode', true));
       const actions = findActions(card);
       const restartBtn = actions.find((a: any) => a.value?.action === 'restart');
       expect(restartBtn).toBeDefined();
-      expect(restartBtn.text.content).toContain('Gemini');
+      expect(restartBtn.text.content).toContain('OpenCode');
       expect(restartBtn.value.root_id).toBe(ROOT);
       expect(restartBtn.value.session_id).toBe(SID);
+    });
+
+    it('should omit restart for Riff management cards', () => {
+      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'riff', true));
+      const actions = findActions(card);
+
+      expect(actions.find((a: any) => a.value?.action === 'restart')).toBeUndefined();
+      expect(actions.map((a: any) => a.value?.action ?? 'url')).toEqual(['url', 'close']);
     });
 
     it('should NOT include "get write link" button', () => {
@@ -321,11 +1338,18 @@ describe('buildSessionCard', () => {
       expect(closeBtn).toBeDefined();
     });
 
-    // local-terminal 按钮已隐藏（见上），故为 3：terminal + restart + close
     it('should have exactly 3 buttons (terminal, restart, close)', () => {
       const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, undefined, true));
       const actions = findActions(card);
       expect(actions).toHaveLength(3);
+    });
+
+    it('does not include Open Codex in codex DM management cards', () => {
+      enableLocalCliOpen();
+      const card = parse(buildSessionCard(SID, ROOT, URL, TITLE, 'codex', true, false, 'en'));
+      const actions = findActions(card);
+      expect(actions.map((a: any) => a.value?.action ?? 'url')).toEqual(['url', 'restart', 'close']);
+      expect(actions.some((a: any) => a.value?.action === 'open_local_cli')).toBe(false);
     });
   });
 
@@ -404,6 +1428,18 @@ describe('buildStreamingCard', () => {
   it('should have wide_screen_mode config', () => {
     const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, CONTENT, 'working'));
     expect(card.config.wide_screen_mode).toBe(true);
+    expect(card.config.update_multi).toBe(true);
+  });
+
+  it('marks every callback action with the patchable streaming-card version', () => {
+    const card = parse(buildStreamingCard(
+      SID, ROOT, URL, TITLE, CONTENT, 'working', 'claude-code', 'screenshot',
+    ));
+    const callbackActions = allActions(card).filter((action: any) => action.value?.action);
+    expect(callbackActions.length).toBeGreaterThan(0);
+    for (const action of callbackActions) {
+      expect(action.value.stream_card_version).toBe('1');
+    }
   });
 
   // ── Header / status / template color ───────────────────────────────────
@@ -421,16 +1457,278 @@ describe('buildStreamingCard', () => {
       expect(card.header.title.content).toContain('工作中');
     });
 
+    it('shows a red, neutral no-progress label for stalled turns', () => {
+      const zh = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'stalled'));
+      expect(zh.header.template).toBe('red');
+      expect(zh.header.title.content).toContain('长时间无进展');
+
+      const en = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'stalled', undefined, 'hidden',
+        undefined, undefined, false, false, 'en',
+      ));
+      expect(en.header.template).toBe('red');
+      expect(en.header.title.content).toContain('No recent progress');
+    });
+
     it('should show green template and "等待输入" for idle status', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
       expect(card.header.template).toBe('green');
       expect(card.header.title.content).toContain('等待输入');
     });
 
-    it('should include escaped title in header', () => {
-      const card = parse(buildStreamingCard(SID, ROOT, URL, 'Fix *bug*', '', 'idle'));
-      expect(card.header.title.content).toContain('Fix \\*bug\\*');
+    it('idle + silentIdle flag renders the silent turn terminal receipt', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', undefined, 'hidden',
+        undefined, undefined, false, false, undefined, undefined, undefined, false,
+        undefined, undefined, undefined, true,
+      ));
+      expect(card.header.template).toBe('green');
+      expect(card.header.title.content).toContain('✓ 本轮已结束（AI 判断无需回复） · 等待输入');
+    });
+
+    it('silentIdle flag is inert for non-idle statuses (working keeps its label)', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'working', undefined, 'hidden',
+        undefined, undefined, false, false, undefined, undefined, undefined, false,
+        undefined, undefined, undefined, true,
+      ));
+      expect(card.header.title.content).toContain('工作中');
+    });
+
+    // transcript 模式：最终回复卡已投递 → idle 卡头展示本轮终态。颜色沿用 idle 的绿色。
+    it("idle + 'completed' label renders the completed turn terminal receipt", () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', undefined, 'hidden',
+        undefined, undefined, false, false, undefined, undefined, undefined, false,
+        undefined, undefined, undefined, 'completed',
+      ));
+      expect(card.header.template).toBe('green');
+      expect(card.header.title.content).toContain('✓ 本轮已结束 · 等待输入');
+      expect(card.header.title.content).not.toContain('AI 判断无需回复');
+    });
+
+    it("idle + 'completed' label renders the completed turn terminal receipt in English", () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', undefined, 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, false,
+        undefined, undefined, undefined, 'completed',
+      ));
+      expect(card.header.title.content).toContain('✓ Turn ended · Awaiting input');
+    });
+
+    it("idle + 'silent' string label equals the legacy boolean flag", () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', undefined, 'hidden',
+        undefined, undefined, false, false, undefined, undefined, undefined, false,
+        undefined, undefined, undefined, 'silent',
+      ));
+      expect(card.header.title.content).toContain('✓ 本轮已结束（AI 判断无需回复） · 等待输入');
+    });
+
+    it("'completed' label is inert for non-idle statuses (working keeps its label)", () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'working', undefined, 'hidden',
+        undefined, undefined, false, false, undefined, undefined, undefined, false,
+        undefined, undefined, undefined, 'completed',
+      ));
+      expect(card.header.title.content).toContain('工作中');
+      expect(card.header.title.content).not.toContain('已完成');
+    });
+
+    // 主回合已结束、后台子任务仍在跑：working（钉住）与 idle 下卡头一致，且不给「停止」。
+    describe('background-wait label', () => {
+      const build = (status: 'working' | 'idle' | 'limited', label: unknown, locale?: 'en') => parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', status, 'claude-code', 'hidden',
+        undefined, undefined, false, false, locale, undefined, undefined, false,
+        undefined, undefined, undefined, label as any,
+      ));
+
+      it('replaces 工作中 / 等待输入 with the running count, in one colour', () => {
+        for (const status of ['working', 'idle'] as const) {
+          const card = build(status, { backgroundTasks: 2 });
+          expect(card.header.title.content).toContain('⏳ 主回合已结束 · 后台子任务运行中（2）');
+          expect(card.header.title.content).not.toContain('工作中');
+          expect(card.header.title.content).not.toContain('等待输入');
+          expect(card.header.template).toBe('wathet');
+        }
+        expect(build('idle', { backgroundTasks: 1 }, 'en').header.title.content)
+          .toContain('⏳ Main turn ended · background tasks running (1)');
+      });
+
+      it('offers no stop button: the turn it would interrupt is over', () => {
+        const actions = findActions(build('working', { backgroundTasks: 1 }));
+        expect(actions.some((a: any) => a.value?.action === 'stop_turn')).toBe(false);
+        expect(actions.some((a: any) => a.value?.action === 'close')).toBe(true);
+        expect(findActions(build('working', undefined)).some((a: any) => a.value?.action === 'stop_turn')).toBe(true);
+      });
+
+      it('is inert for other statuses and for a zero count', () => {
+        const limited = build('limited', { backgroundTasks: 3 });
+        expect(limited.header.title.content).not.toContain('后台子任务');
+        expect(limited.header.template).toBe('red');
+        const zero = build('working', { backgroundTasks: 0 });
+        expect(zero.header.title.content).toContain('工作中');
+        expect(zero.header.template).toBe('blue');
+      });
+
+      it('sanitizes untrusted Remote Runner todo text so no tag-like markup reaches the card', () => {
+        const card = build('working', {
+          todos: {
+            total: 3, done: 0, remaining: 3, hasInProgress: true,
+            items: [
+              { status: 'in_progress', text: '<script>alert(1)</script> <script' },
+              { status: 'pending', text: '<at user_id="ou_x">Mention</at> <img src=x onerror=alert(2)' },
+              { status: 'pending', text: 'plain todo with <b>bold-ish' },
+            ],
+          },
+        });
+        const todoLine = card.elements.find(
+          (element: any) => element.tag === 'markdown' && String(element.content).includes('alert(1)'),
+        );
+        expect(todoLine).toBeTruthy();
+        const content = String((todoLine as any).content);
+        // Every angle bracket from provider text is removed (complete
+        // sanitization, CodeQL js/incomplete-multi-character-sanitization),
+        // including malformed/unterminated tags the old regex strip missed.
+        expect(content).not.toContain('<script');
+        expect(content).not.toContain('</script>');
+        expect(content).not.toContain('<img');
+        expect(content).not.toContain('<at');
+        expect(content).not.toContain('<b>');
+        // The at-tag opening is converted to a literal '@'; inner text survives.
+        expect(content).toContain('@');
+        expect(content).toContain('Mention');
+        expect(content).toContain('alert(1)');
+        expect(content).toContain('plain todo with');
+      });
+    });
+
+    // 冻结卡回读：新字段 idleLabel 优先；旧盘只有 silentIdle:true 仍按 silent 渲染。
+    it('frozenIdleLabel: idleLabel wins, legacy silentIdle maps to silent, neither → undefined', () => {
+      expect(frozenIdleLabel({ idleLabel: 'completed' })).toBe('completed');
+      expect(frozenIdleLabel({ idleLabel: 'completed', silentIdle: true })).toBe('completed');
+      expect(frozenIdleLabel({ silentIdle: true })).toBe('silent');
+      expect(frozenIdleLabel({ silentIdle: false })).toBeUndefined();
+      expect(frozenIdleLabel({})).toBeUndefined();
+
+      const completed = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', undefined, 'hidden',
+        undefined, undefined, false, false, undefined, undefined, undefined, false,
+        undefined, undefined, undefined, frozenIdleLabel({ idleLabel: 'completed' }),
+      ));
+      expect(completed.header.title.content).toContain('✓ 本轮已结束 · 等待输入');
+
+      const legacySilent = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', undefined, 'hidden',
+        undefined, undefined, false, false, undefined, undefined, undefined, false,
+        undefined, undefined, undefined, frozenIdleLabel({ silentIdle: true }),
+      ));
+      expect(legacySilent.header.title.content).toContain('✓ 本轮已结束（AI 判断无需回复） · 等待输入');
+    });
+
+    it('renders usage + runtime as one single-line markdown run (tail-joined, no column_set)', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', 'traex', 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, false,
+        {
+          context: { usedTokens: 80_700, windowTokens: 258_400, percentUsed: 31 },
+          tokens: { in: 1_400_000, out: 7_800 },
+          model: 'GPT-5.6-Sol',
+          reasoningEffort: 'xhigh',
+        },
+      ));
+      // Single markdown element: metrics · runtime, one continuous text run.
+      const line = card.elements.find(
+        (element: any) => element.tag === 'markdown' && element.content.includes('GPT-5.6-Sol'),
+      );
+      expect(line).toBeTruthy();
+      expect(line.text_size).toBe('notation_small_v2');
+      expect(line.content).toContain('Context 80.7K/258.4K (31%) · Total ↑1.4M ↓7.8K · **GPT-5.6-Sol**');
+      expect(line.content).toContain('xhigh');
+      // metrics and runtime joined by ' · ' in reading order
+      expect(line.content.indexOf('Total')).toBeLessThan(line.content.indexOf('GPT-5.6-Sol'));      // Not a two-column layout anymore.
+      expect(card.elements.some((element: any) => element.tag === 'column_set'
+        && JSON.stringify(element).includes('GPT-5.6-Sol'))).toBe(false);
+    });
+
+    it.each([
+      { model: 'claude-opus-5-5-high' },
+      { model: 'gpt-5.6-sol', reasoningEffort: 'high' },
+    ])('shows runtime identity without native metrics: $model', runtime => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', 'cursor', 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, false,
+        { context: null, tokens: null, ...runtime },
+      ));
+      const line = card.elements.find((e: any) => e.tag === 'markdown' && e.content.includes(runtime.model));
+      expect(line?.content).toContain(`**${runtime.model}**`);
+      if (runtime.reasoningEffort) expect(line.content).toContain('high');
+      expect(line.content).not.toMatch(/Context|Total|↑|↓|null|undefined/);
+    });
+
+    it('renders metrics alone (no trailing runtime) when there is no model', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', 'traex', 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, false,
+        { context: { usedTokens: 80_700, windowTokens: 258_400, percentUsed: 31 }, tokens: { in: 1_400_000, out: 7_800 } },
+      ));
+      const line = card.elements.find(
+        (element: any) => element.tag === 'markdown' && element.content.includes('Context'),
+      );
+      expect(line.content).toContain('Context 80.7K/258.4K (31%) · Total ↑1.4M ↓7.8K');
+      expect(line.content).not.toContain('·  ·');
+    });
+
+    it('keeps a plain full-width usage markdown when there is no model', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', 'traex', 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, false,
+        {
+          context: { usedTokens: 80_700, windowTokens: 258_400, percentUsed: 31 },
+          tokens: { in: 1_400_000, out: 7_800 },
+        },
+      ));
+      const usage = card.elements.find(
+        (element: any) => element.tag === 'markdown' && element.content.includes('Context'),
+      );
+      expect(usage.content).toContain('Context 80.7K/258.4K (31%) · Total ↑1.4M ↓7.8K');
+      expect(usage.text_size).toBe('notation_small_v2');
+    });
+
+    it('renders a plain_text title without markdown backslashes and strips <at> mention leaks', () => {
+      // plain_text header: NOT markdown, so no backslash-escaping (that leaked as
+      // visible '\\<at' before). A title seeded from a message with an @mention
+      // must not surface the raw <at id=...></at> tag.
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, 'Fix bug <at id=ou_abc123></at> now', '', 'idle',
+      ));
+      expect(card.header.title.content).toContain('Fix bug');
+      expect(card.header.title.content).toContain('now');
+      expect(card.header.title.content).not.toContain('<at');
+      expect(card.header.title.content).not.toContain('</at>');
+      expect(card.header.title.content).not.toContain('ou_abc123');
+      expect(card.header.title.content).not.toContain('\\');
       expect(card.header.title.content).toContain('等待输入');
+    });
+
+    // ── Read-only service-tier badge (19th positional arg) ─────────────────
+    it('omits the tier badge by default', () => {
+      const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'working', 'codex'));
+      expect(card.header.title.content).not.toContain('⚡');
+    });
+
+    it('renders the actual tier id after the CLI name (not a hardcoded "Fast")', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'working', 'codex',
+        'hidden', undefined, undefined, false, false, undefined, undefined, undefined, false,
+        undefined, // 17th arg: usage snapshot
+        undefined, // 18th arg: runtimeDisplayName
+        '⚡ priority', // 19th arg: serviceTierBadge
+      ));
+      expect(card.header.title.content).toContain('⚡ priority');
+      // Badge sits between the CLI name and the ` · title` separator.
+      expect(card.header.title.content).toMatch(/Codex ⚡ priority · /);
+      expect(card.header.title.content).not.toContain('Fast');
     });
 
     it('should show red usage-limit status with retry time', () => {
@@ -515,17 +1813,78 @@ describe('buildStreamingCard', () => {
       expect(hrElements).toHaveLength(0);
     });
 
-    it('should show toggle button text as "显示输出"', () => {
+    it('should show a "显示输出" button inside the more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, CONTENT, 'working', undefined, 'hidden'));
-      const actions = findActions(card);
-      const toggleBtn = actions.find((a: any) => a.value?.action === 'toggle_display');
-      expect(toggleBtn.text.content).toContain('显示输出');
+      const btn = findPanelButton(card, 'toggle_display');
+      expect(btn).toBeDefined();
+      expect(btn.text.content).toContain('显示输出');
     });
 
     it('should default to hidden when displayMode is undefined', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, CONTENT, 'working'));
       const mdElements = card.elements.filter((e: any) => e.tag === 'markdown');
       expect(mdElements).toHaveLength(0);
+    });
+  });
+
+  // ── Native usage line (Context / Token) ────────────────────────────────
+
+  describe('usage snapshot on the streaming card body', () => {
+    const USAGE = {
+      context: { usedTokens: 159_816, windowTokens: 258_400, percentUsed: 62 },
+      tokens: { in: 3_739_570, out: 23_299 },
+    };
+
+    it('renders a grey Context / Token line when a usage snapshot is supplied', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, CONTENT, 'working', 'codex', 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, false, USAGE,
+      ));
+      const md = card.elements.filter((e: any) => e.tag === 'markdown');
+      const usageEl = md.find((e: any) => typeof e.content === 'string' && e.content.includes('Context'));
+      expect(usageEl).toBeTruthy();
+      expect(usageEl.content).toContain('159.8K/258.4K (62%)');
+      expect(usageEl.content).toContain('↑3.7M');
+      expect(usageEl.content).toContain('↓23.3K');
+      expect(usageEl.content).toContain("color='grey'");
+    });
+
+    it('omits the usage line entirely when no snapshot is supplied', () => {
+      const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, CONTENT, 'working', 'codex', 'hidden'));
+      const hasUsage = card.elements.some(
+        (e: any) => e.tag === 'markdown' && typeof e.content === 'string'
+          && (e.content.includes('Context') || e.content.includes('Tokens')),
+      );
+      expect(hasUsage).toBe(false);
+    });
+
+    it('renders only the present metric (context missing → cumulative token only)', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, CONTENT, 'working', 'codex', 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, false,
+        { context: null, tokens: { in: 1_200, out: 3_400 } },
+      ));
+      const md = card.elements.filter((e: any) => e.tag === 'markdown');
+      // Streaming variant labels cumulative token "Total" (en); no 本轮 line
+      // here because turnTokens was not supplied.
+      const usageEl = md.find((e: any) => typeof e.content === 'string' && e.content.includes('Total'));
+      expect(usageEl).toBeTruthy();
+      expect(usageEl.content).not.toContain('Context');
+      expect(usageEl.content).not.toContain('This turn');
+      expect(usageEl.content).toContain('↑1.2K');
+    });
+
+    it('renders nothing for a fully-empty snapshot (unsupported CLI)', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, CONTENT, 'working', 'opencode', 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, false,
+        { context: null, tokens: null },
+      ));
+      const hasUsage = card.elements.some(
+        (e: any) => e.tag === 'markdown' && typeof e.content === 'string'
+          && (e.content.includes('Context') || e.content.includes('Tokens')),
+      );
+      expect(hasUsage).toBe(false);
     });
   });
 
@@ -539,49 +1898,103 @@ describe('buildStreamingCard', () => {
       expect(mdElements[0].content).toBe('_(等待第一张截图…)_');
     });
 
+    // Positional helper: buildStreamingCard's 23rd argument is screenshotUnavailable.
+    const withUnavailable = (imageKey: string | undefined, unavailable: boolean, locale: 'zh' | 'en' = 'zh') =>
+      parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, CONTENT, 'working', 'claude-code', 'screenshot',
+        'nonce_x', imageKey, false, false, locale, undefined, undefined, false,
+        undefined, undefined, undefined, undefined, undefined, [], unavailable,
+      ));
+
+    it('renders an explicit unavailable state instead of waiting when no frame can arrive', () => {
+      const card = withUnavailable(undefined, true);
+      const md = card.elements.filter((e: any) => e.tag === 'markdown');
+      expect(md[0].content).toBe('_(当前没有可用截图，请在会话恢复后刷新。)_');
+      expect(card.elements.some((e: any) => e.tag === 'img')).toBe(false);
+      expect(withUnavailable(undefined, true, 'en').elements.find((e: any) => e.tag === 'markdown').content)
+        .toBe('_(No screenshot is available. Refresh after the session resumes.)_');
+    });
+
+    it('keeps the waiting placeholder when a fresh frame is expected (default)', () => {
+      const card = withUnavailable(undefined, false);
+      expect(card.elements.find((e: any) => e.tag === 'markdown').content).toBe('_(等待第一张截图…)_');
+    });
+
+    it('a cached image always wins over the unavailable flag', () => {
+      const card = withUnavailable('img_cached', true);
+      expect(card.elements[0]).toMatchObject({ tag: 'img', img_key: 'img_cached' });
+      expect(card.elements.some((e: any) => e.tag === 'markdown'
+        && String(e.content).includes('当前没有可用截图'))).toBe(false);
+    });
+
+    it('hidden mode ignores the unavailable flag', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, CONTENT, 'working', 'claude-code', 'hidden',
+        'nonce_x', undefined, false, false, 'zh', undefined, undefined, false,
+        undefined, undefined, undefined, undefined, undefined, [], true,
+      ));
+      expect(card.elements.some((e: any) => e.tag === 'markdown'
+        && String(e.content).includes('当前没有可用截图'))).toBe(false);
+    });
+
     it('should include hr separator after screenshot output', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, CONTENT, 'working', undefined, 'screenshot'));
       expect(card.elements[0].tag).toBe('markdown');
       expect(card.elements[1].tag).toBe('hr');
     });
 
-    it('should show toggle button text as "隐藏输出"', () => {
+    it('should show a "隐藏输出" button inside the more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, CONTENT, 'working', undefined, 'screenshot'));
-      const actions = findActions(card);
-      const toggleBtn = actions.find((a: any) => a.value?.action === 'toggle_display');
-      expect(toggleBtn.text.content).toContain('隐藏输出');
+      const btn = findPanelButton(card, 'toggle_display');
+      expect(btn).toBeDefined();
+      expect(btn.text.content).toContain('隐藏输出');
     });
 
-    it('should include export text and refresh buttons', () => {
+    it('should include export text and refresh buttons inside the more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'working', undefined, 'screenshot'));
-      const actions = findActions(card);
-      expect(actions.find((a: any) => a.value?.action === 'export_text')).toBeDefined();
-      expect(actions.find((a: any) => a.value?.action === 'refresh_screenshot')).toBeDefined();
+      expect(findPanelButton(card, 'export_text')).toBeDefined();
+      expect(findPanelButton(card, 'refresh_screenshot')).toBeDefined();
     });
   });
 
   // ── Nonce embedding ────────────────────────────────────────────────────
 
   describe('cardNonce embedding', () => {
-    it('should embed card_nonce in toggle button value when provided', () => {
+    it('should embed card_nonce on the more-panel display toggle when provided', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'working', undefined, 'hidden', 'nonce_123'));
-      const actions = findActions(card);
-      const toggleBtn = actions.find((a: any) => a.value?.action === 'toggle_display');
-      expect(toggleBtn.value.card_nonce).toBe('nonce_123');
+      expect(findPanelButton(card, 'toggle_display').value.card_nonce).toBe('nonce_123');
     });
 
     it('should NOT include card_nonce when not provided', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'working', undefined, 'hidden'));
-      const actions = findActions(card);
-      const toggleBtn = actions.find((a: any) => a.value?.action === 'toggle_display');
-      expect(toggleBtn.value).not.toHaveProperty('card_nonce');
+      expect(findPanelButton(card, 'toggle_display').value).not.toHaveProperty('card_nonce');
     });
 
     it('should NOT include card_nonce when undefined is passed explicitly', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'working', undefined, 'hidden', undefined));
-      const actions = findActions(card);
-      const toggleBtn = actions.find((a: any) => a.value?.action === 'toggle_display');
-      expect(toggleBtn.value).not.toHaveProperty('card_nonce');
+      expect(findPanelButton(card, 'toggle_display').value).not.toHaveProperty('card_nonce');
+    });
+  });
+
+  // #2062: the idempotent display target exists only for the primary
+  // multi-replica control lane; single-replica cards keep the plain payload.
+  // The panel toggle button carries target_display_mode directly.
+  describe('display toggle target mode', () => {
+    afterEach(() => { vi.unstubAllEnvs(); });
+    const toggleButton = (mode: 'hidden' | 'screenshot') =>
+      findPanelButton(parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'working', undefined, mode)), 'toggle_display');
+
+    it('carries the visible target in primary coordination mode', () => {
+      vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+      expect(toggleButton('hidden').value.target_display_mode).toBe('screenshot');
+      expect(toggleButton('screenshot').value.target_display_mode).toBe('hidden');
+    });
+
+    it('omits it outside primary mode', () => {
+      vi.stubEnv('BOTMUX_COORDINATION_MODE', 'disabled');
+      expect(toggleButton('hidden').value).not.toHaveProperty('target_display_mode');
+      vi.stubEnv('BOTMUX_COORDINATION_MODE', '');
+      expect(toggleButton('screenshot').value).not.toHaveProperty('target_display_mode');
     });
   });
 
@@ -600,13 +2013,29 @@ describe('buildStreamingCard', () => {
       expect(termBtn.type).toBe('primary');
     });
 
-    it('should include get_write_link button', () => {
+    it('should include get_write_link button inside the more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      const actions = findActions(card);
-      const linkBtn = actions.find((a: any) => a.value?.action === 'get_write_link');
-      expect(linkBtn).toBeDefined();
-      expect(linkBtn.value.root_id).toBe(ROOT);
-      expect(linkBtn.value.session_id).toBe(SID);
+      const btn = findPanelButton(card, 'get_write_link');
+      expect(btn).toBeDefined();
+      expect(btn.value.root_id).toBe(ROOT);
+      expect(btn.value.session_id).toBe(SID);
+    });
+
+    it('hides Web Terminal controls when the backend has no terminal URL', () => {
+      enableLocalCliOpen();
+      const card = parse(buildStreamingCard(
+        SID, ROOT, '', TITLE, '', 'idle', 'codex', 'hidden',
+        undefined, undefined, false, false, 'en', undefined, undefined, true,
+      ));
+
+      // No URL button on the primary row; the link/display/local controls all
+      // live (or are absent) inside the more-actions panel.
+      expect(allButtons(card).some((a: any) => a.multi_url)).toBe(false);
+      expect(findPanelButton(card, 'get_write_link')).toBeUndefined();
+      // Native local opening (for example `zmx attach`) stays available.
+      expect(findPanelButton(card, 'open_local_cli')).toBeDefined();
+      expect(findPanelButton(card, 'toggle_display')).toBeDefined();
+      expect(allButtons(card).some((a: any) => a.value?.action === 'close')).toBe(true);
     });
 
     it('should include close button with danger type', () => {
@@ -617,11 +2046,124 @@ describe('buildStreamingCard', () => {
       expect(closeBtn.type).toBe('danger');
     });
 
-    // local-terminal 按钮已隐藏（见上），故为 4：toggle + terminal + get_write_link + close
-    it('should have exactly 4 buttons (toggle, terminal, get_write_link, close)', () => {
+    it('hides selected streaming-card controls without affecting the others', () => {
+      const card = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'working', 'claude-code', 'hidden',
+        undefined, undefined, false, false, 'zh', undefined, undefined, false,
+        undefined, undefined, undefined, false, undefined,
+        ['terminal', 'writeLink', 'close'],
+      ));
+
+      expect(allButtons(card).some((a: any) => a.multi_url)).toBe(false);
+      expect(findPanelButton(card, 'get_write_link')).toBeUndefined();
+      expect(allButtons(card).some((a: any) => a.value?.action === 'close')).toBe(false);
+      expect(findPanelButton(card, 'toggle_display')).toBeDefined();
+      expect(allButtons(card).some((a: any) => a.value?.action === 'compact_session')).toBe(true);
+      expect(allButtons(card).some((a: any) => a.value?.action === 'stop_turn')).toBe(true);
+    });
+
+    it('treats output as one control group and leaves only restart when configurable controls are hidden', () => {
+      const screenshot = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'working', 'claude-code', 'screenshot',
+        undefined, undefined, false, false, 'zh', undefined, undefined, false,
+        undefined, undefined, undefined, false, undefined,
+        ['output'],
+      ));
+      expect(findPanelButton(screenshot, 'toggle_display')).toBeUndefined();
+      expect(findPanelButton(screenshot, 'export_text')).toBeUndefined();
+      expect(findPanelButton(screenshot, 'refresh_screenshot')).toBeUndefined();
+      // The keys toggle is independent of the output group and stays available.
+      expect(allActions(screenshot).some((a: any) => a.value?.action === 'toggle_keys_panel')).toBe(true);
+
+      const allHidden = parse(buildStreamingCard(
+        SID, ROOT, URL, TITLE, '', 'idle', 'claude-code', 'hidden',
+        undefined, undefined, false, false, 'zh', undefined, undefined, false,
+        undefined, undefined, undefined, false, undefined,
+        ['output', 'terminal', 'writeLink', 'compact', 'stop', 'close'],
+      ));
+      // Per spec, restart is not controlled by hiddenStreamingCardButtons.
+      expect(allActions(allHidden).map((a: any) => a.value?.action ?? 'url')).toEqual(['restart']);
+      expect(morePanel(allHidden)).toBeUndefined();
+    });
+
+    it('splits idle controls into a primary row and a more-actions panel', () => {
       const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
-      const actions = findActions(card);
-      expect(actions).toHaveLength(4);
+      // Primary row: terminal URL, compact, restart, close (idle has no turn to stop).
+      // allActions only walks action containers, so panel buttons are excluded.
+      expect(allActions(card).map((a: any) => a.value?.action ?? 'url'))
+        .toEqual(['url', 'compact_session', 'restart', 'close']);
+      // Low-frequency controls move into the titled collapsible panel.
+      expect(panelButtons(card).map((b: any) => b.value.action))
+        .toEqual(['toggle_display', 'get_write_link']);
+      expect(morePanel(card).header.title.content).toContain('更多操作');
+      expect(morePanel(card).expanded).toBe(false);
+    });
+
+    it('should include Open TRAE as a more-actions panel button for traex cards', () => {
+      enableLocalCliOpen();
+      const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle', 'traex', 'hidden', undefined, undefined, false, false, 'en', undefined, undefined, true));
+      const trae = findPanelButton(card, 'open_local_cli');
+      expect(trae).toBeDefined();
+      expect(trae.text.content).toBe('Open TRAE');
+      expect(trae.value.cli_id).toBe('traex');
+    });
+
+    it('shows streaming native CLI opening only when local CLI readiness is true', () => {
+      enableLocalCliOpen();
+      const notReady = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle', 'codex', 'hidden', undefined, undefined, false, false, 'en', undefined, undefined, false));
+      const ready = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle', 'codex', 'hidden', undefined, undefined, false, false, 'en', undefined, undefined, true));
+
+      expect(findPanelButton(notReady, 'open_local_cli')).toBeUndefined();
+      expect(findPanelButton(ready, 'open_local_cli')).toBeDefined();
+    });
+  });
+
+  // ── Writable terminal link (writableTerminalLinkInCard opt-in) ──────────
+
+  describe('writable terminal link', () => {
+    const WURL = 'https://example.com/writable?token=secret';
+
+    const buildWithWritable = (locale: 'zh' | 'en' = 'zh') => parse(buildStreamingCard(
+      SID, ROOT, URL, TITLE, '', 'idle', undefined, 'hidden',
+      undefined, undefined, false, false, locale, undefined, WURL,
+    ));
+
+    const allActionButtons = (card: any): any[] =>
+      card.elements.filter((e: any) => e.tag === 'action').flatMap((row: any) => row.actions);
+
+    it('renders the writable URL as a primary URL button instead of a raw markdown link', () => {
+      const card = buildWithWritable();
+      // No markdown element carries the token URL (the previous shape rendered
+      // the long URL as a raw markdown link blob).
+      const mdLinks = card.elements.filter((e: any) => e.tag === 'markdown');
+      expect(mdLinks.every((m: any) => !m.content.includes('?token='))).toBe(true);
+
+      const writableBtn = allActionButtons(card).find((a: any) => a.multi_url?.url.includes('?token='));
+      expect(writableBtn).toBeDefined();
+      expect(writableBtn.type).toBe('primary');
+      expect(writableBtn.text.content).toContain('可操作');
+      expectDirectUrl(writableBtn.multi_url.url, WURL);
+      expectDirectUrl(writableBtn.multi_url.pc_url, WURL);
+      expect(writableBtn.multi_url.android_url).toBe(WURL);
+      expect(writableBtn.multi_url.ios_url).toBe(WURL);
+    });
+
+    it('keeps the group-visible warning as a note under the button (zh + en)', () => {
+      const zh = buildWithWritable('zh');
+      const zhNote = zh.elements.find((e: any) => e.tag === 'note');
+      expect(zhNote).toBeDefined();
+      expect(JSON.stringify(zhNote)).toContain('群内可见');
+
+      const en = buildWithWritable('en');
+      const enNote = en.elements.find((e: any) => e.tag === 'note');
+      expect(enNote).toBeDefined();
+      expect(JSON.stringify(enNote)).toContain('visible to everyone');
+    });
+
+    it('omits the writable button and warning when no writable URL is set', () => {
+      const card = parse(buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle'));
+      expect(allActionButtons(card).some((a: any) => a.multi_url?.url.includes('?token='))).toBe(false);
+      expect(card.elements.some((e: any) => e.tag === 'note')).toBe(false);
     });
   });
 
@@ -631,6 +2173,25 @@ describe('buildStreamingCard', () => {
     // The cliName is used internally; verify it doesn't throw and produces valid output
     const json = buildStreamingCard(SID, ROOT, URL, TITLE, '', 'idle');
     expect(() => JSON.parse(json)).not.toThrow();
+  });
+
+  it('uses a configured runtime name and escapes it in markdown notices', () => {
+    enableLocalCliOpen();
+    const card = parse(buildStreamingCard(
+      SID, ROOT, URL, TITLE, '', 'limited', 'codex', 'hidden', undefined, undefined,
+      false, false, 'en', {
+        limited: true,
+        kind: 'usage',
+        retryAtMs: Date.now() + 60_000,
+        retryLabel: 'later',
+        retryReady: false,
+      }, undefined, true, undefined, 'Vendor [Codex] <at id=ou_fake></at>',
+    ));
+    expect(card.header.title.content).toContain('Vendor [Codex] <at id=ou_fake></at>');
+    expect(panelButtons(card).map((b: any) => b.text.content)).toContain('💻 Open Vendor [Codex] <at id=ou_fake></at>');
+    const markdown = card.elements.filter((e: any) => e.tag === 'markdown').map((e: any) => e.content).join('\n');
+    expect(markdown).toContain('Vendor \\[Codex\\] \\<at id=ou\\_fake\\>\\</at\\>');
+    expect(markdown).not.toContain('<at id=ou_fake>');
   });
 });
 
@@ -942,6 +2503,108 @@ describe('buildRepoSelectCard', () => {
       expect(selectStatic.options).toHaveLength(0);
     });
   });
+
+  // ── Byte budget ────────────────────────────────────────────────────────
+
+  describe('byte budget', () => {
+    // A broad scan root (observed live: 1174 projects) serialized past Feishu's
+    // ~109 KB card limit, the send threw 230025, and the session was left
+    // waiting on a card that was never published.
+    function manyProjects(n: number): ProjectInfo[] {
+      const out: ProjectInfo[] = [];
+      for (let i = 0; i < n; i++) {
+        // Repos first, then worktrees — the scanner's own compareProjects order.
+        const isRepo = i < 40;
+        out.push({
+          name: `project-with-a-fairly-long-name-${i}`,
+          path: `/root/iserver/some/deep/path/project-with-a-fairly-long-name-${i}`,
+          type: isRepo ? 'repo' : 'worktree',
+          branch: isRepo ? 'main' : `botmux-wt-feature-branch-${i}`,
+        });
+      }
+      return out;
+    }
+
+    function switchOptions(card: any): any[] {
+      const actionEl = card.elements.find((e: any) => e.tag === 'action');
+      return actionEl.actions.find((a: any) => a.tag === 'select_static').options;
+    }
+
+    function noteContents(card: any): string[] {
+      return card.elements.filter((e: any) => e.tag === 'note').map((e: any) => e.elements[0].content);
+    }
+
+    it('omits recent choices when they would push even the minimum picker over budget', () => {
+      const large = manyProjects(4);
+      for (const project of large.slice(1)) project.path += '仓'.repeat(9_000);
+      const json = buildRepoSelectCard(large, '/repo', 'om_root', 'zh', false, undefined, large.slice(1));
+      expect(Buffer.byteLength(json)).toBeLessThanOrEqual(REPO_SELECT_CARD_MAX_BYTES);
+      expect(json).toContain(large[0].path);
+      expect(json).not.toContain('最近使用');
+    });
+
+    it('keeps an oversized scan under the byte budget', () => {
+      const json = buildRepoSelectCard(manyProjects(3000), '/root/iserver', 'om_root');
+      expect(Buffer.byteLength(json, 'utf-8')).toBeLessThanOrEqual(REPO_SELECT_CARD_MAX_BYTES);
+    });
+
+    it('stays under budget in multi-picker mode too', () => {
+      const json = buildRepoSelectCard(manyProjects(3000), '/root/iserver', 'om_root', 'zh', true);
+      expect(Buffer.byteLength(json, 'utf-8')).toBeLessThanOrEqual(REPO_SELECT_CARD_MAX_BYTES);
+    });
+
+    it('truncates the tail rather than the head, so 1-based numbering still matches lastRepoScan', () => {
+      const all = manyProjects(3000);
+      const options = switchOptions(parse(buildRepoSelectCard(all, '/root/iserver', 'om_root')));
+      expect(options.length).toBeGreaterThan(0);
+      expect(options.length).toBeLessThan(all.length);
+      // Every visible option keeps its index in the FULL list: `/repo <N>`
+      // indexes lastRepoScan, which the caller stores unsliced.
+      options.forEach((opt: any, i: number) => {
+        expect(opt.text.content).toMatch(new RegExp(`^${i + 1}\\.`));
+        expect(opt.value).toBe(all[i].path);
+      });
+    });
+
+    it('drops worktrees before repos (scanner sorts repos first)', () => {
+      const options = switchOptions(parse(buildRepoSelectCard(manyProjects(3000), '/root/iserver', 'om_root')));
+      const repoLabels = options.filter((o: any) => !o.text.content.includes('[worktree]'));
+      expect(repoLabels).toHaveLength(40);
+    });
+
+    it('adds a truncation note naming shown/total and the /repo escape hatch', () => {
+      const notes = noteContents(parse(buildRepoSelectCard(manyProjects(3000), '/root/iserver', 'om_root')));
+      const hint = notes.find(n => n.includes('仅显示前'));
+      expect(hint).toBeDefined();
+      expect(hint).toContain('共 3000 个');
+      expect(hint).toContain('/repo <路径|项目名>');
+      // The ordinary usage note survives alongside it.
+      expect(notes.some(n => n.includes('/repo <编号>'))).toBe(true);
+    });
+
+    it('localizes the truncation note', () => {
+      const notes = noteContents(parse(buildRepoSelectCard(manyProjects(3000), '/root/iserver', 'om_root', 'en')));
+      expect(notes.some(n => n.includes('lists only the first') && n.includes('of 3000'))).toBe(true);
+    });
+
+    it('leaves a normally-sized scan untouched: every project shown, no truncation note', () => {
+      const few = manyProjects(30);
+      const card = parse(buildRepoSelectCard(few, '/root/iserver', 'om_root'));
+      expect(switchOptions(card)).toHaveLength(30);
+      expect(noteContents(card).some(n => n.includes('仅显示前'))).toBe(false);
+    });
+
+    it('still shows one option when even a single project would exceed the budget', () => {
+      const huge: ProjectInfo[] = Array.from({ length: 3 }, (_, i) => ({
+        name: 'x'.repeat(REPO_SELECT_CARD_MAX_BYTES),
+        path: `/p/${i}`,
+        type: 'repo',
+        branch: 'main',
+      }));
+      const options = switchOptions(parse(buildRepoSelectCard(huge, '/root/iserver', 'om_root')));
+      expect(options).toHaveLength(1);
+    });
+  });
 });
 
 // ─── buildSessionClosedCard ─────────────────────────────────────────────────
@@ -975,13 +2638,41 @@ describe('buildSessionClosedCard', () => {
     expect(findMarkdownContent(card)).toContain('/proj/x');
   });
 
-  it('shows a fallback note when the CLI cannot resume from CLI args (gemini/opencode)', () => {
+  it('shows a fallback note when the CLI cannot resume from CLI args (e.g. opencode)', () => {
     const card = parse(buildSessionClosedCard(
       'sess-3', 'om_root', 'topic', 'opencode', undefined, null,
     ));
     const md = findMarkdownContent(card);
     expect(md).toContain('不支持');
     expect(md).not.toMatch(/```/);
+  });
+
+  it('warns that resume starts a FRESH session when resumeStartsFresh is set', () => {
+    // Copilot/Kimi without a persisted cliSessionId: resuming reactivates the
+    // topic route, but the next spawn starts a fresh session — the card must
+    // not imply history is restored.
+    const card = parse(buildSessionClosedCard(
+      'sess-fresh', 'om_root', 'topic', 'copilot', undefined, null, 'zh', undefined, true,
+    ));
+    const md = findMarkdownContent(card);
+    expect(md).toContain('新起干净会话');
+    expect(md).toContain('重新激活');
+    // The generic "可在飞书内 resume" line must NOT appear — it implies the
+    // CLI history comes back.
+    expect(md).not.toContain('可在飞书内 resume');
+    expect(md).not.toMatch(/```/);
+  });
+
+  it('does not show the fresh-session warning when a precise resume command exists', () => {
+    // resumeStartsFresh is only meaningful in the no-command branch; with a
+    // precise command the history really will be restored.
+    const card = parse(buildSessionClosedCard(
+      'sess-cmd', 'om_root', 'topic', 'cursor', undefined,
+      'cursor-agent --resume chat-1', 'zh', undefined, true,
+    ));
+    const md = findMarkdownContent(card);
+    expect(md).toContain('cursor-agent --resume chat-1');
+    expect(md).not.toContain('新起干净会话');
   });
 
   it('emits a Resume button targeting the closed sessionId', () => {
@@ -995,6 +2686,28 @@ describe('buildSessionClosedCard', () => {
     expect(resumeBtn.value.session_id).toBe('sess-4');
     expect(resumeBtn.value.root_id).toBe('om_root_X');
     expect(resumeBtn.type).toBe('primary');
+  });
+
+  it('keeps Resume available for a closed remote session', () => {
+    const card = parse(buildSessionClosedCard(
+      'sess-remote', 'om_root_remote', 'remote topic', 'remote-runner', '/srv/app',
+      null, 'en', 'Remote Runner', false,
+    ));
+    const action = card.elements.find((element: any) => element.tag === 'action');
+    const resumeBtn = action.actions.find((item: any) => item.value?.action === 'resume');
+    expect(resumeBtn).toBeDefined();
+    expect(resumeBtn.value.session_id).toBe('sess-remote');
+    expect(resumeBtn.type).toBe('primary');
+  });
+
+  it('escapes a configured runtime name in markdown copy', () => {
+    const card = parse(buildSessionClosedCard(
+      'sess-5', 'om_root', '', 'codex', undefined, null, 'en',
+      'Vendor [Codex] <at id=ou_fake></at>',
+    ));
+    const md = findMarkdownContent(card);
+    expect(md).toContain('Vendor \\[Codex\\] \\<at id=ou\\_fake\\>\\</at\\>');
+    expect(md).not.toContain('<at id=ou_fake>');
   });
 });
 
@@ -1072,6 +2785,23 @@ describe('buildRelayPickerCard', () => {
     expect(confirmBtn).toMatch(/接力到本单聊|into this DM/);
   });
 
+  it('carries visibility in interactive values (defaults to public, private when passed)', () => {
+    // Default → public (legacy visible-to-all picker).
+    const pub = parse(buildRelayPickerCard(fixtureEntries(2), 'oc_target', 'oc_target', 'ou_invoker_test'));
+    expect(searchInput(pub).behaviors[0].value.visibility).toBe('public');
+    expect(containers(pub)[0].behaviors[0].value.visibility).toBe('public');
+    // Explicit private → carried on every interactive value (search / select /
+    // page / confirm) so the re-render handler knows to delete+resend an
+    // ephemeral card instead of returning a body for in-place patch.
+    const priv = parse(buildRelayPickerCard(
+      fixtureEntries(2), 'oc_target', 'oc_target', 'ou_invoker_test',
+      undefined, { selectedSessionId: 'sess-1' }, 'chat', 'group', 'private',
+    ));
+    expect(searchInput(priv).behaviors[0].value.visibility).toBe('private');
+    expect(containers(priv)[0].behaviors[0].value.visibility).toBe('private');
+    expect(confirmButton(priv)?.behaviors?.[0]?.value?.visibility).toBe('private');
+  });
+
   it('renders "no relayable sessions" notice when entries empty (form still shown)', () => {
     const card = parse(buildRelayPickerCard([], 'oc_target', 'om_target_root', 'ou_invoker_test'));
     const md = card.body.elements.find((e: any) => e.tag === 'markdown');
@@ -1133,6 +2863,52 @@ describe('buildRelayPickerCard', () => {
     expect(containers(card)).toHaveLength(0);
     const allMd = card.body.elements.filter((e: any) => e.tag === 'markdown').map((e: any) => e.content).join('\n');
     expect(allMd).toMatch(/没有匹配|No sessions match/);
+  });
+
+  // Regression: the no-match card used to dead-end — the only way back was to
+  // clear the input and submit '', which Lark doesn't fire. A clear-search
+  // button re-fires relay_search without input_value, so the handler resolves
+  // the query to '' and re-renders the full list.
+  it('offers a clear-search button on no match that re-fires relay_search', () => {
+    const card = parse(buildRelayPickerCard(fixtureEntries(3), 'oc_t', 'om_r', 'ou_invoker_test', undefined, { searchQuery: 'ja' }));
+    const buttons = card.body.elements.filter((e: any) => e.tag === 'button');
+    expect(buttons).toHaveLength(1);
+    const v = buttons[0].behaviors[0].value;
+    expect(v.action).toBe('relay_search');
+    expect(v.target_chat_id).toBe('oc_t');
+    expect(v.root_id).toBe('om_r');
+    expect(v.invoker_open_id).toBe('ou_invoker_test');
+    expect(v.selected).toBe('');
+    // Not shown when the search has hits.
+    const hit = parse(buildRelayPickerCard(fixtureEntries(3), 'oc_t', 'om_r', 'ou_invoker_test', undefined, { searchQuery: 'session 1' }));
+    expect(hit.body.elements.filter((e: any) => e.tag === 'button')).toHaveLength(0);
+  });
+
+  it('escapes the echoed search query in the no-match message', () => {
+    const card = parse(buildRelayPickerCard(fixtureEntries(1), 'oc_t', 'om_r', 'ou_invoker_test', undefined, { searchQuery: '![x](http://evil/b)' }));
+    const allMd = card.body.elements.filter((e: any) => e.tag === 'markdown').map((e: any) => e.content).join('\n');
+    expect(allMd).toContain('\\[x\\]');
+    expect(allMd).not.toContain('![x](');
+  });
+
+  // Regression (申晗现场): a p2p entry's chatLabel is the raw DM chatId while
+  // the card RENDERS the「单聊」literal — searching by the label the user sees
+  // must find the entry, not return「没有匹配」. The DM was also buried on
+  // page ~6 of 38 sessions, so search is the only realistic way to reach it.
+  it('search by the rendered p2p location label (单聊/私聊/dm) finds DM entries', () => {
+    const entries: RelayPickerEntry[] = [
+      { sessionId: 's-dm', chatLabel: 'oc_raw_dm_chat_id', title: '看一下Master分支', chatMode: 'p2p', workingDir: '/work/api' },
+      { sessionId: 's-grp', chatLabel: 'Project Alpha', title: 'PR review', chatMode: 'group', workingDir: '/work/api' },
+    ];
+    for (const q of ['单聊', '私聊', 'dm', 'p2p']) {
+      const card = parse(buildRelayPickerCard(entries, 'oc_t', 'om_r', 'ou_invoker_test', undefined, { searchQuery: q }));
+      const c = containers(card);
+      expect(c, `query "${q}" should match the DM entry`).toHaveLength(1);
+      expect(c[0].behaviors[0].value.session_id).toBe('s-dm');
+    }
+    // Group entries must NOT gain the aliases — searching 单聊 excludes them.
+    const grpOnly = parse(buildRelayPickerCard(entries.slice(1), 'oc_t', 'om_r', 'ou_invoker_test', undefined, { searchQuery: '单聊' }));
+    expect(containers(grpOnly)).toHaveLength(0);
   });
 
   it('selection highlights the chosen card and appends a confirm button', () => {
@@ -1274,11 +3050,72 @@ describe('buildPrivateSnapshotCard', () => {
       .flatMap((e: any) => e.actions ?? []);
   }
 
-  it('exposes open-terminal link, get_write_link, close — no local-terminal (hidden), no patch-driven controls', () => {
+  it('keeps the card under the size budget when the screen holds a huge backtick run', () => {
+    for (const screen of ['`'.repeat(36_000), 'a\n' + '`'.repeat(200_000) + '\nb']) {
+      const json = buildPrivateSnapshotCard(
+        'https://t.example/ro', 'my session', 'idle', 'claude-code', undefined, screen,
+        'sess-9', 'om_anchor', 'zh',
+      );
+      expect(Buffer.byteLength(json, 'utf-8')).toBeLessThan(20_000);
+    }
+  });
+
+  it('still fences output containing a backtick run so it cannot break out of the code block', () => {
+    const card = build({ screen: 'x\n```\n# not a heading\n```\ny' });
+    const md = card.elements.find((e: any) => e.tag === 'markdown' && e.content.includes('not a heading')).content;
+    const fence = md.match(/^`+/)![0];
+    expect(fence.length).toBeGreaterThan(3);
+    expect(md.endsWith(fence)).toBe(true);
+  });
+
+  it('caps a run of exactly 9 backticks at 8 in the body, keeping a length-9 fence that closes', () => {
+    const card = build({ screen: 'a\n' + '`'.repeat(9) });
+    const md = card.elements.find((e: any) => e.tag === 'markdown' && e.content.startsWith('`')).content;
+    const fence = '`'.repeat(9);
+    expect(md.startsWith(fence)).toBe(true);
+    expect(md.endsWith(fence)).toBe(true);
+    // The capped content sits between the two fences; no run of 9+ survives there.
+    const body = md.slice(fence.length, md.length - fence.length);
+    const maxBodyRun = (body.match(/`+/g) ?? []).reduce((m, r) => Math.max(m, r.length), 0);
+    expect(maxBodyRun).toBe(8);
+  });
+
+  it('stays bounded when a huge backtick run is the final line and truncation keeps its tail', () => {
+    // The run is the LAST line: once truncateContent preserves an oversized
+    // line's tail, dropping the cap would keep ~50k ticks and the two
+    // maxRun+1 fences would push the card past Feishu's size limit.
+    const json = buildPrivateSnapshotCard(
+      'https://t.example/ro', 'my session', 'idle', 'claude-code', undefined,
+      'a\n' + '`'.repeat(200_000),
+      'sess-9', 'om_anchor', 'zh',
+    );
+    expect(Buffer.byteLength(json, 'utf-8')).toBeLessThan(20_000);
+  });
+
+  it('bounds whole card size under Feishu limit when content is densely packed with quotes or backslashes (#2929)', () => {
+    // 50,000 quotes or backslashes: before fix, raw byte length was ~50 KB but
+    // JSON escaping doubled it to ~100 KB, pushing the whole card to ~101 KB (near the ~109 KB limit).
+    // With JSON-escaped budgeting, whole card size stays safely bounded.
+    for (const denseChar of ['"', '\\']) {
+      const dense = denseChar.repeat(50_000);
+      const json = buildPrivateSnapshotCard(
+        'https://t.example/ro', 'my session', 'idle', 'claude-code', undefined,
+        dense,
+        'sess-9', 'om_anchor', 'zh',
+      );
+      const byteLen = Buffer.byteLength(json, 'utf-8');
+      expect(byteLen).toBeLessThanOrEqual(60_000);
+    }
+  });
+
+  it('does not opt private one-shot snapshots into shared PATCH updates', () => {
+    expect(build().config.update_multi).toBeUndefined();
+  });
+
+  it('exposes open-terminal link, get_write_link, close for non-Codex/TRAE sessions, with no patch-driven controls', () => {
     const card = build({ screen: 'hello' });
     const btns = allButtons(card);
     const actions = btns.map((b: any) => b.value?.action).filter(Boolean);
-    // open_local_terminal 按钮已隐藏（HIDE_OPEN_LOCAL_CLI_BUTTON），不再出现
     expect(actions.sort()).toEqual(['close', 'get_write_link']);
     // open-terminal is a URL button (no callback action)
     const link = btns.find((b: any) => b.multi_url);
@@ -1290,6 +3127,45 @@ describe('buildPrivateSnapshotCard', () => {
     for (const bad of ['toggle_display', 'export_text', 'refresh_screenshot', 'term_action']) {
       expect(actions).not.toContain(bad);
     }
+  });
+
+  it('does not add Open Codex to private snapshots for codex sessions', () => {
+    enableLocalCliOpen();
+    const card = parse(buildPrivateSnapshotCard(
+      'https://t.example/ro',
+      'my session',
+      'idle',
+      'codex',
+      undefined,
+      'hello',
+      'sess-9',
+      'om_anchor',
+      'en',
+    ));
+    const btns = allButtons(card);
+    expect(btns.some((b: any) => b.value?.action === 'open_local_cli')).toBe(false);
+    expect(btns.map((b: any) => b.value?.action ?? 'url')).toEqual(['url', 'get_write_link', 'close']);
+  });
+
+  it('uses a configured runtime name in the private snapshot header', () => {
+    const card = parse(buildPrivateSnapshotCard(
+      'https://t.example/ro', 'my session', 'idle', 'codex', undefined, 'hello',
+      'sess-9', 'om_anchor', 'en', undefined, 'Vendor Codex',
+    ));
+    expect(card.header.title.content).toContain('Vendor Codex');
+  });
+
+  it('keeps the snapshot and close control but hides terminal links when unavailable', () => {
+    const card = parse(buildPrivateSnapshotCard(
+      '', 'my session', 'idle', 'codex', undefined, 'plain zmx history',
+      'sess-9', 'om_anchor', 'en',
+    ));
+    const btns = allButtons(card);
+
+    expect(btns.map((b: any) => b.value?.action ?? 'url')).toEqual(['close']);
+    expect(JSON.stringify(card)).toContain('plain zmx history');
+    expect(JSON.stringify(card)).toContain('static snapshot');
+    expect(JSON.stringify(card)).not.toContain('Open Web Terminal');
   });
 
   it('callback buttons carry root_id/session_id/cli_id for handler resolution', () => {
@@ -1350,5 +3226,153 @@ describe('buildPrivateSnapshotCard', () => {
     expect(card.header.title.content.startsWith('🔒')).toBe(true);
     const note = card.elements.find((e: any) => e.tag === 'note');
     expect(JSON.stringify(note)).toContain('🔒');
+  });
+});
+
+describe('terminal-key grid (collapsed by default, toggle-gated)', () => {
+  /** The 11 quick-action buttons only make sense with a local terminal. */
+  const KEY_LABELS = ['×', '^C', '⇥', '␣', '↵', '←', '↑', '↓', '→'];
+  const HALF_LABELS = ['▲', '▼'];
+
+  function cardFor(cliId: 'claude-code' | 'riff' | 'mojo', keysPanelOpen = false): any {
+    return parse(buildStreamingCard(
+      'sid-1', 'om-1', '', 'title', 'screen', 'idle' as never,
+      cliId as never,
+      'screenshot' as never,
+      undefined, undefined, false, false, undefined, undefined, undefined, false,
+      undefined, undefined, undefined, undefined, undefined, [], false, undefined, keysPanelOpen,
+    ));
+  }
+
+  function renderedKeyLabels(card: any): string[] {
+    return allButtons(card)
+      .filter((b: any) => b.value?.action === 'term_action')
+      .map((b: any) => b.text.content);
+  }
+
+  it('hides the grid behind the toggle while collapsed, even for a local CLI', () => {
+    const card = cardFor('claude-code');
+    expect(renderedKeyLabels(card)).toEqual([]);
+    const toggle = allButtons(card).find((b: any) => b.value?.action === 'toggle_keys_panel');
+    expect(toggle).toBeDefined();
+    expect(toggle.text.content).toContain('终端按键');
+  });
+
+  it('renders all 11 keys in three column_set rows sized so labels never ellipsize', () => {
+    const card = cardFor('claude-code', true);
+    const labels = renderedKeyLabels(card);
+    for (const l of [...KEY_LABELS, ...HALF_LABELS]) expect(labels).toContain(l);
+    expect(labels).toHaveLength(11);
+    // 5 + 4 + 2 weighted rows: no row exceeds five columns, and the long
+    // The half-page glyphs each get a half-width column instead of a 1/6 sliver.
+    const grids = card.elements.filter((e: any) => e.tag === 'column_set');
+    expect(grids).toHaveLength(3);
+    expect(grids.map((g: any) => g.columns.length)).toEqual([5, 4, 2]);
+    for (const col of grids.flatMap((g: any) => g.columns)) {
+      expect(col.width).toBe('weighted');
+      expect(col.elements[0].width).toBe('fill');
+    }
+  });
+
+  it('keeps terminal keys available without a local-state toggle in primary mode', () => {
+    vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
+    try {
+      const card = cardFor('claude-code');
+      expect(renderedKeyLabels(card)).toHaveLength(11);
+      expect(allButtons(card).some((button: any) => button.value?.action === 'toggle_keys_panel')).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  for (const cliId of ['riff', 'mojo'] as const) {
+    it(`renders neither toggle nor grid for the remote backend ${cliId}`, () => {
+      // A remote backend has no terminal to drive, so these clicks are silently
+      // inert. The gate consults the REMOTE_CLI_IDS leaf, so the next remote
+      // CLI cannot regress this the same way.
+      const collapsed = cardFor(cliId);
+      const expanded = cardFor(cliId, true);
+      for (const card of [collapsed, expanded]) {
+        expect(renderedKeyLabels(card)).toEqual([]);
+        expect(allButtons(card).some((b: any) => b.value?.action === 'toggle_keys_panel')).toBe(false);
+      }
+    });
+  }
+});
+
+describe('truncateContent single oversized line', () => {
+  it('keeps the tail of a newline-free blob within budget', async () => {
+    const { truncateContent } = await import('../src/im/lark/card-builder.js');
+    const out = truncateContent('a'.repeat(300_000) + 'END', 'zh', 1000);
+    expect(Buffer.byteLength(out, 'utf-8')).toBeLessThanOrEqual(1000);
+    expect(out.endsWith('a'.repeat(900) + 'END')).toBe(true);
+  });
+
+  it.each(['\n', '\r\n', '\n\n'])('still keeps content when the blob ends with %j', async (eol) => {
+    const { truncateContent } = await import('../src/im/lark/card-builder.js');
+    const out = truncateContent('a'.repeat(300_000) + 'END' + eol, 'zh', 1000);
+    expect(Buffer.byteLength(out, 'utf-8')).toBeLessThanOrEqual(1000);
+    expect(out).toContain('a'.repeat(900) + 'END');
+  });
+
+  it('keeps the oversized last line even when short lines precede it', async () => {
+    const { truncateContent } = await import('../src/im/lark/card-builder.js');
+    const out = truncateContent('head\nmid\n' + 'b'.repeat(5000) + 'END', 'zh', 1000);
+    expect(Buffer.byteLength(out, 'utf-8')).toBeLessThanOrEqual(1000);
+    expect(out.endsWith('b'.repeat(900) + 'END')).toBe(true);
+    expect(out).not.toContain('head');
+  });
+
+  it('does not split multibyte characters when cutting a long line', async () => {
+    const { truncateContent } = await import('../src/im/lark/card-builder.js');
+    const out = truncateContent('中'.repeat(5000) + '尾', 'zh', 1000);
+    expect(Buffer.byteLength(out, 'utf-8')).toBeLessThanOrEqual(1000);
+    expect(out).not.toContain('\uFFFD');
+    expect(out.endsWith('尾')).toBe(true);
+  });
+
+  it('keeps the whole fitted last non-blank line pushed out by trailing newlines', async () => {
+    const { truncateContent } = await import('../src/im/lark/card-builder.js');
+    // The 600-byte non-blank line fits within the 970-byte body budget, but the
+    // 401 trailing newlines push total size to 1001, so line bisection leaves
+    // only blank lines. The line must be kept in full: a negative byte offset
+    // (600 - 970) must clamp to 0, not slice off the line's head.
+    const out = truncateContent('x'.repeat(600) + '\n'.repeat(401), 'zh', 1000);
+    expect(Buffer.byteLength(out, 'utf-8')).toBeLessThanOrEqual(1000);
+    expect(out.split('\n')[1]).toBe('x'.repeat(600));
+  });
+
+  it('skips whitespace-only (not just empty) lines when picking the tail line', async () => {
+    const { truncateContent } = await import('../src/im/lark/card-builder.js');
+    // After split('\n') the final element is spaces, not an empty string. The
+    // reverse scan must trim() candidates, otherwise the body is blank again.
+    const out = truncateContent('y'.repeat(3000) + '\n   ', 'zh', 1000);
+    expect(Buffer.byteLength(out, 'utf-8')).toBeLessThanOrEqual(1000);
+    expect(out.split('\n')[1]).toBe('y'.repeat(970));
+  });
+
+  it('budget accounts for JSON escape expansion for quote- and backslash-dense input (#2929)', async () => {
+    const { truncateContent, jsonEscapedByteLength } = await import('../src/im/lark/card-builder.js');
+    const maxBytes = 1000;
+    for (const denseChar of ['"', '\\']) {
+      const out = truncateContent(denseChar.repeat(5000), 'zh', maxBytes);
+      expect(jsonEscapedByteLength(out)).toBeLessThanOrEqual(maxBytes);
+    }
+  });
+});
+
+describe('truncateContent JSON-escape byte budget across lines (#2929)', () => {
+  it.each(['"', '\\'])('accounts for escape expansion when line-bisecting %j-dense multi-line input', async (denseChar) => {
+    const { truncateContent, jsonEscapedByteLength } = await import('../src/im/lark/card-builder.js');
+    const maxBytes = 1000;
+    // 20 lines × 80 escape-doubled chars: 1600 raw bytes but ~3200 JSON-escaped.
+    // Newlines force the LINE bisection path; the single-line cases above only
+    // exercise the single-oversized-line char fallback, so reverting the line
+    // predicate to raw byte length survives those but must fail here.
+    const content = Array.from({ length: 20 }, () => denseChar.repeat(80)).join('\n');
+    const out = truncateContent(content, 'zh', maxBytes);
+    expect(jsonEscapedByteLength(out)).toBeLessThanOrEqual(maxBytes);
+    // Tail is retained rather than the output collapsing to just the prefix.
+    expect(out.endsWith(denseChar)).toBe(true);
   });
 });

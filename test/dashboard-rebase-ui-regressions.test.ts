@@ -1,46 +1,27 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 function dashboardSource(file: string): string {
   return readFileSync(new URL(`../src/dashboard/web/${file}`, import.meta.url), 'utf8');
 }
 
+function labelsContainingCustomDropdown(source: string): string[] {
+  return [...source.matchAll(/<label\b[^>]*>[\s\S]*?<\/label>/g)]
+    .map(match => match[0])
+    .filter(label => /<Dropdown(?:Menu|Field)\b/.test(label));
+}
+
 describe('dashboard master feature integration', () => {
-  it('keeps substitute mode configurable from the React bot defaults page', () => {
-    const page = dashboardSource('bot-defaults-page.tsx');
-    const types = dashboardSource('bot-defaults.ts');
+  // 源码结构护栏(K1)：这是一条跨所有 dashboard 页面的 JSX 结构约束（类似 lint 规则），新页面
+  // 也要守住，单测里没有能遍历全部页面的渲染入口。外层 <label> 会隐式关联第一个可 label 的后代，
+  // 早先 DropdownMenu 的选项是 button，点字段标题就会激活第一项、静默改掉选择（ccb1d8164c 修复）；
+  // 现在根节点里有 Base UI 的隐藏 input，同样会被外层 <label> 关联、接走字段标题上的点击。
+  it('does not nest custom dropdowns in labels that activate their first option', () => {
+    const webDir = new URL('../src/dashboard/web/', import.meta.url);
+    const offenders = readdirSync(webDir)
+      .filter(file => file.endsWith('.tsx'))
+      .flatMap(file => labelsContainingCustomDropdown(dashboardSource(file)).map(() => file));
 
-    expect(types).toContain('substituteMode?: BotSubstituteMode | null');
-    expect(page).toContain('<SubstituteModeSection bot={bot} patchBot={patchBot} />');
-    expect(page).toContain('/substitute-mode`');
-    expect(page).toContain('dataAction="toggle-substitute-mode"');
-    expect(page).toContain('data-input="substituteTargets"');
-    expect(page).toContain('data-action="add-substitute-target"');
-    expect(page).toContain('data-action="remove-substitute-target"');
-    expect(page).toContain('substituteTargetIdPlaceholder');
-    expect(page).not.toContain('substituteTargetsPlaceholder');
-    expect(page).toContain('data-action="save-substitute-mode"');
-    expect(page).toContain('data-action="off-substitute-mode"');
-  });
-
-  it('keeps lark-cli status and Feishu login QR handling in global settings', () => {
-    const page = dashboardSource('settings-page.tsx');
-    const css = dashboardSource('style.css');
-
-    expect(page).toContain('larkCliVersion?: string | null');
-    expect(page).toContain('larkCliMeetsRequirement?: boolean');
-    expect(page).toContain('body?.feishuLoginQr');
-    expect(page).toContain('<LarkCliStatus settings={settings.vcMeetingAgent} />');
-    expect(page).toContain('className="settings-feishu-login"');
-    expect(css).toContain('.settings-lark-cli-status');
-    expect(css).toContain('.settings-feishu-login');
-  });
-
-  it('does not recenter the v3 DAG for status-only poll updates', () => {
-    const page = dashboardSource('v3-components.tsx');
-
-    expect(page).toContain('const topologyKey = layout');
-    expect(page).toContain('}, [topologyKey]);');
-    expect(page).not.toContain('}, [layout]);');
+    expect(offenders).toEqual([]);
   });
 });

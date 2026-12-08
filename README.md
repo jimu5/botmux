@@ -1,409 +1,112 @@
 # botmux
 
 <p align="center">
-  <img src="cover.svg" alt="botmux cover" width="800">
+  <img src="cover.svg" alt="botmux" width="760">
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License MIT"></a>
-  <img src="https://img.shields.io/badge/node-%3E%3D22-brightgreen.svg" alt="Node.js >= 22">
-  <a href="https://www.npmjs.com/package/botmux"><img src="https://img.shields.io/npm/v/botmux.svg" alt="npm version"></a>
-  <a href="https://github.com/deepcoldy/botmux"><img src="https://img.shields.io/github/stars/deepcoldy/botmux.svg?style=social" alt="GitHub Stars"></a>
+  <a href="https://www.npmjs.com/package/botmux"><img src="https://img.shields.io/npm/v/botmux.svg" alt="npm"></a>
+  <a href="https://www.npmjs.com/package/botmux"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fdeepcoldy%2Fbotmux%2Fbadges%2Fnpm-downloads.json" alt="npm downloads (all botmux packages)"></a>
+  <a href="https://github.com/deepcoldy/botmux/actions/workflows/ci.yml?query=branch%3Amaster"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fdeepcoldy%2Fbotmux%2Fbadges%2Fci.json" alt="CI"></a>
+  <a href="https://github.com/deepcoldy/botmux/actions/workflows/midscene-e2e.yml?query=branch%3Amaster"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fdeepcoldy%2Fbotmux%2Fbadges%2Fmidscene.json" alt="Midscene E2E"></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-blue.svg" alt="platform: Linux | macOS">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT"></a>
 </p>
 
 <p align="center">
-  <a href="#设计理念">设计理念</a> · <a href="#核心优势">核心优势</a> · <a href="#5-分钟快速接入">快速接入</a> · <a href="https://deepcoldy.github.io/botmux/"><b>📖 文档</b></a> · <a href="https://bytedance.larkoffice.com/wiki/UBOXwH01CixfxfkqxUpcKgvQnsg"><b>✨ 效果展示</b></a>
+  在飞书里像拉同事一样，把 Claude Code、Codex 等 AI 编程工具拉进群干活。<br>
+  让它们写代码、查问题、做评审，或定时汇报进展。<br>
+  手机上随时看进度、追问和打断，回到电脑还能接着处理同一个任务。
 </p>
 
 <p align="center">
-  中文 | <a href="README.en.md">English</a>
+  <a href="https://deepcoldy.github.io/botmux/"><b>📖 文档</b></a> ·
+  <a href="#3-步上手"><b>🚀 3 步上手</b></a> ·
+  <a href="#日常能怎么用"><b>✨ 日常场景</b></a> ·
+  <a href="README.en.md">English</a>
 </p>
 
----
+## 3 步上手
 
-**飞书 + AI 编程 CLI——私聊 / 群聊 / 话题，每个会话一个独立 CLI 进程，实时流式回传。** Daemon 监听飞书消息，为每个新会话自动启动独立 CLI 进程（Claude Code / Codex / Cursor / Gemini / OpenCode / Antigravity / GitHub Copilot / Kimi Code），提供实时流式卡片和可交互 Web 终端。
+开始前，先确认要用的 AI CLI 已安装、登录，并能在终端里正常对话；其余准备见[前置要求](https://deepcoldy.github.io/botmux/prerequisites)。
 
-> ✨ **先看效果**：[**《5 分钟创建一个真正好用的飞书助理》**](https://bytedance.larkoffice.com/wiki/UBOXwH01CixfxfkqxUpcKgvQnsg) —— 飞书图文 + 视频演示：AI 消息提醒 / 多端同步跨端操作 / 多 Bot 协作 / 多话题并行编排 / 语音总结 + 飞书会议 / Oncall 与个人替身。
-
-> 📖 **完整文档**（命令 / 配置 / 最佳实践 / 排错）：**<https://deepcoldy.github.io/botmux/>** ——本 README 只讲为什么用它和怎么快速上手。
-
-## 演示
-
-| 飞书流式卡片 | Web 终端 | tmux 会话管理 | 多机器人协作 |
-|:-:|:-:|:-:|:-:|
-| <img src="gif/fold&unfold.gif" width="220" /> | <img src="gif/web_terminal.gif" width="220" /> | <img src="gif/tmux.gif" width="220" /> | <img src="docs/setup/multi-bot-collab.png" width="220" /> |
-
-<details>
-<summary>完整演示视频</summary>
-
-[演示视频](https://github.com/user-attachments/assets/3ba4c681-0a7e-4a03-89c8-b8d26b544a65)
-</details>
-
----
-
-## 为什么选择 botmux
-
-### 设计理念
-
-**不做 SDK wrapper，直接桥接 CLI。**
-
-botmux 不重新实现 Agent 能力，而是直接桥接已有的 AI 编程 CLI（Claude Code、Codex、Cursor、Gemini、OpenCode、Antigravity、GitHub Copilot）。记忆、上下文管理、工具调用、权限体系——这些能力 CLI 本身都在快速迭代，botmux 选择站在这个进化之上，而不是平行重造一套。CLI 的每次升级，botmux 零适配自动受益。
-
-### 核心优势
-
-与 OpenClaw 等基于 Agent SDK 构建的方案相比：
-
-| 特性 | botmux | OpenClaw 类方案 |
-|------|--------|----------------|
-| 底层架构 | 直接桥接完整 CLI 进程 | 基于 Agent SDK 重新构建 |
-| CLI 能力 | 完整运行时（hooks、memory、plan mode、Skill、`/` 命令） | SDK API 子集，需手动实现缺失功能 |
-| CLI 升级 | 零适配自动受益 | 需要跟进 SDK 版本变更 |
-| 记忆 / 上下文 | 直接复用 CLI 内建的记忆系统，随 CLI 迭代自动增强 | 需自建记忆系统，与 CLI 原生能力重复 |
-| 多 CLI 支持 | 8 种 CLI 一键切换（Claude Code / Codex / Cursor / Gemini / OpenCode / Antigravity / GitHub Copilot / Kimi Code） | 绑定单一 SDK，无法切换 CLI |
-| Web 终端 | 可交互的完整终端，移动端快捷键工具栏，手机/电脑/飞书三端同步 | 通常仅 Web 聊天界面或只读输出 |
-| 多机器人协作 | 多 bot 同群 @mention 路由，独立进程隔离，不同 CLI 赛博斗蛐蛐 | 通常单机器人 |
-| 多话题协作模式 | 主 bot 自动拆任务、开多话题、派多 bot 并行协作（coder+reviewer），飞书任务清单当共享进度板 | 通常需人工逐个分派、无统一进度板 |
-| 终端直连 | tmux attach 直接进入 CLI 进程，和本地开发体验一致 | 无法直接操作底层终端 |
-| 安装部署 | `npm install -g botmux`，5 分钟飞书配置即可使用 | 安装简单，但配置项较多 |
-
----
-
-## 功能特性
-
-### Skill 管理
-
-botmux 可以管理 CLI 无关的自定义 Skill Registry，并按 bot 配置在会话启动时优先披露指定 skill；未配置时完全保持 Claude / Codex 等 CLI 自己的默认 skill 行为。安装、bot 级策略、Claude scoped plugin 和 Codex prompt delivery 说明见 [Skill 管理](docs/setup/skills.md)。
-
-### 实时流式卡片
-
-每轮对话一张实时更新的飞书卡片，是你在手机/飞书上感知并操控 CLI 的主窗口：
-
-- **终端画面实时截图刷新到卡片**（xterm 无头渲染成图，原样还原 CLI 的 TUI）；可一键「显示 / 隐藏输出」「导出文字」「上下翻屏」
-- **状态实时指示**：启动中 → 正在分析 → 工作中 / 执行中 → 等待输入；额度用满会标「限额已达 · 可重试」
-- **卡片上直接操作**：打开（可写）终端、🔑 取操作链接、重启 / 关闭 / 接管会话、重发上一条任务
-- **每轮一张新卡片**，上一轮冻结存档；会话用 `/relay` 搬到别的群后，原卡片自动冻结为存档
-- **关闭给「可恢复」卡片**（附 CLI 原生 resume 命令），随时点回来继续
-
-### Web 终端（可交互）
-
-每个会话提供一个 Web 终端，地址为 `http://<WEB_EXTERNAL_HOST>:<端口>`。
-
-- **只读链接** — 展示在群话题的流式卡片上，随时查看进度
-- **可操作链接** — 按需获取（点击卡片上的「🔑 获取操作链接」通过私聊发送），可直接在浏览器中操作 CLI
-- 移动端/平板提供悬浮快捷键工具栏（Esc、Ctrl+C、Tab、方向键等），手机上也能流畅操作
-
-### 多机器人协作
-
-同一台机器上可运行多个飞书机器人，每个机器人可对应不同的 CLI。同一群聊中通过 @mention 路由消息，仅有一个机器人时无需 @ 自动响应；多机器人时 `@<bot1> @<bot2> /t xxx` 可让每个被 @ 的机器人在同一条消息上各自独立开新话题。先发一次 `@<bot1> @<bot2> /introduce` 让它们互相登记 open_id，之后各 bot 就能在自己的会话里显式 @mention 对方协作（命令详见 [📖 文档 · 斜杠命令](https://deepcoldy.github.io/botmux/slash-commands)）。
-
-### 多话题协作模式
-
-「多机器人协作」的升级版：主 bot（**编排者**）把一个大任务拆成多个**子项目**，在群里**自动开多条话题**，每条话题派一组 bot 并行推进（常见「一个写代码 + 一个 review」），用一张**飞书任务清单**当所有人共享的进度板，最后由主 bot 收齐汇总。一个普通群就是一个并行工作台，你在飞书任务面板一眼看完成度。
-
-**怎么跑** —— `botmux-orchestrate` skill 教编排者走完整流程：
-
-> 拆子项目 → 提一版「子项目 ↔ bot」分配 → 发给你**一次审批**（可用卡片确认） → 建飞书任务清单 → 逐个开话题派活 → 收齐回报 → 汇总
-
-底层派活靠 `botmux dispatch`：在群里种一条话题、把指定 bot @ 进去各起独立会话。
+### 1. 安装
 
 ```bash
-botmux dispatch --title "实现登录模块" \
-  --bot "ou_xxx:Alice:coder" --bot "ou_yyy:Bob:reviewer" \
-  --repo /path/to/repo --brief-file /tmp/brief.md
+curl -fsSL https://raw.githubusercontent.com/deepcoldy/botmux/master/install.sh | sh
 ```
 
-- `--repo <目录>` —— 预设子 bot 的工作目录（绝对路径，需在子 bot 所在机器上存在），起会话直接进去、**免手点「选仓库」卡**。
-- `--standby` —— **必须配 `--repo`**（且不能与 `--into` 同用）：只发一次 `/repo` 把 bot 拉起到指定目录待命、不派简报，之后用 `--into ... --brief(-file)` 激活派活。
-- `--into <话题root>` —— 回到已有话题追加一条（激活待命的 bot / 追加协调）；仍需 `--bot`，且非 standby 时必须带 `--brief` 或 `--brief-file`。
+装完开一个新终端。支持 Linux / macOS（x64 / arm64），运行不需要 Node；Windows 请在 WSL2 中使用。也可以用 `npm install -g botmux` 安装（安装本身需要 Node ≥ 22）。
 
-**协作边界**：
-
-- **同部署的「自家」bot 之间互信** —— 编排者能直接对它们跑 `/repo` 等 operate 级命令（与自家 bot 的对话权限一致）。外部 bot 的授权分两层：`/grant @bot` 只给「对话 / 被 chat-scope 拉起」的权限（talk-only，不碰 `allowedUsers`、跑不了 operate 级命令）；要让外部 bot 跑 `/repo` 等 operate 级命令，需把它列进 `allowedUsers`（或后续 operate 级授权）。`/introduce` 只负责发现 / 登记 open_id，**不授予任何权限**。
-- 子 bot 须已在群里、可被 @（具备 `im:message.group_at_msg.include_bot` 权限）。
-- 一条话题可放多个 bot，它们在话题内互相 @ 协作（如 coder 写完 @ reviewer 审）。
-
-### Tmux 会话常驻
-
-安装 tmux 后自动启用。CLI 进程常驻在 tmux session 内，所有功能不受影响。
-
-**核心收益：Daemon 重启不中断 CLI。** `botmux restart` 时 worker 进程退出，但 tmux session（及其中的 CLI 进程）保持运行。下次收到消息时 worker 自动 re-attach，无需 `--resume` 重载上下文。
-
-| 事件 | tmux session | CLI 进程 |
-|------|-------------|---------|
-| `botmux restart` | 存活 | 存活（下次消息 re-attach） |
-| `/close` 或关闭按钮 | 销毁 | 终止（SIGHUP） |
-| CLI 自行退出 / 崩溃 | 随之关闭 | 已退出（自动重启用新 session） |
+### 2. 扫码配置第一个机器人
 
 ```bash
-# 交互式会话列表 — 选择后直接 attach 到 tmux（见 § CLI 命令）
-botmux list
-
-# 也可以手动 attach（会话名 = bmx-<sessionId 前 8 位>）
-tmux attach -t bmx-<session-id-前8位>
-# Ctrl+B, D 退出 attach，不影响 CLI 继续运行
-
-# 强制降级到纯 pty 模式（不使用 tmux）
-BACKEND_TYPE=pty botmux start
+botmux setup
 ```
 
-### 会话接入（Adopt）
+按向导用飞书扫一次码，选择 CLI 和默认工作目录。应用创建、权限配置和发布会自动完成；扫码人自动成为管理员。
 
-将已在 tmux 中运行的 CLI 进程无缝接入 Botmux，在手机上通过飞书查看进度和交互。
-
-```
-/adopt              # 弹出选择卡片：① 接管运行中的会话 ② 从磁盘 resume 导入历史会话
-/adopt 0:2.0        # 直接接入指定 tmux pane（或传历史会话 id 直接 resume 导入）
-```
-
-- **历史会话导入** — 卡片第二栏列出本机该 CLI 的历史会话（claude-code / seed / codex / traex / antigravity / genius），选中即以 `--resume` 在原工作目录重建为标准 Botmux 会话，无需进程仍在运行、也不用先迁进 tmux
-- **共享模式** — Botmux 接入后，iTerm2 和飞书双向同步：流式卡片实时显示终端输出，飞书聊天框输入直接透传到终端
-- **一键接管** — 点击流式卡片上的「🔄 接管」按钮，Botmux 以 `--resume` 重建会话，转为标准 Botmux 会话
-- **安全断开** — 点击「⏏ 断开」，Botmux 退出观察，原 CLI 不受影响
-
-### 定时任务
-
-支持三种调度类型 + 中文自然语言，支持原话题延续（到点在同一话题内继续，不另开 thread）。
-
-**两种创建方式**：
-- **斜杠命令**（快捷）：`/schedule 每日17:50 帮我看看AI圈有什么新闻`
-- **对话触发**（灵活）：直接跟 agent 说「帮我加个每天 18:00 检查部署的定时任务」，自动触发 `botmux-schedule` Skill
-
-支持的调度格式：
-- 中文自然语言：`每日17:50` / `每周一10:00` / `30分钟后` / `明天9:00`
-- 英文 duration/interval：`30m` / `2h` / `every 30m` / `every 2h`
-- Cron 表达式：`0 9 * * *`
-- ISO 时间戳：`2026-05-01T10:00`
-
-### 与飞书话题的交互（Skill + CLI）
-
-CLI 进入 botmux 会话时自动获得 `~/.botmux/bin` 在 PATH 中，以及一组开箱即用的 Skill：
-
-- `botmux send` — 向当前话题发消息（支持文本、图片、文件、interactive 卡片 JSON、@mention）
-- `botmux history` — 读取当前会话历史消息（话题/thread 会话拉话题内，普通群 chat-scope 会话拉整群）
-- `botmux quoted <message_id>` — 用户用引用 UI @ 机器人时，按需读取被引用的那条消息
-- `botmux bots list` — 查询当前群聊的机器人及 open_id
-- `botmux schedule` — 增删改查定时任务
-
-这些能力通过 `--append-system-prompt` 注入和 Skill 描述自动引导 agent 使用。Skill + CLI 的组合相比 Anthropic 官方 Telegram channel 那套 MCP 方案：CLI 启动不用做 MCP 握手、不占用工具列表 token，且对 Claude Code / Codex / Cursor / Gemini / OpenCode / Antigravity / GitHub Copilot 通用 —— 只要 CLI 能读 system prompt 跑 shell 命令就行，不依赖任何 MCP 协议支持。
-
-### Dashboard 管控面
-
-> 命令行 `botmux dashboard` 出一次性 token URL，浏览器里跨所有 daemon/机器人管控
-
-- 一键定位回飞书话题 / 跳 Web 终端 / 多选批量关闭会话
-- 拉新群、自动转让群主、@ 提醒
-- 解散群聊、bot 退群（关联会话自动清理）
-- **会话洞察**（owner-only，只读）：解析各会话 transcript，看动作 span / 工作时序 / 上下文曲线 / 失败聚合 + 诊断建议；聊天里发 `/insight` 可取当前会话摘要卡
-- **Workflows 管控面**：
-  - Run List 5s 轮询；Run Detail 看 summary / dangling 红区 / node-activity 表 / event timeline / **并发执行 timeline**（attempt 级时序），到 terminal 自动停轮询
-  - **Dashboard 内可直接 cancel run**、批准/拒绝 humanGate（approve/reject + 评论）
-  - **Workflow Catalog**：列所有 `~/.botmux/workflows/` 下的 workflow，点进去看 schema / 依赖图，直接在 UI 触发 run（带 params 输入）
-  - IM 卡片（cancel / approve / reject）仍可用；CLI 子命令也保留
-
-<img src="docs/dashboard.png" alt="botmux dashboard" width="800" />
-
----
-
-## 前置要求
-
-- **Node.js** >= 22
-- **AI 编程 CLI / 本地 Agent 应用** 已安装并完成认证（`claude`、`codex`、`coco`、`cursor-agent`、`gemini`、`genius`、`opencode`、`hermes`、`seed`（Seed CLI，Claude Code 衍生）、`relay`（Relay CLI，Seed 新版）、`pi`、`omp`（oh-my-pi，Pi 衍生）、`copilot`（GitHub Copilot CLI）、`traex`（TRAE CLI）、`mircli`（Mir CLI）、`agy`（Antigravity）或 `kimi`（Kimi Code）在 PATH 中）
-  - **CoCo 最低版本 `0.120.32`**：type-ahead（会话忙时即可发新消息，由 CoCo 自己的消息队列接住）依赖 0.120.32+ 的行为；更早版本忙时输入可能丢失或串行，请升级后再用
-- **tmux** >= 3.x（可选，安装后自动启用会话常驻）
-- **CJK 字体**（用于截图渲染中文/emoji）：
-  - macOS 自带 PingFang/Hiragino，无需配置
-  - Debian/Ubuntu：daemon 启动时若检测到缺字体会后台 `apt-get install fonts-noto-cjk fonts-noto-color-emoji`（需免密 sudo 或以 root 运行；装完重启 daemon 生效）
-  - 其他 Linux 发行版请手动安装 Noto CJK + Noto Color Emoji（包名视发行版而定）
-
-## 5 分钟快速接入
-
-> 💡 **TL;DR**：`npm i -g botmux` → `botmux setup`，**扫两次码**就能建好一个可用机器人 → `botmux start`。第 1 次扫码建应用、拿到 AppID/AppSecret（事件订阅 + bot 能力默认已配好）；第 2 次扫码让 botmux 内置的飞书 Web 登录**自动导入权限、配置重定向 URL、创建并提交发布版本**。整个开放平台配置（建应用 / 权限 / 重定向 / 发版）都已由 setup 默认完成；加 `--no-open-platform-auto` 可跳过第二次自动配置、改走文末折叠的手动步骤。
-
-### 1. 安装 botmux
-
-```bash
-npm install -g botmux
-# 或：pnpm add -g botmux
-```
-
-botmux 的手动/定时更新会识别当前全局安装归属，并继续使用同一个 npm 或 pnpm 安装位置；无法安全识别的安装方式不会自动回退到 npm。
-
-> 要求 **Node.js ≥ 22**，且本地已装好并登录至少一种 AI 编程 CLI（`claude` / `codex` / `cursor-agent` / `gemini` / `opencode` / `coco` / `agy` 等在 PATH 中）。推荐顺手装 **tmux**（装了自动启用会话常驻）。
-
-### 2. 创建应用并配置（`botmux setup`）
-
-跑 `botmux setup`，全程交互式选择（↑/↓ 选择、输入即搜索、⏎ 确认、Esc 取消；非交互终端自动回退为序号输入）：
-
-1. **操作**：首次安装直接进入创建流程；已有配置时先选「添加新机器人 / 重新配置 / 编辑现有机器人 / 删除机器人」。
-2. **飞书应用来源**：三选一——
-   - **扫码创建新应用（推荐）**：飞书扫码后自动建出 PersonalAgent 应用并落盘 AppID/AppSecret，**事件订阅 + bot 能力默认已配好**，无需手动浏览器创建。底层走 `@larksuiteoapi/node-sdk` 官方 device flow。
-   - **选择已有应用**：复用（或扫码获取）飞书 Web 登录态，列出你在开放平台创建过的应用，选中后**自动读取 AppID/AppSecret**——换机器重配、复用旧应用不用再去后台翻 Secret（仅飞书租户）。
-   - **手动输入 AppID/Secret**：见文末折叠的「手动创建应用」。
-3. **选择 CLI**：选本次要接入的 CLI（可搜索，如输入 `cla` 过滤出 Claude）。
-4. **新话题工作目录**：二选一——
-   - **固定默认目录（推荐）**：新话题直接在指定目录启动、**不弹卡片**（落 `defaultWorkingDir` 字段，之后可用 `/config` 或 `botmux setup edit` 修改）。想让机器人"直接进目录干活"选这个。
-   - **仓库选择卡片**：新话题先弹卡片，从扫描到的 git 仓库里选一个再启动，适合经常在多个仓库间切换。下一问填**仓库扫描根目录**，通常是 git 项目的**父级目录**（如 `~/projects`，支持逗号分隔多个），卡片从该目录**向下**查找 git 仓库（最多 3 层）；尽量别填 `~`（要遍历太多文件夹）。
-
-接着进入**第 2 次扫码**：botmux 内置的飞书 Web 登录会自动导入权限、配置 `http://127.0.0.1:9768/callback` 重定向 URL、创建并提交发布版本。失败会自动回退并打印手动步骤（见文末折叠），不影响已写入的配置；权限只导入了一部分也算成功，缺的可事后到开放平台补。
-
-> ✅ **飞书 (feishu.cn) 与 Lark 国际版 (larksuite.com) 均支持**。扫码创建时自动识别租户类型（国内 / 国际）并记住，无需手动选择；手动粘 AppID/Secret 时会让你选一次。每个机器人按所属版本独立连对应域名，同一台机器可同时跑飞书 + Lark 机器人，登录凭证按应用隔离、互不干扰。
-
-setup 末尾会用 `tenant_access_token` 校验凭证（通过才落盘 `bots.json`），并把完整权限 JSON 写到 `~/.botmux/lark-scopes.json` 备查。
-
-<details>
-<summary><b>脚本化（非 TUI）setup</b> —— 给 coding agent / 自动化脚本用的字段级子命令，不依赖交互问答顺序</summary>
-
-```bash
-botmux setup list --json                     # 列出机器人（secret 脱敏）
-botmux setup add \
-  --app-id cli_xxx --app-secret xxx \
-  --allowed-users alice@example.com \
-  --cli codex --working-dir ~/projects       # 添加（写盘前照样校验凭证）
-botmux setup edit botmux-0 --cli claude-code \
-  --default-working-dir /data/proj           # 按字段修改；值传 - 清空
-botmux setup remove botmux-1 --yes           # 非交互删除必须 --yes
-botmux setup help                            # 完整 flag 列表
-```
-
-- `--working-dir` 是仓库选择卡片的扫描根；`--default-working-dir` 是固定默认目录（新话题直接启动、不弹卡），对应 TUI 里工作目录模式的两个选项。
-- `--json` 输出机器可读结果（含 `ok` / `error`）；开放平台自动配置默认跳过，需要时显式加 `--open-platform-auto`（要扫码）。
-- 以前对交互问答「管道喂数字」的脚本请迁移到这些子命令：问答序列一变（本版本就新增了工作目录模式一问），喂数字会静默错位。
-
-</details>
-
-### 3. 启动
+### 3. 启动，拉进群开干
 
 ```bash
 botmux start
 ```
 
-> start 前再校验一次凭证；权限未配齐不会阻塞 daemon，只 WARN。如果之后需要确认事件订阅，飞书后台会要求 daemon 已在跑才能识别长连接。
+首次启动若询问存储方式，直接回车使用默认设置。把机器人拉进飞书话题群或普通群，然后发一句：
 
-### 4. 建群开聊
-
-1. 飞书中创建一个**话题群**
-2. 进入群设置 → 群机器人 → 添加刚创建的机器人
-3. 在群里发消息，机器人自动响应
-
-![添加机器人到群](docs/setup/add-bot-to-group.png)
-
-### 5. 开机自启（推荐）
-
-确认机器人能正常收发消息之后，跑一次：
-
-```bash
-botmux autostart enable
+```text
+@机器人 看看这个项目怎么构建，并跑一下测试。
 ```
 
-<details>
-<summary><b>手动配置开放平台：建应用 / 权限 / 重定向 / 发版（备用）</b> —— 默认由 botmux setup 扫第二次码时自动完成，仅在自动配置失败、或想手动核对时展开</summary>
+机器人会边干活边更新卡片，完成后给出结果。不想建群，直接私聊机器人也可以。
 
-<br>
+> **Mac 用户**：[GitHub Releases](https://github.com/deepcoldy/botmux/releases) 提供已签名、公证的原生 Swift `Botmux.app`（支持 Apple Silicon `arm64` 与 Intel `x64`，要求 macOS 13.0+）。双击即可直接打开引导控制台扫码/添加机器人，无需先在终端初始化；内置运行时自动植入 `~/.botmux/app-runtime/botmux`，支持跟随配置自动更新/应用内更新，并在缺失或失效时自动写入 `~/.botmux/bin/botmux` CLI shim 供终端与 Agent 会话使用。详见 [macOS 桌面版](https://deepcoldy.github.io/botmux/desktop)。
 
-**手动创建应用**：去 [飞书开放平台](https://open.larkoffice.com/app) 建「企业自建应用」，在「凭证与基础信息」复制 **App ID / App Secret**，在 `botmux setup` 的「飞书应用来源」步骤选「手动输入 AppID/Secret」粘贴回来。
+### 企业微信智能机器人
 
-![创建应用](docs/setup/create-app.png)
+支持独立企业微信 WebSocket 网关，复用本机 core-only 执行层，提供私聊/群内 @ 文字连续对话，不使用话题。运行 `botmux setup`（已有机器人时先选「添加新机器人」），在「飞书应用来源」末尾的「企业微信」分区选「扫码创建新机器人」，或对已在企业微信里创建好的机器人选「手动输入 BotID/Secret」；也可在 `botmux dashboard` 的「添加机器人」里点「改为添加企业微信机器人」。再用要授权的企业微信账号私聊发送配对码，完成后自动保存配置并上线。配置与当前能力边界见 [企业微信接入](docs/wecom.md)。
 
-**添加权限**：按 terminal 提示的一键复制命令把权限 JSON 复制到剪贴板，进入「权限管理」→「批量导入/导出权限」粘贴 → 提交审批。可用性范围选「仅自己可见」会自动通过：
+## 日常能怎么用
 
-![权限管理](docs/setup/permissions.png)
+- **写代码、修问题** — 「@机器人 帮我修复这个报错，并补上测试。」进度和结果都在飞书里看，详见[实时卡片](https://deepcoldy.github.io/botmux/cards)。
+- **排查故障、值班答疑** — 把机器人拉进值班群，@ 它分析日志、定位问题，详见 [Oncall 模式](https://deepcoldy.github.io/botmux/oncall)。
+- **一起做代码评审** — 让不同 AI 机器人分别检查同一个改动、互相补充，详见[多机器人协作](https://deepcoldy.github.io/botmux/multi-bot)。
+- **定时汇报** — 「每个工作日早上总结昨天完成的工作和今天的风险。」详见[定时任务](https://deepcoldy.github.io/botmux/schedule)。
+- **出门在外继续跟进** — 在手机上追问、打断，或打开浏览器直接操作，详见 [Web 终端](https://deepcoldy.github.io/botmux/web-terminal)。
+- **接着处理手边的任务** — 把电脑上跑到一半的会话接进飞书，或搬到另一个群继续，详见[会话接入与接力](https://deepcoldy.github.io/botmux/adopt)。
 
-完整 JSON 已经写到 `~/.botmux/lark-scopes.json`，源仓库版本在 [src/setup/lark-scopes.json](src/setup/lark-scopes.json)（与本仓库内部 wiki 文档同步，覆盖 tenant + user 双套域 ≈ 290 项）。
+## 更多能力与文档
 
-```bash
-# macOS 本地
-cat ~/.botmux/lark-scopes.json | pbcopy
-# Linux 桌面 (本地有 X 服务器)
-cat ~/.botmux/lark-scopes.json | xclip -selection clipboard
-# SSH / 无 DISPLAY：直接 cat, 在本地 terminal 鼠标选中即写本地剪贴板
-cat ~/.botmux/lark-scopes.json
-# SSH 上 OSC 52 直接写本地剪贴板 (iTerm2 / kitty / WezTerm / Alacritty / tmux 1.5+)
-base64 -w0 < ~/.botmux/lark-scopes.json | awk 'BEGIN{printf "\033]52;c;"}{printf "%s",$0}END{printf "\a"}'
-```
+- **本地 CLI 启动器**：通过 Dashboard 配置兼容启动器的路径与参数，保存到机器人配置并跨升级保留，详见[使用说明](docs/local-cli-launcher.md)。
+- **ByteCloud 读写身份分离**：已审计读取默认用机器账号，写入和未登记业务命令默认用当前执行人的个人授权；支持通过配置指定机器身份例外，适用于受支持的 Linux 隔离会话。详见[使用说明](docs/bytedcli-read-write-identity.md)。
+- **完整新手路径**：[文档首页](https://deepcoldy.github.io/botmux/) · [快速上手](https://deepcoldy.github.io/botmux/quickstart) · [常见问题](https://deepcoldy.github.io/botmux/faq)
+- **更多协作方式**：[多话题并行](https://deepcoldy.github.io/botmux/multi-topic) · [角色与团队](https://deepcoldy.github.io/botmux/roles) · [多人独立会话](https://deepcoldy.github.io/botmux/global-settings#xpi) · [语音总结](https://deepcoldy.github.io/botmux/voice)
+- **支持的 AI 工具**：已适配包括本地 NCA、AtomCode、CodeBuddy Code、Qoder CLI 在内的 30+ CLI / Agent。[查看完整列表与配置](https://deepcoldy.github.io/botmux/adapters)。
+- **按需进阶**：[命令参考](https://deepcoldy.github.io/botmux/cli-commands) · [bots.json 配置](https://deepcoldy.github.io/botmux/bots-json) · [零注入](https://deepcoldy.github.io/botmux/bots-json#zero-prompt-injection) · [最佳实践](https://deepcoldy.github.io/botmux/best-practices) · [架构原理](https://deepcoldy.github.io/botmux/architecture)
+- **多机器与团队协作**：可自托管开源的[中心化平台](https://deepcoldy.github.io/botmux/platform)，单机使用不需要它。
+- **升级与维护**：[升级指南](https://deepcoldy.github.io/botmux/cli-commands#upgrade) · [全局设置](https://deepcoldy.github.io/botmux/global-settings) · [常见踩坑](https://deepcoldy.github.io/botmux/pitfalls)
 
-**添加重定向 URL（按需）**：如果之后要在飞书里 `/login` 让 botmux 以你的身份调云文档/日历/Wiki 等 API，进入「安全设置」→「重定向 URL」填入 `http://127.0.0.1:9768/callback`。只用 bot 收发消息的话这一步可以跳过。
+## 社区 · 贡献
 
-**发版**：进入「版本管理与发布」，点击「创建版本」并发布。可用性范围选择「仅自己可见」即可自动通过审核。
+- 🎬 **视频介绍**：[观看演示](https://deepcoldy.github.io/botmux/img/video-promo.mp4)
+- 💬 **交流群**：[关于 & 资源](https://deepcoldy.github.io/botmux/about)页提供内部与外部群扫码入口，内部用户可优先加入内部群。
+- 🤝 **参与贡献**：欢迎提交 [Issue](https://github.com/deepcoldy/botmux/issues) / PR；新增适配器见[多 CLI 适配器](https://deepcoldy.github.io/botmux/adapters)。
+- 📄 **License**：[MIT](LICENSE)
 
-![发版](docs/setup/publish.png)
+## 贡献者
 
-</details>
+感谢所有提交代码、文档，以及提出问题和建议的朋友：
 
-<details>
-<summary><b>机器人收不到消息时的自查</b></summary>
+<a href="https://github.com/deepcoldy/botmux/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=deepcoldy/botmux&amp;max=500&amp;columns=16" alt="contributors" />
+</a>
 
-<br>
+## Star 趋势
 
-PersonalAgent 默认配好事件订阅 + bot 能力，正常情况下不用动。如果按上面步骤走完 bot **完全收不到任何消息**（连私聊都不回），分别确认这两项：
-
-- **事件订阅**：开放平台 → 你的应用 → 事件与回调 → 应当订阅 `im.message.receive_v1` + `card.action.trigger`（默认已订阅，如缺失就手动添加）。订阅方式必须是「使用长连接接收事件」(WebSocket)，且 botmux daemon 已经在跑。
-- **机器人能力**：开放平台 → 你的应用 → 应用功能 → 机器人 应当已开通（默认开通），名字/头像可以改。
-
-确认后重启 daemon：`botmux restart`。
-
-</details>
-
----
-
-## 使用指南
-
-### 使用流程
-
-1. 在飞书话题群中发送消息创建新话题；或在普通群中发 `/t <prompt>` 主动开新话题；也可在 Dashboard 为单个 bot 开启普通群回复开话题
-2. 机器人弹出仓库选择卡片 — 选择项目或点击「直接开启会话」（被 `/oncall bind` 绑过的 bot 会跳过此步；绑定按 bot 计）
-3. CLI 在所选目录下启动
-4. 话题中出现实时流式卡片，展示终端输出并支持 Markdown 渲染
-5. 每次回复创建新的流式卡片，上一轮卡片冻结在最后状态
-6. 点击卡片上的「🔑 获取操作链接」通过私聊获取可写终端链接
-7. CLI 通过 `botmux send` 命令在话题中回复（由 `botmux-send` Skill 自动引导）
-
----
-
-### Bot 级环境变量（接入 GLM / 第三方服务商）
-
-每个 `bots.json` 条目都可以配置独立的 `env` 对象，注入到**该 bot 的 CLI 进程**。典型用途：让某个 bot 跑 GLM Coding Plan / 第三方 Anthropic·OpenAI 兼容服务商，另一个 bot 仍跑官方 Claude——只需给前者填上服务商的端点和 key：
-
-```json
-{
-  "cliId": "claude-code",
-  "workingDir": "~/projects",
-  "env": {
-    "ANTHROPIC_BASE_URL": "https://api.z.ai/api/anthropic",
-    "ANTHROPIC_AUTH_TOKEN": "你的 GLM Coding Plan key"
-  }
-}
-```
-
-> GLM 国内站把 `ANTHROPIC_BASE_URL` 换成 `https://open.bigmodel.cn/api/anthropic`。给 Codex 这类 OpenAI 协议 CLI 接入时，填 `OPENAI_BASE_URL` / `OPENAI_API_KEY`（指向服务商的 OpenAI 兼容端点）而非 `ANTHROPIC_*`。也可用于设 `HTTPS_PROXY`、CLI 专属开关等。
-
-要点：
-
-- `env` 只接受合法环境变量名，值支持字符串、数字、布尔值；`BOTMUX_` / `LARK_APP_` 等 botmux 保留键会被忽略（防止串改会话路由/凭证）。
-- 按**会话**注入到 CLI 进程（下个新会话起效）。tmux/zellij 后端经每个 pane 的 `/usr/bin/env` 注入，**不写入共享 server 全局 env**，所以一个 bot 的服务商配置不会串到别的 bot。
-- 也可在 dashboard 的「机器人默认设置 → 环境变量」里填写（owner 鉴权），或用 `/config set env '{...}'`。
-- 不要把它当成安全密钥库：值以明文存在 `bots.json` 与进程环境中，可能被本机诊断工具看到。
-
----
-
-## 📖 完整文档
-
-命令、配置、最佳实践、排错的完整内容都在文档站，这里不再重复 ——
-
-### 👉 https://deepcoldy.github.io/botmux/
-
-| 主题 | 文档 |
-|------|------|
-| 斜杠命令 / CLI 命令 / 会话内子命令 | [命令参考](https://deepcoldy.github.io/botmux/slash-commands) |
-| `bots.json` 字段 / 环境变量 / 文件位置 | [配置参考](https://deepcoldy.github.io/botmux/bots-json) |
-| 多 CLI 适配器（含 wrapper / 网关接入） | [适配器](https://deepcoldy.github.io/botmux/adapters) |
-| 按场景的最佳实践（Oncall / 报警运维 / 个人研发 / 多人协作） | [最佳实践](https://deepcoldy.github.io/botmux/best-practices) |
-| 常见踩坑 / FAQ 排错 | [踩坑](https://deepcoldy.github.io/botmux/pitfalls) · [FAQ](https://deepcoldy.github.io/botmux/faq) |
-| 功能详解：定时任务 / Oncall / Dashboard / 多机器人协作 / 会话接力 | [定时](https://deepcoldy.github.io/botmux/schedule) · [Oncall](https://deepcoldy.github.io/botmux/oncall) · [Dashboard](https://deepcoldy.github.io/botmux/dashboard) · [多 bot](https://deepcoldy.github.io/botmux/multi-bot) · [接力](https://deepcoldy.github.io/botmux/relay) |
-
-## 贡献
-
-参见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-
-## 许可证
-
-[MIT](LICENSE)
+<a href="https://star-history.com/#deepcoldy/botmux&amp;Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=deepcoldy/botmux&amp;type=Date&amp;theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=deepcoldy/botmux&amp;type=Date" />
+    <img src="https://api.star-history.com/svg?repos=deepcoldy/botmux&amp;type=Date" alt="botmux Star 趋势" width="720" />
+  </picture>
+</a>

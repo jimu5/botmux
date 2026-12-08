@@ -1,0 +1,196 @@
+#!/usr/bin/env node
+// Fleet supervisor entry (the `__supervisor` self-re-exec target, and the Node
+// `dist/index-supervisor.js` script). Replaces pm2's God daemon: it owns the
+// long-lived process that spawns + monitors every bot's daemon. Boot persistence
+// stays with systemd/launchd, which run `botmux start` → this supervisor.
+//
+// Same boot hygiene as index-daemon: scrub any session-scoped env a parent may
+// have leaked, so children don't inherit a stale identity.
+
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { lstatSync, rmSync } from 'node:fs';
+import { installStdioEpipeGuard } from './utils/stdio-epipe-guard.js';
+import {
+  scrubClaudeSessionMarkerEnv,
+  scrubInvokerTerminalEnv,
+  scrubSessionCliHomeEnv,
+  scrubSessionTurnMarkerEnv,
+  scrubWorkflowWorkerEnv,
+  stripDashboardH5Env,
+  stripPeerForwardEnv,
+} from './utils/child-env.js';
+import { scrubDetachedRestartEnvRefresh } from './core/restart-env-refresh.js';
+import { resolveBotmuxDataDir } from './core/data-dir.js';
+
+installStdioEpipeGuard();
+
+const configDir = join(homedir(), '.botmux');
+
+// The supervisor deliberately does NOT wholesale-load ~/.botmux/.env: that file
+// carries the Dashboard-only Feishu H5 login family, and the supervisor is not
+// its consumer (the dashboard reloads it itself via index-dashboard.ts). Any
+// INHERITED copy still has to go, because resolveFleetDaemonEnv() below spreads
+// this process's env into every supervised member — an unstripped secret would
+// sit in this long-lived process for its whole life and ride into every bot
+// daemon (which then strips it again at its own boot).
+//
+// This also cuts the ambient-env inheritance path into the dashboard
+// (supervisor is its parent; daemon is not). That's intentional: aligned
+// with the long-standing scrubPm2CallerEnv convention on the pm2 path; the
+// supervisor form never had this boundary before. The documented channel
+// remains ~/.botmux/.env — the dashboard loads that file itself.
+stripDashboardH5Env(process.env);
+stripPeerForwardEnv(process.env);
+// A supervisor is never a session (mirror index-daemon): a `botmux
+// start/restart` issued from inside a bot session leaks that session's
+// identity/capabilities into this long-lived process, and
+// resolveFleetDaemonEnv() bakes whatever remains here into every daemon
+// child's starting env for the supervisor's whole lifetime. Match
+// index-daemon.ts's boot scrub exactly (rather than a hand-picked subset of
+// keys) so this boundary can't silently fall behind the next key added there.
+scrubSessionTurnMarkerEnv(process.env);
+scrubSessionCliHomeEnv(process.env);
+scrubClaudeSessionMarkerEnv(process.env);
+scrubWorkflowWorkerEnv(process.env);
+scrubInvokerTerminalEnv(process.env);
+process.env.TERM = 'xterm-256color';
+scrubDetachedRestartEnvRefresh(process.env);
+
+async function main(): Promise<void> {
+  const { FleetSupervisor } = await import('./core/fleet-supervisor.js');
+  const {
+    fleetStatePath,
+    fleetDistDir,
+    fleetLogDir,
+    fleetCommandPath,
+    fleetCommandResultsPath,
+    resolveFleetBots,
+    resolveFleetMembers,
+    resolveFleetDaemonEnv,
+    resolveWecomGroup,
+    resolveDingtalkGroup,
+    fleetDaemonNodeArgs,
+  } = await import('./core/fleet-runtime.js');
+  const { drainFleetCommands, recordFleetCommandResult } = await import('./core/fleet-command-queue.js');
+  const { logger } = await import('./utils/logger.js');
+  const { FLEET_DAEMON_KILL_TIMEOUT_MS } = await import('./core/shutdown-budgets.js');
+
+  const log = (m: string) => logger.info(`[supervisor] ${m}`);
+  const daemonEnv = resolveFleetDaemonEnv();
+
+  // Every supervised member: the bot daemons from bots.json PLUS the dashboard,
+  // then one member per WeCom connection whose desired state is `running` (none
+  // without WeCom configuration). The dashboard is always present (mirrors the
+  // old pm2 ecosystem, which always pushed a botmux-dashboard app), so the
+  // supervisor stays up to run it even with zero bots configured — that's
+  // exactly the state where an operator opens the dashboard to add their first
+  // bot.
+  const members = resolveFleetMembers({ baseEnv: daemonEnv, log });
+  const botCount = resolveFleetBots().length;
+  const wecomCount = members.filter((m) => m.group === 'wecom').length;
+  const dingtalkCount = members.filter((m) => m.group === 'dingtalk').length;
+
+  const supervisor = new FleetSupervisor({
+    statePath: fleetStatePath(),
+    distDir: fleetDistDir(),
+    daemonEnv,
+    cwd: configDir,
+    daemonNodeArgs: fleetDaemonNodeArgs(),
+    logDir: fleetLogDir(),
+    killTimeoutMs: FLEET_DAEMON_KILL_TIMEOUT_MS,
+    log,
+    // WeCom connections can be added, started and stopped while the supervisor
+    // runs: start-member / stop-member and the SIGHUP reconcile re-read them.
+    resolveGroup: group => {
+      const resolution = group === 'dingtalk' ? resolveDingtalkGroup(daemonEnv) : resolveWecomGroup(daemonEnv);
+      for (const note of resolution.notes) log(`${group}: ${note}`);
+      return resolution;
+    },
+    onMemberCommandResult: (result) => {
+      try {
+        recordFleetCommandResult(fleetCommandResultsPath(), result);
+      } catch (err) {
+        logger.warn(`[supervisor] could not record ${result.op} ${result.name}: ${err instanceof Error ? err.message : err}`);
+      }
+    },
+  });
+
+  let shuttingDown = false;
+  const shutdown = async (sig: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info(`[supervisor] ${sig} → stopping fleet`);
+    await supervisor.stopAll();
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+
+  // SIGHUP = "drain the single-bot command queue" (start-bot / stop-bot, and
+  // start-member / stop-member for WeCom connections), then reconcile the WeCom
+  // members with their configuration and desired state. The CLI enqueues a
+  // command under the fleet lock then signals us; we own the daemon children so
+  // we perform the spawn/stop. Serialized so overlapping SIGHUPs (or one
+  // arriving mid-drain) can't interleave two drains.
+  //
+  // The queue goes first: a stop-member for a connection just set to `stopped`
+  // is answered by actually stopping it, and the reconcile then removes its row.
+  // Without any WeCom configuration the reconcile resolves no members and holds
+  // none, so it changes nothing.
+  let draining = false;
+  let drainAgain = false;
+  const drain = async () => {
+    if (shuttingDown) return;
+    if (draining) { drainAgain = true; return; }
+    draining = true;
+    try {
+      do {
+        drainAgain = false;
+        const commands = drainFleetCommands(fleetCommandPath());
+        if (commands.length > 0) {
+          logger.info(`[supervisor] SIGHUP → draining ${commands.length} command(s)`);
+          await supervisor.drainCommands(commands);
+        }
+        await supervisor.reconcileGroup('wecom');
+        await supervisor.reconcileGroup('dingtalk');
+      } while (drainAgain);
+    } finally {
+      draining = false;
+    }
+  };
+  process.on('SIGHUP', () => void drain());
+
+  // Leave the caller's cgroup before forking any member (core/fleet-scope.ts):
+  // a fleet started from inside a bot session must not die with its scope.
+  const { moveSupervisorIntoFleetScope } = await import('./core/fleet-scope.js');
+  const scope = moveSupervisorIntoFleetScope();
+  if (scope.action === 'moved') logger.info(`[supervisor] moved out of ${scope.from} into ${scope.to}`);
+  else if (scope.action === 'failed') logger.warn(`[supervisor] staying in ${scope.unit}: could not create an own systemd scope (${scope.reason})`);
+  else if (scope.action === 'unsupported' && process.platform === 'linux') logger.info(`[supervisor] no own systemd scope: ${scope.reason}`);
+
+  logger.info(`[supervisor] starting fleet: ${botCount} bot(s) + dashboard${process.env.BOTMUX_TOPIC_SEARCH === '0' ? '' : ' + topic-index'}${wecomCount > 0 ? ` + ${wecomCount} wecom connection(s)` : ''}${dingtalkCount > 0 ? ` + ${dingtalkCount} dingtalk connection(s)` : ''}`);
+  if (!supervisor.start(members)) {
+    // Another live supervisor already owns the fleet (two `botmux start`s
+    // overlapped, e.g. the autostart watchdog and a slow first start). It keeps
+    // supervising; this duplicate has spawned nothing and simply leaves.
+    process.exit(0);
+  }
+  if (process.env.BOTMUX_TOPIC_SEARCH === '0') {
+    const directory = join(resolveBotmuxDataDir(), 'topic-search');
+    try {
+      const stat = lstatSync(directory);
+      if (stat.isDirectory() && !stat.isSymbolicLink()) {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) logger.warn(`[supervisor] topic-index cleanup failed: ${String(error)}`);
+    }
+  }
+  // Keep the process alive supervising; children + timers hold the event loop.
+}
+
+main().catch((err) => {
+  console.error(`[supervisor] fatal: ${err instanceof Error ? err.message : err}`);
+  process.exit(1);
+});

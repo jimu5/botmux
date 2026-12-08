@@ -2,7 +2,7 @@
  * Tests for TmuxBackend's shell-wrapped CLI launch.
  *
  * The design (see tmux-backend.ts spawn() else branch):
- *   tmux new-session ... -- <shell> <shellFlags> -c <SCRIPT> _ <cwd> KEY=VAL... bin args...
+ *   tmux new-session ... -- /usr/bin/env DISABLE_AUTO_UPDATE=true <shell> <shellFlags> -c <SCRIPT> _ <cwd> KEY=VAL... bin args...
  *
  * Goal: give the CLI an environment that matches "user opens a terminal and
  * runs the CLI by hand" — PATH / NVM / PNPM / mise / etc. come from the
@@ -16,20 +16,259 @@
  *
  * SCRIPT also `cd`s back to the requested cwd before exec, so a stray `cd`
  * in the user's rcfile doesn't drag the CLI's working directory away.
+ *
+ * Non-interactive startup: shellLaunchArgv() prepends
+ * `env DISABLE_AUTO_UPDATE=true` so the override is visible while the rcfile
+ * loads and prevents oh-my-zsh's update prompt. The wrapper unsets it again
+ * before launching the CLI, preserving the CLI's normal environment.
  */
 import { describe, it, expect, afterEach } from 'vitest';
-import { existsSync, mkdtempSync, writeFileSync, chmodSync, rmSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import * as tmuxBackend from '../src/adapters/backend/tmux-backend.js';
+import { PtyBackend } from '../src/adapters/backend/pty-backend.js';
+import { isBunRuntime } from './helpers/ts-runner.js';
+import { buildWrappedLaunch } from '../src/setup/cli-selection.js';
+import { installAidenCodexShim } from '../src/services/aiden-codex-shim.js';
+import { ALL_CLI_IDS, createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import {
   buildBotmuxEnvAssignments,
   buildDebugKeepShellScript,
   DIAGNOSTIC_SHELL_SCRIPT,
+  NON_INTERACTIVE_SHELL_ENV,
   resolveUserShell,
   resolveShellOverride,
-  SHELL_WRAPPER_SCRIPT,
+  shellWrapperScript,
+  shellLaunchArgv,
+  shellCommandArgv,
 } from '../src/adapters/backend/tmux-backend.js';
+import { tmuxEnv } from '../src/setup/ensure-tmux.js';
+import { userSystemdBusEnv } from '../src/core/session-scope.js';
+
+type ShellKindUnderTest = 'bash' | 'zsh' | 'sh' | 'fish';
+
+describe('TraeX runtime and helper environment', () => {
+  it('forwards the current helper, snapshot root and ownership identity to the pane', () => {
+    const out = buildBotmuxEnvAssignments({
+      TRAEX_CODE_MODE_HOST_PATH: '/snapshots/combo-a/traex-code-mode-host',
+      BOTMUX_TRAEX_SNAPSHOT_DIR: '/snapshots',
+      BOTMUX_TRAEX_OCCUPANT_ID: 'occupant-a',
+      BOTMUX_TRAEX_DOMAIN_KEY: 'domain-a',
+    });
+    expect(out).toEqual(expect.arrayContaining([
+      'TRAEX_CODE_MODE_HOST_PATH=/snapshots/combo-a/traex-code-mode-host',
+      'BOTMUX_TRAEX_SNAPSHOT_DIR=/snapshots',
+      'BOTMUX_TRAEX_OCCUPANT_ID=occupant-a',
+      'BOTMUX_TRAEX_DOMAIN_KEY=domain-a',
+    ]));
+  });
+});
+
+describe('host session scope reaches the pane', () => {
+  it.each(['thread', 'chat', undefined])('passes host scope %s and rejects inherited or configured replacements', (scope) => {
+    const dir = mkdtempSync(join(tmpdir(), 'session-scope-pane-'));
+    try {
+      const result = spawnSync('/bin/sh', [
+        '-c', shellWrapperScript(dir), '_', dir,
+        ...buildBotmuxEnvAssignments(
+          { BOTMUX_SESSION_ID: 'fresh-session', BOTMUX_SESSION_SCOPE: scope },
+          { BOTMUX_SESSION_SCOPE: 'configured-stale' },
+        ),
+        '/bin/sh', '-c', 'printf "%s\\n%s\\n" "${BOTMUX_SESSION_SCOPE-unset}" "$BOTMUX_SESSION_ID"',
+      ], {
+        encoding: 'utf8',
+        env: { PATH: '/usr/bin:/bin', BOTMUX_SESSION_SCOPE: 'inherited-stale', BOTMUX_SESSION_ID: 'old-session' },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toBe(`${scope ?? 'unset'}\nfresh-session\n`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  const hasTmux = !spawnSync('tmux', ['-V']).error;
+  it.skipIf(!hasTmux)('replaces stale server scope for thread and chat panes and clears it for an unscoped pane', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'session-scope-tmux-'));
+    const socket = `bmx-scope-${process.pid}-${Date.now()}`;
+    // Keep the fence's private socket root: a hand-built env without
+    // TMUX_TMPDIR puts this server in the HOST socket directory.
+    const clientEnv = { PATH: process.env.PATH, HOME: dir, TMUX_TMPDIR: process.env.TMUX_TMPDIR };
+    const runTmux = (args: string[], env: NodeJS.ProcessEnv = clientEnv) => {
+      const result = spawnSync('tmux', ['-L', socket, ...args], { env, encoding: 'utf8', timeout: 10_000 });
+      expect(result.status, result.stderr || String(result.error ?? '')).toBe(0);
+    };
+    try {
+      runTmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'holder', '/bin/sleep', '60'],
+        { ...clientEnv, BOTMUX_SESSION_SCOPE: 'stale-server' });
+      const probe = join(dir, 'probe');
+      writeFileSync(probe, '#!/bin/sh\nprintf "%s\\n%s\\n" "${BOTMUX_SESSION_SCOPE-unset}" "$BOTMUX_SESSION_ID" > "$1"\ntmux -L "$2" wait-for -S "$3"\n', { mode: 0o755 });
+      for (const [index, scope] of ['thread', 'chat', undefined].entries()) {
+        const resultPath = join(dir, `result-${index}`);
+        const signal = `done-${index}`;
+        runTmux(['new-session', '-d', '-s', `probe-${index}`,
+          ...shellCommandArgv({ shell: '/bin/sh', flags: [] }, shellWrapperScript(dir), [
+            dir,
+            ...buildBotmuxEnvAssignments({ BOTMUX_SESSION_ID: `session-${index}`, BOTMUX_SESSION_SCOPE: scope }),
+            probe, resultPath, socket, signal,
+          ]),
+        ]);
+        runTmux(['wait-for', signal]);
+        expect(readFileSync(resultPath, 'utf8')).toBe(`${scope ?? 'unset'}\nsession-${index}\n`);
+      }
+    } finally {
+      spawnSync('tmux', ['-L', socket, 'kill-server'], { env: clientEnv, timeout: 10_000 });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('Aiden Codex pane launch', () => {
+  it.each(['high', 'xhigh', 'max', 'ultra'])('carries %s through wrapper selection, pane env and the executable shim', (effort) => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiden-pane-'));
+    try {
+      const realBin = join(dir, 'real codex');
+      writeFileSync(realBin, '#!/bin/sh\nprintf "%s\\n" "$@"\nprintf "shim-env=%s/%s/%s\\n" "${BOTMUX_AIDEN_CODEX_REAL_BIN-unset}" "${BOTMUX_AIDEN_CODEX_REASONING_EFFORT-unset}" "${BOTMUX_AIDEN_CODEX_PARENT_PATH-unset}"\nprintf "path=%s\\n" "$PATH"\n', { mode: 0o755 });
+      const shimDir = installAidenCodexShim(join(dir, 'shim with spaces'));
+      const fakeAiden = join(dir, 'aiden');
+      writeFileSync(fakeAiden, '#!/bin/sh\nshift 2\nexec codex \"$@\"\n', { mode: 0o755 });
+      const launch = buildWrappedLaunch('aiden x codex', ['--model', 'gpt-5.6-sol', '-c', `model_reasoning_effort="${effort}"`], b => b === 'aiden' ? fakeAiden : b, {
+        aidenCodexRealBin: realBin, aidenCodexShimDir: shimDir, childPath: '/usr/bin:/bin',
+      });
+      const result = spawnSync('/bin/sh', ['-c', shellWrapperScript(dir), '_', dir,
+        ...buildBotmuxEnvAssignments(launch.env), launch.bin, ...launch.args], {
+        encoding: 'utf8', env: { PATH: '/usr/bin:/bin', BOTMUX_AIDEN_CODEX_REAL_BIN: '/stale/codex', BOTMUX_AIDEN_CODEX_REASONING_EFFORT: 'low' },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const lines = result.stdout.trim().split('\n');
+      expect(lines.slice(0, 5)).toEqual(['-c', `model_reasoning_effort="${effort}"`, '--model', 'gpt-5.6-sol', 'shim-env=unset/unset/unset']);
+      expect(lines[5]).toMatch(/^path=.+/);
+      expect(lines[5]).not.toContain(shimDir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('delivers shell-env config overrides to the real codex through the pane env and shim', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiden-pane-cfg-'));
+    try {
+      const realBin = join(dir, 'real codex');
+      writeFileSync(realBin, '#!/bin/sh\ni=0\nfor a in "$@"; do printf "argv[%s]=<%s>\\n" "$i" "$a"; i=$((i+1)); done\n',
+        { mode: 0o755 });
+      const shimDir = installAidenCodexShim(join(dir, 'shim'));
+      // Simulate the worker's writeAidenShellConfigs persistence callback.
+      const cfgFile = join(shimDir, 'shell-configs');
+      writeFileSync(cfgFile, [
+        'shell_environment_policy.set.SESSION_DATA_DIR="/data dir/x"',
+        'shell_environment_policy.set.ZDOTDIR="/data/x/shell"',
+        'shell_environment_policy.set.BASH_ENV="/data/x/bash_env.sh"',
+      ].join('\n') + '\n', { mode: 0o600 });
+      const fakeAiden = join(dir, 'aiden');
+      writeFileSync(fakeAiden, '#!/bin/sh\nshift 2\nexec codex "$@"\n', { mode: 0o755 });
+      const launch = buildWrappedLaunch(
+        'aiden x codex',
+        [
+          '--no-alt-screen',
+          '-c', 'shell_environment_policy.set.SESSION_DATA_DIR="/data dir/x"',
+          '-c', 'shell_environment_policy.set.ZDOTDIR="/data/x/shell"',
+          '-c', 'shell_environment_policy.set.BASH_ENV="/data/x/bash_env.sh"',
+          'resume', 'cid',
+        ],
+        b => b === 'aiden' ? fakeAiden : b,
+        {
+          aidenCodexRealBin: realBin,
+          aidenCodexShimDir: shimDir,
+          writeAidenShellConfigs: () => cfgFile,
+        },
+      );
+      // The config file PATH rides the same pane-env allowlist as the other
+      // shim settings.
+      const assigns = buildBotmuxEnvAssignments(launch.env)
+        .filter(a => a.startsWith('BOTMUX_AIDEN_CODEX_'));
+      expect(assigns.some(a => a.startsWith('BOTMUX_AIDEN_CODEX_SHELL_CONFIG_FILE='))).toBe(true);
+      const result = spawnSync('/bin/sh', ['-c', shellWrapperScript(dir), '_', dir,
+        ...buildBotmuxEnvAssignments(launch.env), launch.bin, ...launch.args], {
+        encoding: 'utf8',
+        env: { PATH: '/usr/bin:/bin' },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      const lines = result.stdout.trim().split('\n');
+      // All -c overrides are prepanded ahead of the resume subcommand; order of
+      // the distinct keys is reversed by the prepend but irrelevant to codex.
+      expect(lines.slice(0, 6)).toEqual([
+        'argv[0]=<-c>',
+        'argv[1]=<shell_environment_policy.set.BASH_ENV="/data/x/bash_env.sh">',
+        'argv[2]=<-c>',
+        'argv[3]=<shell_environment_policy.set.ZDOTDIR="/data/x/shell">',
+        'argv[4]=<-c>',
+        'argv[5]=<shell_environment_policy.set.SESSION_DATA_DIR="/data dir/x">',
+      ]);
+      expect(lines.slice(6)).toEqual([
+        'argv[6]=<--no-alt-screen>',
+        'argv[7]=<resume>',
+        'argv[8]=<cid>',
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('clears stale shim settings for unrelated panes', () => {
+    const result = spawnSync('/bin/sh', ['-c', shellWrapperScript('/tmp'), '_', tmpdir(), '/bin/sh', '-c',
+      'printf "%s/%s" "${BOTMUX_AIDEN_CODEX_REAL_BIN-unset}" "${BOTMUX_AIDEN_CODEX_REASONING_EFFORT-unset}"'], {
+      encoding: 'utf8', env: { PATH: '/usr/bin:/bin', BOTMUX_AIDEN_CODEX_REAL_BIN: '/stale/codex', BOTMUX_AIDEN_CODEX_REASONING_EFFORT: 'low' },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('unset/unset');
+  });
+});
+type ShellWrapperScriptForKind = (binDir: string, kind?: ShellKindUnderTest) => string;
+type DebugKeepShellScriptForKind = (shellPath: string, binDir: string, kind?: ShellKindUnderTest) => string;
+
+const shellWrapperScriptForKind: ShellWrapperScriptForKind = shellWrapperScript;
+const buildDebugKeepShellScriptForKind: DebugKeepShellScriptForKind = buildDebugKeepShellScript;
+
+function exportedScriptFactoryResult(exportNames: readonly string[], kind: ShellKindUnderTest): string | undefined {
+  for (const [name, candidate] of Object.entries(tmuxBackend)) {
+    if (!exportNames.includes(name)) continue;
+    if (typeof candidate !== 'function') continue;
+    const script = candidate(kind);
+    if (typeof script === 'string') return script;
+  }
+  return undefined;
+}
+
+function diagnosticShellScriptForKind(kind: ShellKindUnderTest): string {
+  return exportedScriptFactoryResult([
+    'diagnosticShellScript',
+    'buildDiagnosticShellScript',
+    'shellDiagnosticScript',
+  ], kind) ?? DIAGNOSTIC_SHELL_SCRIPT;
+}
+
+function firstExistingPath(paths: readonly string[]): string | undefined {
+  return paths.find(path => existsSync(path));
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+describe('buildBotmuxEnvAssignments() — CA bundle', () => {
+  it('forwards SSL_CERT_FILE per pane (it is deliberately not on the injected allowlist)', () => {
+    // The value reaches the pane through this per-pane injection, NOT through
+    // BOTMUX_INJECTED_ENV_KEYS — listing it there would also make every pane
+    // `unset` it and let daemon startup delete a user's own tmux server value.
+    const out = buildBotmuxEnvAssignments({ SSL_CERT_FILE: '/private/etc/ssl/cert.pem' });
+    expect(out).toContain('SSL_CERT_FILE=/private/etc/ssl/cert.pem');
+  });
+
+  it('omits SSL_CERT_FILE when the worker resolved none and the operator set none', () => {
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(a => a.startsWith('SSL_CERT_FILE='))).toBe(false);
+  });
+});
 
 describe('buildBotmuxEnvAssignments()', () => {
   it('forwards only the daemon-side keys; bare LARK_APP_* are NOT forwarded', () => {
@@ -44,11 +283,11 @@ describe('buildBotmuxEnvAssignments()', () => {
       IS_SANDBOX: '1',
       BOTMUX_LARK_APP_ID: 'cli_namespaced',
       BOTMUX_TURN_ID: 'om_turn',
+      BOTMUX_ORIGIN_CHANNEL_ID: 'ab'.repeat(32),
       // None of the rest should appear — those come from rcfile.
       PATH: '/usr/bin',
       HOME: '/home/u',
       NVM_BIN: '/home/u/.nvm/versions/node/v20/bin',
-      HTTP_PROXY: 'http://proxy:8080',
       LANG: 'en_US.UTF-8',
     });
     expect(out).toEqual([
@@ -58,9 +297,98 @@ describe('buildBotmuxEnvAssignments()', () => {
       'IS_SANDBOX=1',
       'BOTMUX_LARK_APP_ID=cli_namespaced',
       'BOTMUX_TURN_ID=om_turn',
+      `BOTMUX_ORIGIN_CHANNEL_ID=${'ab'.repeat(32)}`,
     ]);
     expect(out.some(s => s.startsWith('LARK_APP_ID='))).toBe(false);
     expect(out.some(s => s.startsWith('LARK_APP_SECRET='))).toBe(false);
+  });
+
+  it('forwards BOTMUX_OWNER_OPEN_ID so custom CLI wrappers see the session owner in tmux panes', () => {
+    // The worker injects the standard owner key alongside the legacy
+    // __OWNER_OPEN_ID; like every injected key it only reaches the pane via
+    // this allowlist.
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_OWNER_OPEN_ID: 'ou_owner',
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('BOTMUX_OWNER_OPEN_ID=ou_owner');
+    // Ownerless sessions (foreign-bot auto-create) don't set it → absent.
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(s => s.startsWith('BOTMUX_OWNER_OPEN_ID='))).toBe(false);
+  });
+
+  it('forwards BOTMUX_RUNTIME_BINDING_ID so a restarted CLI can prove its runtime scope (2026-11-23)', () => {
+    // spawnCli sets this per launch on childEnv, which only the pty backend
+    // inherits wholesale. On tmux it reaches the CLI solely through this
+    // allowlist, and the session-scoped hooks (`botmux session-ready`,
+    // `botmux __turn-idle-v2`) carry it back as the proof of WHICH runtime is
+    // signalling. Missing here, the daemon took nativeSignal()'s unbound path,
+    // which refuses an unsettled runtime: every `/restart` lost its SessionStart
+    // readiness signal, waited out the worker's 45s ready-gate fallback, and
+    // reported a restart timeout for a CLI that was already at its prompt.
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_RUNTIME_BINDING_ID: '7b1d2f64-0c2a-4d7e-9a11-5c0e2f8b3a44',
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('BOTMUX_RUNTIME_BINDING_ID=7b1d2f64-0c2a-4d7e-9a11-5c0e2f8b3a44');
+    // A launch with no binding (contract-less worker) must not forward a key at
+    // all: an empty or stale id would be a FALSE scope claim, worse than none.
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(s => s.startsWith('BOTMUX_RUNTIME_BINDING_ID='))).toBe(false);
+  });
+
+  it('forwards the host-resolved dispatch task-tree card switch into panes', () => {
+    // The file-sandboxed CLI cannot read ~/.botmux/config.json; the daemon
+    // projects the resolved value and it reaches the pane only because it is on
+    // the injected-keys allowlist. Removing it from the allowlist drops this.
+    const on = buildBotmuxEnvAssignments({ BOTMUX: '1', BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: 'true' });
+    expect(on).toContain('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED=true');
+    const off = buildBotmuxEnvAssignments({ BOTMUX: '1', BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED: 'false' });
+    expect(off).toContain('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED=false');
+    // A non-allowlisted BOTMUX_* knob is not forwarded just by sharing the prefix.
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1', BOTMUX_NOT_A_REAL_KNOB: 'x' }))
+      .not.toContain('BOTMUX_NOT_A_REAL_KNOB=x');
+  });
+
+  it('re-publishes the fenced-run marker so a tmux-family pane cannot derive the host user bus (issue #3174)', () => {
+    // tmuxEnv() strips EVERY BOTMUX* key from the tmux client/server env and the
+    // marker is not in BOTMUX_INJECTED_ENV_KEYS, so the pane can only recover it
+    // through this per-pane env(1) assignment.
+    const fencedWorkerEnv = { PATH: '/usr/bin', HOME: '/tmp/u', BOTMUX_FENCED_RUN: '1' };
+    const stripped = tmuxEnv(fencedWorkerEnv);
+    expect(stripped.BOTMUX_FENCED_RUN).toBeUndefined();
+    const assignments = buildBotmuxEnvAssignments(fencedWorkerEnv);
+    expect(assignments).toContain('BOTMUX_FENCED_RUN=1');
+
+    // Reconstruct the pane env the shell wrapper actually sees: the tmux server
+    // global (marker stripped) overlaid with the per-pane KEY=VAL assignments.
+    const paneEnv: NodeJS.ProcessEnv = { ...stripped };
+    for (const assignment of assignments) {
+      const eq = assignment.indexOf('=');
+      if (eq > 0) paneEnv[assignment.slice(0, eq)] = assignment.slice(eq + 1);
+    }
+    expect(paneEnv.BOTMUX_FENCED_RUN).toBe('1');
+    // Marker restored: no canonical /run/user/<uid>/bus derivation and no socket
+    // probe even when a host bus socket exists.
+    expect(userSystemdBusEnv({ env: paneEnv, isSocket: () => true })).toBeUndefined();
+
+    // Unfenced production panes never emit the marker.
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1', PATH: '/usr/bin' })
+      .some(s => s.startsWith('BOTMUX_FENCED_RUN='))).toBe(false);
+  });
+
+  it('forwards the reply-card usage visibility into persistent CLI panes', () => {
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_USAGE_DISPLAY: 'footer',
+      BOTMUX_SHOW_USAGE_QUOTA: 'false',
+      BOTMUX_REPLY_STYLE: JSON.stringify({ layout: false, theme: 'minimal' }),
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('BOTMUX_USAGE_DISPLAY=footer');
+    expect(out).toContain('BOTMUX_SHOW_USAGE_QUOTA=false');
+    expect(out).toContain('BOTMUX_REPLY_STYLE={"layout":false,"theme":"minimal"}');
+    expect(out).not.toContain('PATH=/usr/bin');
   });
 
   it('forwards CLAUDE_CODE_RESUME_TOKEN_THRESHOLD so the resume-summary bypass reaches the tmux pane (issue #62)', () => {
@@ -91,6 +419,39 @@ describe('buildBotmuxEnvAssignments()', () => {
     expect(buildBotmuxEnvAssignments({ BOTMUX: '1' }).some(s => s.startsWith('CJADK_INTERACTIVE='))).toBe(false);
   });
 
+  it('forwards only ebsd service metadata and credential file paths to the pane', () => {
+    const out = buildBotmuxEnvAssignments({
+      EBSD_BOTMUX_DIAG_ENDPOINT: 'https://gateway.example',
+      EBSD_BOTMUX_DIAG_TOKEN_FILE: '/run/secrets/diag-token',
+      EBSD_BOTMUX_BYTECLOUD_ACCESS_KEY_FILE: '/run/secrets/ak',
+      EBSD_BOTMUX_BYTECLOUD_SECRET_KEY_FILE: '/run/secrets/sk',
+      EBSD_BOTMUX_SUBJECT: 'botmux-ebsd@prod',
+      EBSD_BOTMUX_REPOSITORY_ROOT: '/srv/repos',
+      EBSD_NO_UPDATE_CHECK: '1',
+    });
+    expect(out).toEqual(expect.arrayContaining([
+      'EBSD_BOTMUX_DIAG_ENDPOINT=https://gateway.example',
+      'EBSD_BOTMUX_DIAG_TOKEN_FILE=/run/secrets/diag-token',
+      'EBSD_BOTMUX_BYTECLOUD_ACCESS_KEY_FILE=/run/secrets/ak',
+      'EBSD_BOTMUX_BYTECLOUD_SECRET_KEY_FILE=/run/secrets/sk',
+      'EBSD_BOTMUX_SUBJECT=botmux-ebsd@prod',
+      'EBSD_BOTMUX_REPOSITORY_ROOT=/srv/repos',
+      'EBSD_NO_UPDATE_CHECK=1',
+    ]));
+  });
+
+  // 适配器 spawnEnv 只写进 worker 的 childEnv；tmux / zellij / zmx 的 pane 不继承
+  // childEnv，只认这条白名单注入。漏登记 = 只有 PTY 后端生效：豆包的
+  // DOUBAO_CLI_NO_UPDATE_CHECK 曾因此在默认的 tmux 后端失效，每次启动都卡在
+  // 启动器的 `Update now? [Y/N]`，只能打开 Web 终端手动输 N。
+  it.each(ALL_CLI_IDS)('forwards every spawnEnv key of the %s adapter into the pane', (id) => {
+    const spawnEnv = createCliAdapterSync(id, '/usr/bin/true').spawnEnv ?? {};
+    const out = buildBotmuxEnvAssignments({ BOTMUX: '1', ...spawnEnv });
+    for (const [key, value] of Object.entries(spawnEnv)) {
+      expect(out).toContain(`${key}=${value}`);
+    }
+  });
+
   it('forwards list-bots API discovery flags so CLI bots list matches daemon behavior', () => {
     const out = buildBotmuxEnvAssignments({
       BOTMUX: '1',
@@ -103,7 +464,7 @@ describe('buildBotmuxEnvAssignments()', () => {
     expect(out).not.toContain('PATH=/usr/bin');
   });
 
-  it('forwards BOTMUX_READY_COMMAND so Hermes can release the first-prompt ready gate', () => {
+  it('forwards BOTMUX_READY_COMMAND so ready-hook CLIs can release the first-prompt ready gate', () => {
     const out = buildBotmuxEnvAssignments({
       BOTMUX: '1',
       BOTMUX_READY_COMMAND: '"/usr/local/bin/node" "/opt/botmux/dist/cli.js" session-ready',
@@ -111,6 +472,29 @@ describe('buildBotmuxEnvAssignments()', () => {
     });
     expect(out).toContain('BOTMUX_READY_COMMAND="/usr/local/bin/node" "/opt/botmux/dist/cli.js" session-ready');
     expect(out).not.toContain('PATH=/usr/bin');
+  });
+
+  it('forwards BOTMUX_STATUSLINE_CHAIN so `botmux statusline` inside the pane can chain the user statusLine', () => {
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_STATUSLINE_CHAIN: 'bash ~/.claude/statusline.sh',
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('BOTMUX_STATUSLINE_CHAIN=bash ~/.claude/statusline.sh');
+    expect(out).not.toContain('PATH=/usr/bin');
+  });
+
+  it('forwards only a Codex App bootstrap path and strips the retired shared-secret env', () => {
+    const retiredSharedSecret = 'A'.repeat(43);
+    const bootstrapPath = '/private/bot-home/control.bootstrap';
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_CODEX_APP_CONTROL_NONCE: retiredSharedSecret,
+      BOTMUX_CODEX_APP_CONTROL_BOOTSTRAP: bootstrapPath,
+    });
+    expect(out).toContain(`BOTMUX_CODEX_APP_CONTROL_BOOTSTRAP=${bootstrapPath}`);
+    expect(out.join(' ')).not.toContain(retiredSharedSecret);
+    expect(out.some(value => value.startsWith('BOTMUX_CODEX_APP_CONTROL_NONCE='))).toBe(false);
   });
 
   it('forwards Hermes profile paths so the pane and transcript reader use the same state DB', () => {
@@ -137,14 +521,98 @@ describe('buildBotmuxEnvAssignments()', () => {
     expect(out.every(s => !s.endsWith('=undefined'))).toBe(true);
   });
 
-  it('does NOT forward arbitrary env even when set (PATH, HTTP_PROXY, ...)', () => {
+  it('does NOT forward arbitrary env even when set (PATH, LANG, ...)', () => {
     const out = buildBotmuxEnvAssignments({
       PATH: '/should/not/leak',
-      HTTP_PROXY: 'http://should/not/leak',
       LANG: 'should-not-leak',
       BOTMUX: 'kept',
     });
     expect(out).toEqual(['BOTMUX=kept']);
+  });
+
+  // ── Proxy env forwarding (PROXY_ENV_KEYS) ──────────────────────────────────
+  it('forwards proxy vars (HTTP_PROXY, https_proxy, no_proxy, ...) so the CLI can dial the API', () => {
+    // Proxy vars are NOT in BOTMUX_INJECTED_ENV_KEYS (which drives tmux server
+    // scrubbing) — they're injected explicitly here so the pane reaches the
+    // upstream API even when the tmux server / shell rcfile has no proxy set.
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      HTTP_PROXY: 'http://proxy:8080',
+      https_proxy: 'http://proxy:8080',
+      no_proxy: 'localhost,127.0.0.1',
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('HTTP_PROXY=http://proxy:8080');
+    expect(out).toContain('https_proxy=http://proxy:8080');
+    expect(out).toContain('no_proxy=localhost,127.0.0.1');
+    expect(out).not.toContain('PATH=/usr/bin');
+  });
+
+  it('preserves empty-string proxy values (HTTP_PROXY=) as an explicit "no proxy" override', () => {
+    // An empty string is a deliberate value (unset the proxy), distinct from
+    // "not set at all" (undefined → skipped). Must survive as `HTTP_PROXY=`.
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      HTTP_PROXY: '',
+    });
+    expect(out).toContain('HTTP_PROXY=');
+  });
+
+  it('skips proxy keys whose value is undefined (no proxy configured)', () => {
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      SESSION_DATA_DIR: '/d',
+      // No proxy vars set at all.
+    });
+    expect(out).toEqual(['BOTMUX=1', 'SESSION_DATA_DIR=/d']);
+    expect(out.some(s => /^(HTTP_PROXY|HTTPS_PROXY|http_proxy|https_proxy|no_proxy|NO_PROXY|all_proxy|ALL_PROXY)=/.test(s))).toBe(false);
+  });
+
+  it('per-bot injectEnv proxy overrides the daemon-side proxy (appended last, so it wins)', () => {
+    // injectEnv is appended AFTER the botmux-managed + proxy keys, so a bot's
+    // own HTTPS_PROXY shadows the daemon-side one — last `KEY=VAL` on the argv
+    // wins under `/usr/bin/env`.
+    const out = buildBotmuxEnvAssignments(
+      { BOTMUX: '1', HTTPS_PROXY: 'http://daemon-proxy:8080' },
+      { HTTPS_PROXY: 'http://bot-proxy:3128' },
+    );
+    expect(out).toContain('HTTPS_PROXY=http://daemon-proxy:8080');
+    expect(out).toContain('HTTPS_PROXY=http://bot-proxy:3128');
+    // The per-bot value must come last so env(1) applies it last.
+    expect(out.indexOf('HTTPS_PROXY=http://bot-proxy:3128'))
+      .toBeGreaterThan(out.indexOf('HTTPS_PROXY=http://daemon-proxy:8080'));
+  });
+
+  // ── Workflow (v3 goal-mode) env forwarding (WORKFLOW_WORKER_ENV_KEYS) ──────
+  it('forwards workflow identity (BOTMUX_WORKFLOW / BOTMUX_GOAL_*) so a v3 worker on tmux sees the goal', () => {
+    // The PTY backend passed the full env, so it never needed this; the tmux
+    // backend forwards only allowlisted keys, and these live on their own table
+    // (not BOTMUX_INJECTED_ENV_KEYS). Without this loop a v3 worker on tmux
+    // loses its whole workflow env and the CLI can't see the goal.
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_WORKFLOW: '1',
+      BOTMUX_WORKFLOW_RUN_ID: 'run-123',
+      BOTMUX_GOAL_PATH: '/runs/run-123/goal.md',
+      BOTMUX_GOAL_ATTEMPT_DIR: '/runs/run-123/architect/attempts/001',
+      PATH: '/usr/bin',
+    });
+    expect(out).toContain('BOTMUX_WORKFLOW=1');
+    expect(out).toContain('BOTMUX_WORKFLOW_RUN_ID=run-123');
+    expect(out).toContain('BOTMUX_GOAL_PATH=/runs/run-123/goal.md');
+    expect(out).toContain('BOTMUX_GOAL_ATTEMPT_DIR=/runs/run-123/architect/attempts/001');
+    // Non-allowlisted env (PATH) still never leaks in.
+    expect(out).not.toContain('PATH=/usr/bin');
+  });
+
+  it('skips workflow keys whose value is undefined (a normal, non-workflow pane)', () => {
+    const out = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      SESSION_DATA_DIR: '/d',
+      // No BOTMUX_WORKFLOW / BOTMUX_GOAL_* set at all.
+    });
+    expect(out).toEqual(['BOTMUX=1', 'SESSION_DATA_DIR=/d']);
+    expect(out.some(s => /^(BOTMUX_WORKFLOW|BOTMUX_GOAL_|BOTMUX_V3_GOAL)/.test(s))).toBe(false);
   });
 
   it('preserves values with spaces, quotes, equals, newlines (argv array, no shell parsing)', () => {
@@ -215,6 +683,15 @@ describe('buildBotmuxEnvAssignments()', () => {
       .toEqual(['HTTPS_PROXY=http://127.0.0.1:7890']);
   });
 
+  it('builds independent provider env for sibling bots without cross-key leakage', () => {
+    const botA = buildBotmuxEnvAssignments({}, { OPENAI_API_KEY: 'key-a' });
+    const botB = buildBotmuxEnvAssignments({}, { OPENAI_API_KEY: 'key-b' });
+    expect(botA).toEqual(['OPENAI_API_KEY=key-a']);
+    expect(botB).toEqual(['OPENAI_API_KEY=key-b']);
+    expect(botA).not.toContain('OPENAI_API_KEY=key-b');
+    expect(botB).not.toContain('OPENAI_API_KEY=key-a');
+  });
+
   it('re-sanitizes injectEnv: drops botmux-reserved keys even if they sneak in', () => {
     const out = buildBotmuxEnvAssignments(
       { BOTMUX: '1' },
@@ -233,6 +710,174 @@ describe('buildBotmuxEnvAssignments()', () => {
     expect(buildBotmuxEnvAssignments({ BOTMUX: '1', SESSION_DATA_DIR: '/d' }))
       .toEqual(['BOTMUX=1', 'SESSION_DATA_DIR=/d']);
   });
+});
+
+describe('NON_INTERACTIVE_SHELL_ENV', () => {
+  it('includes DISABLE_AUTO_UPDATE=true (skip oh-my-zsh update in managed shell)', () => {
+    expect(NON_INTERACTIVE_SHELL_ENV).toContain('DISABLE_AUTO_UPDATE=true');
+  });
+
+  it('does not turn a prompt-mode shell into an unattended auto-update', () => {
+    expect(NON_INTERACTIVE_SHELL_ENV).not.toContain('DISABLE_UPDATE_PROMPT=true');
+  });
+
+  it('does not change git credential prompting for the managed CLI', () => {
+    expect(NON_INTERACTIVE_SHELL_ENV).not.toContain('GIT_TERMINAL_PROMPT=0');
+  });
+});
+
+describe('shellLaunchArgv()', () => {
+  it('prepends env(1) + non-interactive vars before shell + flags', () => {
+    const argv = shellLaunchArgv('/bin/zsh', ['-l', '-i']);
+    expect(argv).toEqual([
+      '/usr/bin/env',
+      ...NON_INTERACTIVE_SHELL_ENV,
+      '/bin/zsh',
+      '-l',
+      '-i',
+    ]);
+  });
+
+  it('works with no flags (sh-style)', () => {
+    const argv = shellLaunchArgv('/bin/sh', []);
+    expect(argv).toEqual([
+      '/usr/bin/env',
+      ...NON_INTERACTIVE_SHELL_ENV,
+      '/bin/sh',
+    ]);
+  });
+
+  it('works with a single flag (bash-style)', () => {
+    const argv = shellLaunchArgv('/bin/bash', ['-i']);
+    expect(argv).toEqual([
+      '/usr/bin/env',
+      ...NON_INTERACTIVE_SHELL_ENV,
+      '/bin/bash',
+      '-i',
+    ]);
+  });
+
+  it('keeps bash/zsh/sh rcfile flags unchanged while adding fish as an interactive launch shell', () => {
+    expect(shellLaunchArgv('/bin/bash', ['-i'])).toEqual([
+      '/usr/bin/env',
+      ...NON_INTERACTIVE_SHELL_ENV,
+      '/bin/bash',
+      '-i',
+    ]);
+    expect(shellLaunchArgv('/bin/zsh', ['-l', '-i'])).toEqual([
+      '/usr/bin/env',
+      ...NON_INTERACTIVE_SHELL_ENV,
+      '/bin/zsh',
+      '-l',
+      '-i',
+    ]);
+    expect(shellLaunchArgv('/bin/sh', [])).toEqual([
+      '/usr/bin/env',
+      ...NON_INTERACTIVE_SHELL_ENV,
+      '/bin/sh',
+    ]);
+    expect(shellLaunchArgv('/bin/fish', ['-i'])).toEqual([
+      '/usr/bin/env',
+      ...NON_INTERACTIVE_SHELL_ENV,
+      '/bin/fish',
+      '-i',
+    ]);
+  });
+
+  it('builds POSIX command argv with the _ sentinel and fish argv without it', () => {
+    const posix = shellCommandArgv({ shell: '/bin/bash', flags: ['-i'] }, 'SCRIPT', ['/work', 'BOTMUX=1', 'bin']);
+    expect(posix).toEqual([
+      '/usr/bin/env',
+      ...NON_INTERACTIVE_SHELL_ENV,
+      '/bin/bash',
+      '-i',
+      '-c',
+      'SCRIPT',
+      '_',
+      '/work',
+      'BOTMUX=1',
+      'bin',
+    ]);
+    const fish = shellCommandArgv({ shell: '/bin/fish', flags: ['-i'] }, 'SCRIPT', ['/work', 'BOTMUX=1', 'bin']);
+    expect(fish).toEqual([
+      '/usr/bin/env',
+      ...NON_INTERACTIVE_SHELL_ENV,
+      '/bin/fish',
+      '-i',
+      '-c',
+      'SCRIPT',
+      '/work',
+      'BOTMUX=1',
+      'bin',
+    ]);
+  });
+});
+
+describe('PtyBackend launchShell boundary', () => {
+  // bun 进程内 node-pty 对短命 `sh -c printf` 经常不回调 onData、立刻 onExit，
+  // buffer 为空（CI bun-test：Expected "DIRECT:cli-zero:arg-one", Received ""）。
+  // 同一断言的 bun 覆盖在 pty-backend-launch-shell.test.ts（mock spawn 参数）。
+  it.runIf(!isBunRuntime())('passes the requested CLI directly and ignores launchShell wrapping', async () => {
+    const backend = new PtyBackend();
+    try {
+      const output = await new Promise<string>((resolve) => {
+        let buffer = '';
+        backend.spawn('/bin/sh', ['-c', 'printf "DIRECT:%s:%s\\n" "$0" "$1"', 'cli-zero', 'arg-one'], {
+          cwd: tmpdir(),
+          cols: 80,
+          rows: 24,
+          env: { PATH: '/usr/bin:/bin' },
+          injectEnv: { BOTMUX: '1' },
+          launchShell: '/bin/fish',
+        });
+        backend.onData((data) => { buffer += data; });
+        backend.onExit(() => resolve(buffer));
+      });
+      expect(output).toContain('DIRECT:cli-zero:arg-one');
+    } finally {
+      backend.kill();
+    }
+  });
+});
+
+describe('shellLaunchArgv end-to-end (startup-only env lifecycle)', () => {
+  const hasEnvBin = existsSync('/usr/bin/env');
+  const hasBash = existsSync('/bin/bash');
+
+  it.skipIf(!hasEnvBin || !hasBash)(
+    'DISABLE_AUTO_UPDATE reaches the rcfile but not the final managed CLI',
+    () => {
+      // Plant a fake .bashrc that checks $DISABLE_AUTO_UPDATE. This emulates
+      // oh-my-zsh reading the legacy setting before deciding whether to prompt.
+      const dir = mkdtempSync(join(tmpdir(), 'bmx-env-rcfile-'));
+      try {
+        writeFileSync(join(dir, '.bashrc'),
+          `if [ "$DISABLE_AUTO_UPDATE" = "true" ]; then\n` +
+          `  echo RCFILE_UPDATE_CHECK_DISABLED\n` +
+          `else\n` +
+          `  echo RCFILE_WOULD_PROMPT_FOR_UPDATE\n` +
+          `fi\n`,
+        );
+        // Exercise the exact launch prefix + wrapper contract used by all three
+        // persistent backends, with env(1) as a stand-in for the final CLI.
+        const argv = shellLaunchArgv('/bin/bash', ['-i']);
+        const result = spawnSync(
+          argv[0],
+          [...argv.slice(1), '-c', shellWrapperScript(join(dir, '.botmux', 'bin')), '_', dir, '/usr/bin/env'],
+          { encoding: 'utf-8', env: { HOME: dir, PATH: '/usr/bin:/bin' } },
+        );
+        expect(result.status).toBe(0);
+        expect(result.stdout).toContain('RCFILE_UPDATE_CHECK_DISABLED');
+        expect(result.stdout).not.toContain('RCFILE_WOULD_PROMPT_FOR_UPDATE');
+        const cliEnv = result.stdout.split('\n');
+        expect(cliEnv.some(line => line.startsWith('DISABLE_AUTO_UPDATE='))).toBe(false);
+        expect(cliEnv.some(line => line.startsWith('DISABLE_UPDATE_PROMPT='))).toBe(false);
+        expect(cliEnv.some(line => line.startsWith('GIT_TERMINAL_PROMPT='))).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe('resolveUserShell()', () => {
@@ -279,19 +924,29 @@ describe('resolveUserShell()', () => {
     expect(spec.flags).toEqual([]);
   });
 
-  it('Codex Blocker 2: falls back to a POSIX shell when $SHELL is fish', () => {
-    // Our SCRIPT is POSIX-syntax. fish/nu/csh would mis-parse `cd -- "$1"`
-    // and `exec /usr/bin/env "$@"` and break the launch. Detect non-POSIX
-    // shells and fall back so fish/nu users don't get a totally dead session.
+  it('keeps dash/ash on the sh contract with no rcfile flags', () => {
+    tmpDir = mkdtempSync(join(tmpdir(), 'bmx-shell-'));
+    const dash = join(tmpDir, 'dash');
+    const ash = join(tmpDir, 'ash');
+    writeFileSync(dash, '#!/bin/sh\nexec "$@"\n'); chmodSync(dash, 0o755);
+    writeFileSync(ash, '#!/bin/sh\nexec "$@"\n'); chmodSync(ash, 0o755);
+    expect(resolveUserShell({ SHELL: dash })).toEqual({ shell: dash, flags: [] });
+    expect(resolveUserShell({ SHELL: ash })).toEqual({ shell: ash, flags: [] });
+  });
+
+  it.skipIf(!existsSync('/bin/fish'))('classifies /bin/fish through the shell-selection seam', () => {
+    const spec = resolveUserShell({ SHELL: '/bin/fish' });
+    expect(spec).toEqual({ shell: '/bin/fish', flags: ['-i'] });
+  });
+
+  it('classifies fish and returns fish-flavoured spec (-i only) when $SHELL is fish', () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'bmx-shell-'));
     const fakeFish = join(tmpDir, 'fish');
     writeFileSync(fakeFish, '#!/bin/sh\nexec "$@"\n');
     chmodSync(fakeFish, 0o755);
     const spec = resolveUserShell({ SHELL: fakeFish });
-    expect(spec.shell).not.toBe(fakeFish);
-    // Whatever we picked must be a known POSIX shell that exists.
-    expect(['/bin/zsh', '/bin/bash', '/bin/sh']).toContain(spec.shell);
-    expect(existsSync(spec.shell)).toBe(true);
+    expect(spec.shell).toBe(fakeFish);
+    expect(spec.flags).toEqual(['-i']);
   });
 
   it('falls back through /bin/zsh → /bin/bash → /bin/sh when $SHELL is unset', () => {
@@ -365,17 +1020,25 @@ describe('resolveShellOverride()', () => {
     expect(resolveShellOverride('   ')).toBeNull();
   });
 
-  it('returns null (ignored) for an unsupported shell like fish', () => {
+  it('resolves an absolute fish override and classifies its flags', () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'bmx-shell-'));
     const fish = join(tmpDir, 'fish');
     writeFileSync(fish, '#!/bin/sh\nexec "$@"\n'); chmodSync(fish, 0o755);
-    expect(resolveShellOverride(fish)).toBeNull();
+    const spec = resolveShellOverride(fish);
+    expect(spec?.shell).toBe(fish);
+    expect(spec?.flags).toEqual(['-i']);
+  });
+
+  it.skipIf(!existsSync('/bin/fish'))('resolves the bare fish override from conventional locations', () => {
+    const spec = resolveShellOverride('fish');
+    expect(spec?.shell).toBe('/bin/fish');
+    expect(spec?.flags).toEqual(['-i']);
   });
 });
 
 describe('buildDebugKeepShellScript()', () => {
   it('keeps the wrapper alive after the CLI exits (no `exec` on env)', () => {
-    const s = buildDebugKeepShellScript('/bin/zsh');
+    const s = buildDebugKeepShellScript('/bin/zsh', '/home/u/.botmux/bin');
     // Critical: there must NOT be `exec /usr/bin/env` in the debug variant —
     // otherwise the CLI would replace the shell process and the user would
     // lose the prompt we promised them.
@@ -386,12 +1049,13 @@ describe('buildDebugKeepShellScript()', () => {
   });
 
   it('preserves the cd-back-to-cwd guard from the normal script', () => {
-    const s = buildDebugKeepShellScript('/bin/bash');
+    const s = buildDebugKeepShellScript('/bin/bash', '/home/u/.botmux/bin');
     expect(s).toMatch(/^cd -- "\$1" && shift/);
+    expect(s).toContain('unset DISABLE_AUTO_UPDATE');
   });
 
   it('emits a clear banner so the user knows the CLI exited, not crashed', () => {
-    const s = buildDebugKeepShellScript('/bin/sh');
+    const s = buildDebugKeepShellScript('/bin/sh', '/home/u/.botmux/bin');
     expect(s).toContain('[botmux debug]');
     expect(s).toContain('Type exit to close the session');
     // status code should be surfaced so a non-zero exit is obvious.
@@ -404,8 +1068,20 @@ describe('buildDebugKeepShellScript()', () => {
     // a malformed single-quote in the embedded SCRIPT would make the wrapper
     // line desync. The escape pattern `'\\''` (close-quote, escaped quote,
     // reopen-quote) is the standard POSIX way to embed a single quote.
-    const s = buildDebugKeepShellScript(`/weird/shell/with'apostrophe`);
+    const s = buildDebugKeepShellScript(`/weird/shell/with'apostrophe`, '/home/u/.botmux/bin');
     expect(s).toContain(`'/weird/shell/with'\\''apostrophe'`);
+  });
+
+  it('generates fish debug keep-shell script using fish argv and env syntax', () => {
+    const script = buildDebugKeepShellScriptForKind('/bin/fish', '/home/u/.botmux/bin', 'fish');
+    expect(script).toContain('cd -- $argv[1]');
+    expect(script).toContain('set -e argv[1]');
+    expect(script).toContain('set -e DISABLE_AUTO_UPDATE');
+    expect(script).toContain('set -gx PATH');
+    expect(script).toContain('/usr/bin/env $argv');
+    expect(script).not.toContain('cd -- "$1" && shift');
+    expect(script).not.toMatch(/\bunset\s+/);
+    expect(script).toMatch(/exec '\/bin\/fish' -i$/);
   });
 });
 
@@ -422,7 +1098,7 @@ describe('debug keep-shell wrapper end-to-end', () => {
       // We can't easily verify a true interactive shell from spawnSync (it
       // needs a tty), but we CAN verify the script structure with `sh -n`
       // (syntax-check) and that the CLI-stage portion runs to completion.
-      const script = buildDebugKeepShellScript('/bin/sh');
+      const script = buildDebugKeepShellScript('/bin/sh', '/home/u/.botmux/bin');
       // Syntax-check the script in /bin/sh — guards against typos in the
       // template that no test of buildDebugKeepShellScript alone would catch.
       const syntaxCheck = spawnSync('/bin/sh', ['-n', '-c', script], {
@@ -482,6 +1158,17 @@ describe('diagnostic shell wrapper', () => {
       }
     },
   );
+
+  it('generates fish diagnostic script using fish argv and env syntax', () => {
+    const script = diagnosticShellScriptForKind('fish');
+    expect(script).toContain('cd -- $argv[1]');
+    expect(script).toContain('set -e DISABLE_AUTO_UPDATE');
+    expect(script).toContain('cat -- $argv[2]');
+    expect(script).toContain('exec $argv[3] -i');
+    expect(script).not.toContain('cd -- "$1"');
+    expect(script).not.toMatch(/\bunset\s+/);
+    expect(script).not.toContain('exec "$3" -i');
+  });
 });
 
 describe('shell wrapper end-to-end (the contract spawn() builds)', () => {
@@ -492,7 +1179,13 @@ describe('shell wrapper end-to-end (the contract spawn() builds)', () => {
   const envBin = '/usr/bin/env';
   const hasEnvBin = existsSync(envBin);
   const hasBash = existsSync('/bin/bash');
-  const SCRIPT = SHELL_WRAPPER_SCRIPT;
+  const fishPath = firstExistingPath(['/bin/fish', '/usr/bin/fish', '/usr/local/bin/fish', '/opt/homebrew/bin/fish']);
+  const hasScript = spawnSync('script', ['-qec', 'true', '/dev/null']).status === 0;
+  // These tests exercise the wrapper's env-inject / unset / cd contract; the exact
+  // bin dir is irrelevant to them, so bake a fixed placeholder. (Core-only vs shared
+  // bin-dir RESOLUTION is covered by the dedicated scrub-order describe below.)
+  const SCRIPT = shellWrapperScript('/home/u/.botmux/bin');
+  const FISH_SCRIPT = shellWrapperScriptForKind('/home/u/.botmux/bin', 'fish');
 
   let tmpDir: string | undefined;
   afterEach(() => {
@@ -500,6 +1193,28 @@ describe('shell wrapper end-to-end (the contract spawn() builds)', () => {
       rmSync(tmpDir, { recursive: true, force: true });
       tmpDir = undefined;
     }
+  });
+
+  it('keeps the POSIX wrapper unchanged for bash/zsh/sh', () => {
+    const posixScript = shellWrapperScript('/home/u/.botmux/bin');
+    expect(shellWrapperScriptForKind('/home/u/.botmux/bin', 'bash')).toBe(posixScript);
+    expect(shellWrapperScriptForKind('/home/u/.botmux/bin', 'zsh')).toBe(posixScript);
+    expect(shellWrapperScriptForKind('/home/u/.botmux/bin', 'sh')).toBe(posixScript);
+    expect(posixScript).toContain('cd -- "$1" && shift');
+    expect(posixScript).toContain('unset DISABLE_AUTO_UPDATE');
+    expect(posixScript).toContain('export PATH=');
+    expect(posixScript).toContain('exec /usr/bin/env "$@"');
+  });
+
+  it('generates fish wrapper script using fish argv and env syntax', () => {
+    expect(FISH_SCRIPT).toContain('cd -- $argv[1]');
+    expect(FISH_SCRIPT).toContain('set -e argv[1]');
+    expect(FISH_SCRIPT).toContain('set -e DISABLE_AUTO_UPDATE');
+    expect(FISH_SCRIPT).toContain('set -gx PATH');
+    expect(FISH_SCRIPT).toContain('exec /usr/bin/env $argv');
+    expect(FISH_SCRIPT).not.toContain('cd -- "$1" && shift');
+    expect(FISH_SCRIPT).not.toMatch(/\bunset\s+/);
+    expect(FISH_SCRIPT).not.toContain('"$@"');
   });
 
   it.skipIf(!hasEnvBin)(
@@ -550,6 +1265,78 @@ describe('shell wrapper end-to-end (the contract spawn() builds)', () => {
       expect(lines.some(l => l.startsWith('LARK_APP_SECRET='))).toBe(false);
       expect(lines.some(l => l.startsWith('CLAUDECODE='))).toBe(false);
       expect(lines).toContain('BOTMUX_LARK_APP_ID=ns');
+    },
+  );
+
+  it.skipIf(!hasEnvBin)(
+    'wrapper clears every stale managed value before injecting this pane values',
+    () => {
+      const cwd = tmpdir();
+      const result = spawnSync(
+        '/bin/sh',
+        ['-c', SCRIPT, '_', cwd,
+          '__OWNER_OPEN_ID=ou_fresh',
+          'BOTMUX_SESSION_ID=fresh-session',
+          'BOTMUX_CHAT_ID=fresh-chat',
+          '/usr/bin/env',
+        ],
+        { encoding: 'utf-8', env: {
+          __OWNER_OPEN_ID: 'ou_stale',
+          BOTMUX_SESSION_ID: 'stale-session',
+          BOTMUX_CHAT_ID: 'stale-chat',
+          GITHUB_TOKEN: 'ghp_stale',
+          GH_TOKEN: 'ghs_stale',
+          IS_SANDBOX: '1',
+          CLAUDE_CONFIG_DIR: '/stale/claude',
+          CODEX_HOME: '/stale/codex',
+          HERMES_HOME: '/stale/hermes',
+          HERMES_BOTMUX_SOURCE_HOME: '/stale/hermes-source',
+          HERMES_BOTMUX_PROFILES_ROOT: '/stale/hermes-profiles',
+          PATH: '/usr/bin:/bin',
+          HOME: '/tmp',
+        } },
+      );
+      expect(result.status).toBe(0);
+      const lines = result.stdout.split('\n');
+      expect(lines).toContain('__OWNER_OPEN_ID=ou_fresh');
+      expect(lines).toContain('BOTMUX_SESSION_ID=fresh-session');
+      expect(lines).toContain('BOTMUX_CHAT_ID=fresh-chat');
+      for (const key of [
+        'GITHUB_TOKEN', 'GH_TOKEN',
+        'IS_SANDBOX', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'HERMES_HOME',
+        'HERMES_BOTMUX_SOURCE_HOME', 'HERMES_BOTMUX_PROFILES_ROOT',
+      ]) {
+        expect(lines.some(line => line.startsWith(`${key}=`)), key).toBe(false);
+      }
+    },
+  );
+
+  it.skipIf(!hasEnvBin)(
+    'wrapper unsets inherited GitHub tokens before re-adding an explicit per-bot pane token',
+    () => {
+      const cwd = tmpdir();
+      const envAssignments = buildBotmuxEnvAssignments(
+        { BOTMUX: '1', SESSION_DATA_DIR: '/fresh-dir' },
+        { GITHUB_TOKEN: 'ghp_explicit_bot' },
+      );
+      const result = spawnSync(
+        '/bin/sh',
+        ['-c', SCRIPT, '_', cwd, ...envAssignments, '/usr/bin/env'],
+        {
+          encoding: 'utf-8',
+          env: {
+            GITHUB_TOKEN: 'ghp_stale_server',
+            GH_TOKEN: 'ghs_stale_server',
+            PATH: '/usr/bin:/bin',
+            HOME: '/tmp',
+          },
+        },
+      );
+      expect(result.status).toBe(0);
+      const lines = result.stdout.split('\n');
+      expect(lines).toContain('GITHUB_TOKEN=ghp_explicit_bot');
+      expect(lines.some(line => line === 'GITHUB_TOKEN=ghp_stale_server')).toBe(false);
+      expect(lines.some(line => line.startsWith('GH_TOKEN='))).toBe(false);
     },
   );
 
@@ -647,6 +1434,88 @@ describe('shell wrapper end-to-end (the contract spawn() builds)', () => {
     },
   );
 
+  it.skipIf(!fishPath || !hasEnvBin)(
+    'fish wrapper uses $argv[1] as cwd and omits the POSIX _ $0 sentinel',
+    () => {
+      tmpDir = mkdtempSync(join(tmpdir(), 'botmux-fish-wrapper-'));
+      const cwd = join(tmpDir, 'cwd with spaces');
+      mkdirSync(cwd);
+      const result = spawnSync(
+        fishPath ?? '/bin/fish',
+        [
+          '-i',
+          '-c',
+          FISH_SCRIPT,
+          cwd,
+          'BOTMUX_OWNER_OPEN_ID=ou_test value',
+          '/bin/sh',
+          '-c',
+          'printf "CWD=%s\n" "$PWD"; printf "OWNER=%s\n" "$BOTMUX_OWNER_OPEN_ID"; i=0; for arg in "$@"; do i=$((i+1)); printf "ARG%d=%s\n" "$i" "$arg"; done',
+          '_',
+          'ARG WITH SPACE',
+          'DOLLAR=$x',
+        ],
+        { encoding: 'utf-8', env: { PATH: '/usr/bin:/bin' } },
+      );
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain(`CWD=${cwd}`);
+      expect(result.stdout).toContain('OWNER=ou_test value');
+      expect(result.stdout).toContain('ARG1=ARG WITH SPACE');
+      expect(result.stdout).toContain('ARG2=DOLLAR=$x');
+    },
+  );
+
+  it.skipIf(!fishPath || !hasEnvBin || !hasScript)(
+    'fish config.fish manual-terminal guard does not exec under managed PTY launch',
+    () => {
+      tmpDir = mkdtempSync(join(tmpdir(), 'botmux-fish-config-'));
+      const fishConfigDir = join(tmpDir, '.config', 'fish');
+      mkdirSync(fishConfigDir, { recursive: true });
+      writeFileSync(
+        join(fishConfigDir, 'config.fish'),
+        'echo CONFIG-SEEN\nstatus is-interactive; and isatty stdout; and not set -q BOTMUX_MANAGED_SHELL; and exec /bin/sh -c "echo TRAMPOLINED"\n',
+      );
+      const cwd = join(tmpDir, 'cwd');
+      mkdirSync(cwd);
+      const command = [
+        ...shellLaunchArgv(fishPath ?? '/bin/fish', ['-i']).map(shellSingleQuote),
+        '-c',
+        shellSingleQuote(FISH_SCRIPT),
+        shellSingleQuote(cwd),
+        '/bin/sh',
+        '-c',
+        shellSingleQuote('printf "CLI-RAN\\n"; printf "SENTINEL=%s\\n" "$BOTMUX_MANAGED_SHELL"'),
+      ].join(' ');
+
+      const result = spawnSync('script', ['-qec', command, '/dev/null'], {
+        encoding: 'utf-8',
+        env: { HOME: tmpDir, PATH: '/usr/bin:/bin' },
+      });
+
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('CONFIG-SEEN');
+      expect(result.stdout).toContain('CLI-RAN');
+      expect(result.stdout).toContain('SENTINEL=');
+      expect(result.stdout).not.toContain('TRAMPOLINED');
+    },
+  );
+
+  it.skipIf(!fishPath || !hasEnvBin)(
+    'fish wrapper rejects the old POSIX _ sentinel shape because cwd must be argv[1]',
+    () => {
+      tmpDir = mkdtempSync(join(tmpdir(), 'botmux-fish-wrapper-'));
+      const cwd = join(tmpDir, 'cwd');
+      mkdirSync(cwd);
+      const result = spawnSync(
+        fishPath ?? '/bin/fish',
+        ['-i', '-c', FISH_SCRIPT, '_', cwd, '/bin/sh', '-c', 'pwd'],
+        { encoding: 'utf-8', env: { PATH: '/usr/bin:/bin' } },
+      );
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).not.toContain(cwd);
+    },
+  );
+
   it.skipIf(!hasEnvBin)(
     'Codex non-blocker: rcfile that cd\'s away does NOT change the CLI\'s final cwd',
     () => {
@@ -678,4 +1547,56 @@ describe('shell wrapper end-to-end (the contract spawn() builds)', () => {
       }
     },
   );
+});
+
+describe('shellWrapperScript — host-resolved bin dir survives pane env scrub (codex P1)', () => {
+  const hasSh = existsSync('/bin/sh');
+  let tmp: string | undefined;
+  afterEach(() => { if (tmp) { rmSync(tmp, { recursive: true, force: true }); tmp = undefined; } });
+
+  it.skipIf(!hasSh)('bakes the dedicated bin dir as a literal — hits it even when BOTMUX_CORE_ONLY/SESSION_DATA_DIR are scrubbed AND a hostile shared wrapper is on PATH', () => {
+    tmp = mkdtempSync(join(tmpdir(), 'wrapper-scrub-'));
+    // Hostile shared wrapper (what a same-HOME fleet would have) — prints a sentinel.
+    const sharedBin = join(tmp, '.botmux', 'bin');
+    mkdirSync(sharedBin, { recursive: true });
+    writeFileSync(join(sharedBin, 'botmux'), '#!/bin/sh\necho HOST_WRAPPER_SENTINEL\n', { mode: 0o755 });
+    // Dedicated core-only wrapper (what the daemon writes) — prints a different marker.
+    const dedicatedBin = join(tmp, 'core-only', 'data', 'bin');
+    mkdirSync(dedicatedBin, { recursive: true });
+    writeFileSync(join(dedicatedBin, 'botmux'), '#!/bin/sh\necho DEDICATED_WRAPPER\n', { mode: 0o755 });
+
+    // Host resolves the dedicated dir and bakes it into the script as a literal.
+    const script = shellWrapperScript(dedicatedBin);
+    // Run the pane script exactly as the backend does: argv = [_, cwd, CMD...].
+    // The pane env HAS the hostile shared bin on PATH; even if BOTMUX_CORE_ONLY /
+    // SESSION_DATA_DIR were present they get scrubbed by the script's unset clause —
+    // the baked literal is what matters. We resolve `botmux` via `command -v`.
+    const result = spawnSync('/bin/sh', ['-c', script, '_', tmp, 'sh', '-c', 'command -v botmux; botmux'], {
+      encoding: 'utf-8',
+      env: {
+        HOME: tmp,
+        PATH: `${sharedBin}:/usr/bin:/bin`, // hostile shared wrapper FIRST in inherited PATH
+        BOTMUX_CORE_ONLY: '1',              // present but scrubbed by the script
+        SESSION_DATA_DIR: join(tmp, 'core-only', 'data'),
+      },
+    });
+    const out = `${result.stdout ?? ''}`;
+    // Must resolve + run the DEDICATED wrapper, never the hostile shared sentinel.
+    expect(out).toContain(join(dedicatedBin, 'botmux'));
+    expect(out).toContain('DEDICATED_WRAPPER');
+    expect(out).not.toContain('HOST_WRAPPER_SENTINEL');
+  });
+
+  it.skipIf(!hasSh)('normal fleet: bakes ~/.botmux/bin and resolves it', () => {
+    tmp = mkdtempSync(join(tmpdir(), 'wrapper-normal-'));
+    const sharedBin = join(tmp, '.botmux', 'bin');
+    mkdirSync(sharedBin, { recursive: true });
+    writeFileSync(join(sharedBin, 'botmux'), '#!/bin/sh\necho FLEET_WRAPPER\n', { mode: 0o755 });
+    const script = shellWrapperScript(sharedBin); // normal daemon resolves this
+    const result = spawnSync('/bin/sh', ['-c', script, '_', tmp, 'sh', '-c', 'botmux'], {
+      encoding: 'utf-8',
+      env: { HOME: tmp, PATH: '/usr/bin:/bin' },
+    });
+    expect(`${result.stdout ?? ''}`).toContain('FLEET_WRAPPER');
+  });
 });

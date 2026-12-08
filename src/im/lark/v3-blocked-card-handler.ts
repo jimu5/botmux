@@ -12,22 +12,24 @@ import {
   V3_BLOCKED_RETRY_ACTION,
   V3_BLOCKED_ASK_ANSWER_ACTION,
   V3_BLOCKED_ASK_TEXT_FIELD,
+  V3_BLOCKED_REASSIGN_ACTION,
   buildV3BlockedCard,
+  buildV3BlockedCardForInfo,
   v3BlockedCardNonce,
   type V3BlockedActionValue,
   type V3AskAnswerActionValue,
+  type V3ReassignActionValue,
 } from './v3-blocked-card.js';
-import { requestV3Retry, blockedInfoFor } from '../../workflows/v3/daemon-run.js';
+import { handleV3BlockedReassign, type V3BlockedReassignDeps } from './v3-blocked-reassign.js';
+import { requestV3Retry, blockedInfoFor, readV3RunChatBinding } from '../../workflows/v3/daemon-run.js';
 import { readJournal } from '../../workflows/v3/journal.js';
-import {
-  readGrillState,
-  defaultBaseDir,
-  type RunChatBinding,
-} from '../../workflows/v3/grill-state.js';
+import { defaultBaseDir, type RunChatBinding } from '../../workflows/v3/grill-state.js';
 import { isValidRunId } from '../../workflows/v3/ops-projection.js';
 
 export function isV3BlockedAction(action: unknown): boolean {
-  return action === V3_BLOCKED_RETRY_ACTION || action === V3_BLOCKED_ASK_ANSWER_ACTION;
+  return action === V3_BLOCKED_RETRY_ACTION
+    || action === V3_BLOCKED_ASK_ANSWER_ACTION
+    || action === V3_BLOCKED_REASSIGN_ACTION;
 }
 
 function isV3AskAnswerValue(
@@ -45,6 +47,9 @@ export interface V3BlockedCardHandlerDeps {
   canResolve?: (binding: RunChatBinding | undefined, operatorOpenId: string | undefined) => boolean;
   /** Injectable for tests. Default = real requestV3Retry. */
   requestRetry?: typeof requestV3Retry;
+  /** 「改派」 on bot-executed runs (live probe + names). Absent = the action
+   *  is refused. */
+  reassign?: V3BlockedReassignDeps;
 }
 
 /**
@@ -52,11 +57,20 @@ export interface V3BlockedCardHandlerDeps {
  * a frozen「已重试」card, or a `{ toast }`.  Triggers `driveRun` on success.
  */
 export async function handleV3BlockedAction(
-  value: V3BlockedActionValue | V3AskAnswerActionValue,
+  value: V3BlockedActionValue | V3AskAnswerActionValue | V3ReassignActionValue,
   operatorOpenId: string | undefined,
   deps: V3BlockedCardHandlerDeps,
   formValue?: Record<string, unknown>,
+  larkAppId?: string,
 ): Promise<unknown> {
+  if (value.action === V3_BLOCKED_REASSIGN_ACTION) {
+    return handleV3BlockedReassign(value, operatorOpenId, larkAppId, formValue, {
+      baseDir: deps.baseDir ?? defaultBaseDir(),
+      driveRun: deps.driveRun,
+      ...(deps.canResolve ? { canResolve: deps.canResolve } : {}),
+      ...(deps.reassign ? { reassign: deps.reassign } : {}),
+    });
+  }
   // 同一张卡两条 action：普通重试 / human-ask 选项答题。后者额外带 selected，
   // 走同一条 requestV3Retry 通道（带 answer），只是冻结卡渲染不同。
   const isAsk = isV3AskAnswerValue(value);
@@ -70,8 +84,7 @@ export async function handleV3BlockedAction(
     return { toast: { type: 'warning', content: `这张卡已失效（nonce 不匹配）` } };
   }
   const runDir = join(baseDir, value.runId);
-  const grill = readGrillState(runDir);
-  const binding = grill?.chatBinding;
+  const binding = readV3RunChatBinding(runDir);
 
   if (deps.canResolve && !deps.canResolve(binding, operatorOpenId)) {
     return { toast: { type: 'warning', content: `你没有权限${verb}这个节点` } };
@@ -121,6 +134,21 @@ export async function handleV3BlockedAction(
     };
   }
 
+  if (outcome.kind === 'stale-run' && outcome.reason === 'revised') {
+    // The answer would reach an instance that no longer runs: turn the card
+    // into the voided state (no answer buttons; only the explicit re-run, which
+    // goes through the gate again) so nobody believes it was delivered.
+    const info = blockedInfoFor(readJournal(join(runDir, 'journal.ndjson')), value.nodeId);
+    return JSON.parse(buildV3BlockedCardForInfo(value.runId, {
+      ...info,
+      attemptId: value.attemptId,
+      askVoided: true,
+    }));
+  }
+  if (outcome.kind === 'stale-run' && outcome.reason === 'revision-pending') {
+    // Toast only: the card stays answerable once the proposal is decided.
+    return { toast: { type: 'warning', content: '这个节点有待确认的流程修改，请先处理修改确认卡' } };
+  }
   if (outcome.kind === 'stale-run') {
     return {
       toast: {
@@ -129,6 +157,8 @@ export async function handleV3BlockedAction(
           outcome.reason === 'missing' ? '该 run 不存在或已清理'
           : outcome.reason === 'stale-attempt' ? '该节点已进入新一轮 attempt，这张旧卡失效（看最新那张卡）'
           : outcome.reason === 'invalid-answer' ? '这个选项不属于当前问题，卡片已失效'
+          : outcome.reason === 'host-effect-uncertain' ? '该节点可能已产生外部副作用，禁止普通重试；请先完成 host effect 对账'
+          : outcome.reason === 'revise-workflow-required' ? '产物契约与 Workflow 定义不一致，禁止普通重试；请修订并发布新版本'
           : `该节点已不在受阻状态，${verb}卡失效`,
       },
     };

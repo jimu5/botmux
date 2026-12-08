@@ -1,5 +1,5 @@
 import {
-  fetchGroupsSnapshot,
+  fetchGroupsNamesSnapshot,
 } from './groups-api.js';
 
 import {
@@ -19,6 +19,12 @@ import {
   type SkinId,
 } from './preferences.js';
 import { applyCyberFx } from './cyber-fx.js';
+import {
+  NO_WORKBENCH_CAPABILITIES,
+  type WorkbenchCapabilities,
+} from './agent-workbench-capabilities.js';
+import { larkHosts, normalizeBrand } from '../../im/lark/lark-hosts.js';
+import { deriveSessionTaskStatus, type NeedsYouReason } from '../../core/session-task-status.js';
 
 type UiListener = () => void;
 
@@ -33,6 +39,26 @@ class DashboardUiState {
   // must not see a control whose endpoint they'd 401 on. Defaults true so a
   // transient probe failure never hides it from a real token holder.
   authed = true;
+  // A legacy owner, H5 session, or platform-dashboard identity may operate the
+  // narrow Workbench capability set. Keep this separate from `authed`: the
+  // latter alone controls host-management affordances across the rest of the
+  // Dashboard.
+  workbenchAuthed = true;
+  // P1-4：服务端投影的最小操作能力集（GET /api/workbench/capabilities，由
+  // app.tsx 的 loadAuthState 严格解析后写入）。与 workbenchAuthed 相反，它默认
+  // fail-closed 全 false：workbenchAuthed 只证明可进工作台，三类操作入口（定位/
+  // 终端接管/Preview 交互）各自只看对应布尔，绝不回落 true。
+  workbenchCapabilities: WorkbenchCapabilities = NO_WORKBENCH_CAPABILITIES;
+  // Effective dashboard sharing policy. When enabled, tokenless visitors may
+  // read allow-listed dashboard data; it does not downgrade authenticated users.
+  publicReadOnly = false;
+  // 「终端」页（宿主 shell）只对本机 legacy 管理身份开放——比 `authed` 窄：带平台角色头
+  // 的协管者 authed 但不能拿宿主 shell（平台机器 Dashboard `m-` 反代不带角色头，那里进来
+  // 的机器主人和协管者就是 legacy 身份）。服务端 /api/settings 的 `hostTerminal` 写入，默认关。
+  hostTerminal = false;
+  // Configured bot count mirrored from authenticated GET /api/settings:
+  // 0 = confirmed empty (show 0-bot onboarding banner); null = unknown or corrupt bots.json.
+  configuredBotCount: number | null = null;
   private listeners = new Set<UiListener>();
   private translate = createDashboardTranslator(this.locale);
   private mediaQuery: MediaQueryList | null = null;
@@ -87,6 +113,61 @@ class DashboardUiState {
     this.applyTheme();
     this.applySkin(skinChanged);
     this.emit();
+  }
+
+  private configuredBotCountSeq = 0;
+  private configuredBotCountInFlight: Promise<void> | null = null;
+  private configuredBotCountDirty = false;
+  private configuredBotCountPendingFetcher: typeof fetch | null = null;
+
+  setConfiguredBotCount(count: number | null): void {
+    if (this.configuredBotCount === count) return;
+    this.configuredBotCount = count;
+    this.emit();
+  }
+
+  refreshConfiguredBotCount(fetcher: typeof fetch = fetch): Promise<void> {
+    if (!this.authed) return Promise.resolve();
+    if (this.configuredBotCountInFlight) {
+      // A newer mutation event arrived while a stale GET /api/settings is still
+      // in flight: invalidate the stale response and queue a follow-up fetch so
+      // a late 0 response cannot overwrite a just-completed 0->1 onboarding.
+      this.configuredBotCountSeq += 1;
+      this.configuredBotCountDirty = true;
+      this.configuredBotCountPendingFetcher = fetcher;
+      return this.configuredBotCountInFlight.then(() => {
+        if (this.configuredBotCountInFlight) return this.configuredBotCountInFlight;
+        if (this.configuredBotCountDirty && this.authed) {
+          const nextFetcher = this.configuredBotCountPendingFetcher ?? fetcher;
+          this.configuredBotCountDirty = false;
+          this.configuredBotCountPendingFetcher = null;
+          return this.refreshConfiguredBotCount(nextFetcher);
+        }
+        return undefined;
+      });
+    }
+    const seq = ++this.configuredBotCountSeq;
+    const req = Promise.resolve()
+      .then(() => fetcher('/api/settings', { cache: 'no-store' }))
+      .then(r => (r.ok ? r.json() : null))
+      .then(body => {
+        if (!body || seq !== this.configuredBotCountSeq) return;
+        this.setConfiguredBotCount(body.authed && typeof body.configuredBotCount === 'number' ? body.configuredBotCount : null);
+      })
+      .catch(() => { /* keep previous count on transient fetch error */ })
+      .finally(() => {
+        if (this.configuredBotCountInFlight === req) {
+          this.configuredBotCountInFlight = null;
+          if (this.configuredBotCountDirty && this.authed) {
+            const nextFetcher = this.configuredBotCountPendingFetcher ?? fetcher;
+            this.configuredBotCountDirty = false;
+            this.configuredBotCountPendingFetcher = null;
+            void this.refreshConfiguredBotCount(nextFetcher);
+          }
+        }
+      });
+    this.configuredBotCountInFlight = req;
+    return req;
   }
 
   on(fn: UiListener): () => void {
@@ -186,6 +267,19 @@ export function botAvatarUrlFor(name?: string, larkAppId?: string): string | und
   return name ? botAvatarByName.get(String(name)) : undefined;
 }
 
+/** 该 bot 在飞书/Lark 开放平台的应用后台深链。larkAppId 即开放平台 AppID
+ *  （cli_xxx），host 必须按 bot 的 brand 派生:feishu 租户走 open.feishu.cn、
+ *  国际版 lark 租户走 open.larksuite.com——两者是**独立平台上的独立应用**
+ *  （AppID 各自独立、登录域不同），拿 feishu host 打开 lark 应用后台不通，
+ *  反之亦然。brand 缺省 / 非法值经 normalizeBrand 归一为 feishu，向后兼容
+ *  旧 payload。非 cli_ 前缀（首屏聚合未回来时的占位键、按名聚合的历史卡、
+ *  headless 的 local_ 身份）返回 null，避免拼出无效地址。 */
+export function larkConsoleUrl(larkAppId?: string, brand?: string): string | null {
+  return larkAppId && larkAppId.startsWith('cli_')
+    ? `${larkHosts(normalizeBrand(brand)).console}/app/${encodeURIComponent(larkAppId)}`
+    : null;
+}
+
 export interface BotAvatarOpts {
   /** 展示名 —— 决定回退渐变球的色相，也用于按名查头像。 */
   name?: string;
@@ -247,6 +341,8 @@ export function chatAvatarHtml(opts: ChatAvatarOpts): string {
 // /api/groups 的注册表 + 群列表把 id 解析成人话。加载失败静默降级显示原值——
 // 纯展示增强，不挡核心功能。
 const botNameByAppId = new Map<string, string>();
+/** 注册表里出现过的全部 bot（含还没拿到友好名的），⌘K 按 app id 也要能直达。 */
+const registryBotAppIds = new Set<string>();
 const chatNameById = new Map<string, string>();
 const chatAvatarById = new Map<string, string>();
 let nameMapsPromise: Promise<void> | null = null;
@@ -292,11 +388,45 @@ function persistAvatarCache(): void {
 
 hydrateAvatarCache(); // 模块加载即回灌，先于任何页面渲染
 
-export function loadNameMaps(): Promise<void> {
+/** Bot 改头像成功后本地即时生效：更新内存映射 + localStorage 缓存，让所有
+ *  渲染点（配置页 / 会话行 / 总览）下一次重绘就用新图，不必等 /api/groups
+ *  的注册表数据收敛。 */
+export function overrideBotAvatar(larkAppId: string, name: string | undefined, url: string): void {
+  if (!larkAppId || !url) return;
+  botAvatarByAppId.set(larkAppId, url);
+  if (name) botAvatarByName.set(String(name), url);
+  persistAvatarCache();
+}
+
+/** 名称 / 头像映射每次从服务端刷新成功就 +1；按会话行缓存展示文本的地方（⌘K 面板）据此失效。 */
+let nameMapsGeneration = 0;
+
+export function nameMapsVersion(): number {
+  return nameMapsGeneration;
+}
+
+export function loadNameMaps(options: { force?: boolean } = {}): Promise<void> {
   nameMapsPromise ??= (async () => {
     try {
-      const data = await fetchGroupsSnapshot();
+      // 轻量视图：只要 bots 的名称/头像 + chats 的 chatId/name/avatar。完整矩阵
+      // 实测 12.59MB（memberBots 独占 12341KB），而这里一个字节都不用它——换成
+      // `?view=names` 后 372KB 级别，且省掉主线程 38-70ms 的 JSON.parse。
+      //
+      // 新鲜度**未被本次改动触及**：命中/失效时机完全照旧（成功后由下面的
+      // nameMapsPromise memo 持有，失败才清空重试），变的只有同一次请求传多少
+      // 字节。注意这个 memo 意味着名称/头像每个页面生命周期只真拉一次——这是
+      // 既有行为，不是本次引入的：bot 名称另有更快通路（/api/bots 每次刷新都带
+      // botName，Bot 配置页优先用它），头像则由 overrideBotAvatar() 在改完后
+      // 就地写内存+localStorage 生效，都不依赖本函数重跑。
+      const data = await fetchGroupsNamesSnapshot(options.force ? { force: true } : {});
+      // localStorage 回灌的名字只是首屏占位：服务端这次没确认的（下线 bot、已删
+      // bot）一律丢掉，免得一个旧名永远盖过服务端按 appId 现查好的行内名字。
+      const confirmed = new Set((data.bots ?? []).map(b => String(b.larkAppId ?? '')).filter(Boolean));
+      for (const appId of [...botNameByAppId.keys()]) {
+        if (!confirmed.has(appId)) botNameByAppId.delete(appId);
+      }
       for (const b of data.bots ?? []) {
+        if (b.larkAppId) registryBotAppIds.add(String(b.larkAppId));
         if (b.larkAppId && b.botName && b.botName !== b.larkAppId) {
           botNameByAppId.set(b.larkAppId, String(b.botName));
         }
@@ -310,6 +440,7 @@ export function loadNameMaps(): Promise<void> {
         if (c.chatId && c.avatar) chatAvatarById.set(c.chatId, String(c.avatar));
       }
       persistAvatarCache(); // 刷新本地缓存，下次冷加载首屏即出头像
+      nameMapsGeneration += 1;
     } catch {
       // 失败不缓存（dashboard 刚启动 /api/groups 可能短暂 503）——
       // 清掉 memo，下一个页面 mount / strip 重绘再重试；期间显示原始 id。
@@ -319,9 +450,28 @@ export function loadNameMaps(): Promise<void> {
   return nameMapsPromise;
 }
 
+/**
+ * Bot 名册变了（SSE `bots.changed`：改名 / 增删 bot，daemon 每次刷新飞书名片后
+ * descriptor 的 botName 变化都会触发）→ 丢掉本页的名称映射 memo 并强制重拉，
+ * 让长时间开着的页面也在一个刷新周期内换成新名字，而不是等到下次整页加载。
+ */
+export function reloadNameMaps(): Promise<void> {
+  nameMapsPromise = null;
+  return loadNameMaps({ force: true });
+}
+
 /** 按 larkAppId 查注册表友好名（含 localStorage 回灌的缓存）；查不到返回 undefined。 */
 export function botNameForAppId(appId?: string): string | undefined {
   return appId ? botNameByAppId.get(appId) : undefined;
+}
+
+/**
+ * 已知的全部 bot（⌘K 面板的「机器人」条目）：有友好名的用友好名，注册表里还没友好名的以 app id 充当
+ * 名字。来自 loadNameMaps / 本地缓存回灌，所以首屏名称映射到达前可能只有缓存里的那部分。
+ */
+export function knownBots(): Array<{ larkAppId: string; name: string }> {
+  const appIds = new Set([...botNameByAppId.keys(), ...registryBotAppIds]);
+  return [...appIds].map(larkAppId => ({ larkAppId, name: botNameByAppId.get(larkAppId) ?? larkAppId }));
 }
 
 /** 会话所属 bot 的显示名：注册表友好名 → 会话自带 botName（非 id 时）→ id。 */
@@ -347,19 +497,32 @@ export function stripMentionPrefix(title: unknown): string {
   return out || raw;
 }
 
-/** 会话当前是否卡在等人，以及等什么（全局 strip 和工作台共用同一判定）。 */
+const NEEDS_YOU_REASON_KEYS: Record<NeedsYouReason, string> = {
+  attention: 'sessions.task.reasonAttention',
+  tui_prompt: 'sessions.task.reasonPrompt',
+  pending_repo: 'sessions.board.signalRepo',
+  limited: 'sessions.board.signalLimited',
+  stalled: 'sessions.board.signalStalled',
+  interrupted: 'sessions.task.reasonInterrupted',
+};
+
+/** 「需要你」的原因短语（等你拍板或回答 / 等你选 / 待选仓库 / … / 本轮中断）。 */
+export function needsYouReasonLabel(reason: NeedsYouReason): string {
+  return t(NEEDS_YOU_REASON_KEYS[reason]);
+}
+
+/** 会话当前是否卡在等人，以及等什么（全局 strip、工作台、看板共用会话任务状态）。 */
 export function attentionReason(s: Record<string, any>): string | null {
-  if (s.status === 'closed') return null;
-  if (s.agentAttention?.reason) return s.agentAttention.reason;
-  if (s.agentAttention) return t('sessions.board.signalAgent');
-  if (s.pendingRepo) return t('sessions.board.signalRepo');
-  if (s.tuiPromptActive) return t('sessions.board.signalPrompt');
-  if (s.status === 'limited') return t('sessions.board.signalLimited');
-  return null;
+  const status = deriveSessionTaskStatus(s);
+  if (status.kind !== 'needs_you') return null;
+  if (status.reason === 'attention') return status.detail ?? needsYouReasonLabel(status.reason);
+  const label = needsYouReasonLabel(status.reason);
+  return status.detail ? `${label} · ${status.detail}` : label;
 }
 
 export function attentionWaitSince(s: Record<string, any>): number {
-  const ms = Number(s.agentAttention?.at ?? s.lastMessageAt ?? 0);
+  const status = deriveSessionTaskStatus(s);
+  const ms = Number((status.kind === 'needs_you' ? status.at : undefined) ?? s.agentAttention?.at ?? s.lastMessageAt ?? 0);
   if (Number.isFinite(ms)) return ms;
   const fallback = Number(s.lastMessageAt ?? 0);
   return Number.isFinite(fallback) ? fallback : 0;

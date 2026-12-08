@@ -6,6 +6,7 @@ import {
   installLocalSkillsFromSource,
   installGitSkillsFromSourceAsync,
 } from '../services/skill-registry-store.js';
+import { isVersionedPluginCachePath } from '../core/skills/cache-path.js';
 import {
   assertSafeGitSkillPath,
   githubToGitUrl,
@@ -21,8 +22,10 @@ const AUTO_LINK_SKILL_ROOT_MARKERS = new Set([
   '.claude',
   '.codex',
   '.cursor',
+  // Antigravity keeps its plugins (and their skills) under ~/.gemini/config.
   '.gemini',
   '.opencode',
+  'mimocode',
 ]);
 
 export type DashboardSkillInstallRequest =
@@ -32,6 +35,7 @@ export type DashboardSkillInstallRequest =
   | { kind: 'agentbuddy'; agentbuddy: AgentbuddySource };
 
 export function shouldAutoLinkLocalSkillPath(rawPath: string): boolean {
+  if (isVersionedPluginCachePath(rawPath)) return false;
   const normalized = rawPath.replace(/\\/g, '/');
   const parts = normalized.split('/').filter(Boolean);
   return parts.some((part, index) => (
@@ -59,6 +63,16 @@ export function parseInstallLocalLinksSources(body: unknown): string[] {
   return [...new Set(trimmed)];
 }
 
+/** Optional installation mode for POST /api/skills/install-local-links.
+ *  Defaults to `'link'` so existing callers stay unchanged; passing
+ *  `mode: 'copy'` (or `copy: true`) copies selected skills into the Botmux
+ *  managed skill store instead of linking fragile paths (e.g. plugin caches). */
+export function parseInstallLocalLinksMode(body: unknown): 'link' | 'copy' {
+  const obj = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : {};
+  if (obj.mode === 'copy' || obj.copy === true) return 'copy';
+  return 'link';
+}
+
 function parseSkillNames(body: Record<string, unknown>): string[] {
   const raw = Array.isArray(body.skillNames)
     ? body.skillNames
@@ -84,7 +98,7 @@ export function parseDashboardSkillInstallRequest(body: Record<string, unknown>)
     return {
       kind: 'local',
       value: parsedSource.value,
-      link: body.link === true || shouldAutoLinkLocalSkillPath(parsedSource.value),
+      link: typeof body.link === 'boolean' ? body.link : shouldAutoLinkLocalSkillPath(parsedSource.value),
       skillNames,
       all,
       fullDepth,
@@ -105,24 +119,24 @@ export function parseDashboardSkillInstallRequest(body: Record<string, unknown>)
 }
 
 export async function discoverDashboardSkills(request: DashboardSkillInstallRequest): Promise<SkillSourceDiscovery> {
-  // agentbuddy resolves its own skill set — tell the UI to install directly
-  // (works for pasted `agentbuddy:` identifiers AND marketplace URLs, which the
-  // client can't recognize on its own since the parser is server-only).
+  // agentbuddy resolves its own skill set — tell the UI to install directly.
+  // Covers the canonical `agentbuddy:` identifiers and pasted agentbuddy
+  // install commands. Marketplace *URLs* are NOT supported: no parser exists
+  // for them, so they are classified as git remotes like any other URL.
   if (request.kind === 'agentbuddy') return { skills: [], directInstall: true };
-  if (request.kind === 'local') return discoverLocalSkillCandidates(request.value, { fullDepth: request.fullDepth });
-  if (request.kind === 'git') {
-    return discoverGitSkillCandidatesAsync({
-      url: request.url,
-      ref: request.ref,
-      path: request.path,
+  if (request.kind === 'local') {
+    return discoverLocalSkillCandidates(request.value, {
       fullDepth: request.fullDepth,
+      fallbackToFullDepth: !request.fullDepth,
     });
   }
+  const url = request.kind === 'git' ? request.url : githubToGitUrl(request.owner, request.repo);
   return discoverGitSkillCandidatesAsync({
-    url: githubToGitUrl(request.owner, request.repo),
+    url,
     ref: request.ref,
     path: request.path,
     fullDepth: request.fullDepth,
+    fallbackToFullDepth: !request.fullDepth,
   });
 }
 

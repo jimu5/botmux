@@ -119,6 +119,8 @@ export interface SafeInsightConversation {
   nextOffset?: number;
   hasMore: boolean;
   messages: InsightConversationMessage[];
+  /** The reader skipped or could only read part of the transcript. */
+  partial?: true;
   error?: { code: InsightStatus; message: string };
 }
 
@@ -166,7 +168,6 @@ export interface SafeInsightOverview {
 export interface InsightOverviewSessionInput extends InsightReportQuery {
   title?: string;
   botName?: string;
-  larkAppId?: string;
   workingDir?: string;
   status?: string;
   lastMessageAt?: number;
@@ -370,6 +371,7 @@ export interface TurnTimelineEvent {
 export type InsightConversationRole = 'user' | 'a2a_agent' | 'system' | 'agent';
 
 export interface InsightConversationMessage {
+  turnAtMs?: number;
   id: string;
   turnIndex: number;
   role: InsightConversationRole;
@@ -419,6 +421,9 @@ export interface InsightReportQuery {
   sessionId: string;
   cliSessionId?: string;
   cwd?: string;
+  /** Owning bot's Lark app id — lets the transcript resolver find sandboxed
+   *  (CLI-data-redirected) bots' transcripts under BOT_HOME. */
+  larkAppId?: string;
 }
 
 export interface RawInsightSpan {
@@ -452,6 +457,7 @@ export interface InsightParseResult {
   partial: boolean;
   asOf?: string;
   firstEventMs?: number;
+  turnActivityMs?: Array<number | undefined>;
   turnPrompts?: TurnPromptPreview[];
   turnContext?: TurnContextPoint[];
   /** Per-turn agent narration (assistant text / codex agent_message), scrubbed +
@@ -467,6 +473,7 @@ export interface AgentSay {
 
 export interface InsightReaderOptions {
   promptMax?: number;
+  maxTranscriptBytes?: number;
 }
 
 export const INSIGHT_PHASES: InsightPhase[] = ['research', 'edit', 'run', 'delegate', 'discuss'];

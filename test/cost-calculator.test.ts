@@ -1,8 +1,11 @@
 /**
- * Unit tests for cost-calculator: getSessionJsonlPath, getSessionCost, formatNumber.
+ * Unit tests for cost-calculator: getSessionJsonlPath, getSessionCost.
  *
  * Run:  pnpm vitest run test/cost-calculator.test.ts
  */
+// Must stay the first import: this file fakes node:fs, so refuse to run outside
+// the data-dir fence instead of touching live botmux data (see the helper).
+import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { join } from 'node:path';
 
@@ -17,10 +20,53 @@ vi.mock('node:os', async (importOriginal) => ({
 // Mock fs so we never touch real disk
 vi.mock('node:fs', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs')>();
+  const readFileSyncMock = vi.fn(() => '');
+  // statSync consults this as its existence oracle, mirroring the real fs:
+  // tests flip existence via the imported existsSync mock and statSync follows.
+  const existsSyncMock = vi.fn(() => false);
+  const fdContent = new Map<number, string>();
+  let nextFd = 10_000;
+  const statsForContent = (content: string) => ({
+    dev: 1,
+    ino: 1,
+    size: Buffer.byteLength(content, 'utf8'),
+    mtimeMs: 1,
+    ctimeMs: 1,
+    isFile: () => true,
+  });
   return {
     ...original,
-    existsSync: vi.fn(() => false),
-    readFileSync: vi.fn(() => ''),
+    closeSync: vi.fn((fd: number) => { fdContent.delete(fd); }),
+    existsSync: existsSyncMock,
+    fstatSync: vi.fn((fd: number) => statsForContent(fdContent.get(fd) ?? '')),
+    lstatSync: vi.fn(() => ({
+      isFile: () => true,
+      mtimeMs: 0,
+    })),
+    openSync: vi.fn((path: string) => {
+      const fd = nextFd++;
+      fdContent.set(fd, String(readFileSyncMock(path, 'utf-8') ?? ''));
+      return fd;
+    }),
+    readFileSync: readFileSyncMock,
+    readSync: vi.fn((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+      const content = Buffer.from(fdContent.get(fd) ?? '', 'utf8');
+      const start = Math.max(0, position ?? 0);
+      const slice = content.subarray(start, start + length);
+      slice.copy(buffer, offset);
+      return slice.length;
+    }),
+    // Mimic the real fs: statSync throws ENOENT for paths that don't exist.
+    // The transcript resolver now gates on statSync().isFile() (not
+    // existsSync); a statSync that never throws would make every path "exist".
+    statSync: vi.fn((path: string) => {
+      if (!existsSyncMock(path)) {
+        const err = new Error(`ENOENT: no such file or directory, stat '${path}'`) as NodeJS.ErrnoException;
+        err.code = 'ENOENT';
+        throw err;
+      }
+      return statsForContent(String(readFileSyncMock(path, 'utf-8') ?? ''));
+    }),
   };
 });
 
@@ -41,6 +87,12 @@ vi.mock('../src/services/codex-transcript.js', () => ({
 
 vi.mock('../src/services/traex-transcript.js', () => ({
   findTraexRolloutBySessionId: vi.fn(() => undefined),
+  findTraexSessionIdByBotmuxSessionId: vi.fn(() => undefined),
+}));
+
+vi.mock('../src/services/pi-transcript.js', () => ({
+  findPiTranscriptBySessionId: vi.fn(() => undefined),
+  piPreviousTranscriptDir: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/services/aiden-checkpoints.js', () => ({
@@ -74,15 +126,25 @@ vi.mock('../src/adapters/cli/registry.js', () => ({
   createCliAdapterSync: vi.fn(() => ({ claudeDataDir: FORK_DATA_DIR })),
 }));
 
-import { existsSync, readFileSync } from 'node:fs';
+// resolveSessionTranscriptPath() 的 codex 分支会查会话库里的实例绑定。
+// 本套件整体 mock 了 node:fs，真实 store 会读到合成文件系统；stub 掉它需要的这一个入口。
+vi.mock('../src/services/session-store.js', () => ({
+  getSession: vi.fn(() => undefined),
+}));
+
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { findAidenLatestCheckpointByBotmuxSessionId, findAidenLatestCheckpointBySessionId } from '../src/services/aiden-checkpoints.js';
 import { findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId } from '../src/services/codex-transcript.js';
-import { findTraexRolloutBySessionId } from '../src/services/traex-transcript.js';
+import { findTraexRolloutBySessionId, findTraexSessionIdByBotmuxSessionId } from '../src/services/traex-transcript.js';
+import { findPiTranscriptBySessionId } from '../src/services/pi-transcript.js';
+import { DEFAULT_USD_CNY, type ResolvedModelPricing } from '../src/services/model-pricing.js';
 import {
   getSessionJsonlPath,
   getSessionCost,
+  getSessionUsageSnapshot,
   getSessionTokenUsage,
-  formatNumber,
+  getSessionUsageRecovery,
+  MAX_USAGE_TRANSCRIPT_BYTES,
   __resetSessionUsageCachesForTest,
   type SessionCost,
 } from '../src/core/cost-calculator.js';
@@ -128,6 +190,10 @@ beforeEach(() => {
   vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue(undefined);
   vi.mocked(findTraexRolloutBySessionId).mockReset();
   vi.mocked(findTraexRolloutBySessionId).mockReturnValue(undefined);
+  vi.mocked(findTraexSessionIdByBotmuxSessionId).mockReset();
+  vi.mocked(findTraexSessionIdByBotmuxSessionId).mockReturnValue(undefined);
+  vi.mocked(findPiTranscriptBySessionId).mockReset();
+  vi.mocked(findPiTranscriptBySessionId).mockReturnValue(undefined);
   vi.mocked(findAidenLatestCheckpointBySessionId).mockReset();
   vi.mocked(findAidenLatestCheckpointBySessionId).mockReturnValue(undefined);
   vi.mocked(findAidenLatestCheckpointByBotmuxSessionId).mockReset();
@@ -150,7 +216,7 @@ describe('getSessionJsonlPath', () => {
       'abc-123.jsonl',
     );
     expect(result).toBe(expectedPath);
-    expect(existsSync).toHaveBeenCalledWith(expectedPath);
+    expect(statSync).toHaveBeenCalledWith(expectedPath);
   });
 
   it('returns null when the jsonl file does not exist', () => {
@@ -410,11 +476,204 @@ describe('getSessionTokenUsage', () => {
     });
   });
 
+  it('reports Claude latest prompt-side context without inventing a window', () => {
+    setupJsonl([
+      assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5 }),
+      assistantLine({ input: 200, output: 80, cacheRead: 20, cacheCreate: 7 }),
+    ].join('\n'));
+
+    expect(getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    })).toMatchObject({
+      context: { usedTokens: 227 },
+      tokens: { in: 342, out: 130 },
+    });
+  });
+
+  it('keeps the last valid Claude context across an all-zero synthetic record', () => {
+    setupJsonl([
+      assistantLine({ input: 200, output: 80, cacheRead: 20, cacheCreate: 7 }),
+      assistantLine({ input: 0, output: 0, cacheRead: 0, cacheCreate: 0 }),
+    ].join('\n'));
+
+    expect(getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    }).context).toEqual({ usedTokens: 227 });
+  });
+
+  it('flags contextCompactResetPending when the latest compact_boundary postdates the last context usage', () => {
+    // The post-/compact window: the pre-compact turn's 265,921 is still the
+    // last native context measurement, and the compact_boundary marker is the
+    // later line. The statusline all-zero frame in this window keeps the same
+    // session identity, so aggregation needs this order signal to suppress the
+    // stale fallback instead of restoring 265,921.
+    const compactBoundary = JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      timestamp: '2026-12-01T07:56:29.867Z',
+      compactMetadata: { trigger: 'manual' },
+    });
+    setupJsonl([
+      assistantLine({ input: 1_000, output: 123, cacheRead: 264_921 }),
+      compactBoundary,
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    // The fold intentionally preserves the last measurement across the marker.
+    expect(snap.context).toEqual({ usedTokens: 265_921 });
+    expect(snap.contextCompactResetPending).toBe(true);
+  });
+
+  it('clears contextCompactResetPending once a post-compact context usage is folded', () => {
+    const compactBoundary = JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      timestamp: '2026-12-01T07:56:29.867Z',
+      compactMetadata: { trigger: 'auto' },
+    });
+    setupJsonl([
+      assistantLine({ input: 1_000, output: 123, cacheRead: 264_921 }),
+      compactBoundary,
+      assistantLine({ input: 500, output: 40, cacheRead: 46_606 }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    expect(snap.context).toEqual({ usedTokens: 47_106 });
+    expect(snap.contextCompactResetPending).toBe(false);
+  });
+
+  it('leaves contextCompactResetPending false for a transcript without compact boundaries', () => {
+    setupJsonl([
+      assistantLine({ input: 100, output: 50, cacheRead: 20, cacheCreate: 5 }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    expect(snap.contextCompactResetPending).toBe(false);
+  });
+
+  it('reports the latest user turn delta (turnTokens) separate from the cumulative total', () => {
+    // Turn 1: user + 1 assistant step. Turn 2: user + 2 assistant steps (a
+    // tool_use step then the final answer). turnTokens is turn 2's own delta
+    // (prompt-side input + cache_create + output, cache_read excluded); tokens
+    // is the whole-session cumulative.
+    const userLine = JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } });
+    setupJsonl([
+      userLine,
+      assistantLine({ input: 100, output: 40, cacheRead: 1_000, cacheCreate: 10 }),
+      userLine,
+      assistantLine({ input: 50, output: 30, cacheRead: 2_000, cacheCreate: 5 }),
+      assistantLine({ input: 20, output: 60, cacheRead: 2_100, cacheCreate: 0 }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    // Turn 2 delta: in = (50+5) + (20+0) = 75; out = 30 + 60 = 90.
+    expect(snap.turnTokens).toEqual({ in: 75, out: 90 });
+    // Cumulative in = all input+cacheRead+cacheCreate; out = all output = 130.
+    expect(snap.tokens?.out).toBe(130);
+    expect(snap.tokens?.in).toBe(100 + 1_000 + 10 + 50 + 2_000 + 5 + 20 + 2_100 + 0);
+  });
+
+  it('does not reset the turn delta on a tool_result user line (mid-turn continuation)', () => {
+    const userLine = JSON.stringify({ type: 'user', message: { role: 'user', content: 'go' } });
+    const toolResultLine = JSON.stringify({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }] },
+    });
+    setupJsonl([
+      userLine,
+      assistantLine({ input: 40, output: 20, cacheCreate: 0 }),
+      toolResultLine, // must NOT reset the turn accumulator
+      assistantLine({ input: 15, output: 25, cacheCreate: 0 }),
+    ].join('\n'));
+
+    // Both assistant steps belong to the same user turn → delta spans both.
+    expect(getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    }).turnTokens).toEqual({ in: 55, out: 45 });
+  });
+
+  it('does not reset the turn delta on meta / compact-summary / slash-wrapper / empty user lines', () => {
+    // These are Claude Code's internal machinery, NOT a new human prompt. They
+    // must not zero the per-turn delta (that would make "本轮" undercount after
+    // /clear, auto-compaction, a slash command, or a sidechain spawn). This
+    // reuses the same isMeaningfulUserEvent predicate the bridge turn queue uses.
+    const realPrompt = JSON.stringify({ type: 'user', message: { role: 'user', content: 'do it' } });
+    const metaLine = JSON.stringify({ type: 'user', isMeta: true, message: { role: 'user', content: 'meta' } });
+    const compactLine = JSON.stringify({ type: 'user', isCompactSummary: true, message: { role: 'user', content: 'summary' } });
+    const sidechainLine = JSON.stringify({ type: 'user', isSidechain: true, message: { role: 'user', content: 'sub-agent' } });
+    const slashLine = JSON.stringify({ type: 'user', message: { role: 'user', content: '<command-name>/clear</command-name>' } });
+    const emptyLine = JSON.stringify({ type: 'user', message: { role: 'user', content: '' } });
+    setupJsonl([
+      realPrompt,
+      assistantLine({ input: 30, output: 10, cacheCreate: 0 }),
+      metaLine, compactLine, sidechainLine, slashLine, emptyLine, // none reset
+      assistantLine({ input: 20, output: 40, cacheCreate: 0 }),
+    ].join('\n'));
+
+    // Delta spans BOTH assistant steps (in = 30+20 = 50, out = 10+40 = 50).
+    expect(getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    }).turnTokens).toEqual({ in: 50, out: 50 });
+  });
+
+  it('resets the turn delta on a type-ahead queued_command attachment (real new prompt)', () => {
+    // Type-ahead submissions land as `type:'attachment'` queued_command lines,
+    // not `type:'user'`. They ARE genuine turn starts and must reset the delta.
+    const firstPrompt = JSON.stringify({ type: 'user', message: { role: 'user', content: 'first' } });
+    const queued = JSON.stringify({ type: 'attachment', attachment: { type: 'queued_command', prompt: 'second prompt' } });
+    setupJsonl([
+      firstPrompt,
+      assistantLine({ input: 999, output: 888, cacheCreate: 0 }), // turn 1 — must be excluded
+      queued, // ← new turn boundary
+      assistantLine({ input: 12, output: 34, cacheCreate: 0 }),
+    ].join('\n'));
+
+    // Only turn 2's assistant step counts.
+    expect(getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    }).turnTokens).toEqual({ in: 12, out: 34 });
+  });
+
   it('returns null when an Agent CLI has no native token usage available', () => {
     vi.mocked(existsSync).mockReturnValue(false);
 
     expect(getSessionTokenUsage({
-      cliId: 'gemini',
+      cliId: 'opencode',
       sessionId: 's1',
       cwd: '/tmp',
     })).toBeNull();
@@ -496,8 +755,179 @@ describe('getSessionTokenUsage', () => {
       turns: 0,
       model: '',
     });
-    expect(findCodexSessionIdByBotmuxSessionId).toHaveBeenCalledWith('botmux-sid');
-    expect(findCodexRolloutBySessionId).toHaveBeenCalledWith('codex-sid');
+    expect(findCodexSessionIdByBotmuxSessionId).toHaveBeenCalledWith(
+      'botmux-sid',
+      { codexHome: expect.any(String) },
+    );
+    expect(findCodexRolloutBySessionId).toHaveBeenCalledWith(
+      'codex-sid',
+      { codexHome: expect.any(String) },
+    );
+  });
+
+  it('keeps Codex latest context usage separate from cumulative Session tokens', () => {
+    vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue('codex-sid');
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/home/testuser/.codex/sessions/rollout-codex-sid.jsonl');
+    setupJsonl([
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 3_579_709, cached_input_tokens: 3_404_544, output_tokens: 22_920 },
+            last_token_usage: {
+              input_tokens: 159_508,
+              cached_input_tokens: 158_464,
+              output_tokens: 308,
+              reasoning_output_tokens: 148,
+              total_tokens: 159_816,
+            },
+            model_context_window: 258_400,
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 3_739_570, cached_input_tokens: 3_563_008, output_tokens: 23_299 },
+            last_token_usage: {
+              input_tokens: 159_861,
+              cached_input_tokens: 158_464,
+              output_tokens: 379,
+              reasoning_output_tokens: 100,
+              total_tokens: 160_240,
+            },
+            model_context_window: 258_400,
+          },
+        },
+      }),
+    ].join('\n'));
+
+    expect(getSessionUsageSnapshot({
+      cliId: 'codex',
+      sessionId: 'botmux-sid',
+      fresh: true,
+    })).toEqual({
+      context: { usedTokens: 160_240, windowTokens: 258_400, percentUsed: 62 },
+      tokens: {
+        in: 3_739_570,
+        out: 23_299,
+        inputTokens: 176_562,
+        outputTokens: 23_299,
+        cacheReadTokens: 3_563_008,
+        cacheCreateTokens: 0,
+        turns: 0,
+        model: '',
+      },
+      // Codex folds to a cumulative-only snapshot; no per-turn tracking.
+      turnTokens: null,
+    });
+  });
+
+  it('reports Codex context when token_count omits cumulative totals', () => {
+    vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue('codex-sid');
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/home/testuser/.codex/sessions/rollout-codex-sid.jsonl');
+    setupJsonl(JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: {
+            input_tokens: 49_978,
+            cached_input_tokens: 49_536,
+            output_tokens: 274,
+            reasoning_output_tokens: 38,
+            total_tokens: 50_252,
+          },
+          model_context_window: 258_400,
+        },
+      },
+    }));
+
+    expect(getSessionUsageSnapshot({
+      cliId: 'codex',
+      sessionId: 'botmux-sid',
+      fresh: true,
+    })).toEqual({
+      context: { usedTokens: 50_252, windowTokens: 258_400, percentUsed: 19 },
+      tokens: null,
+      turnTokens: null,
+    });
+  });
+
+  it('keeps the last valid Codex context when a later cumulative snapshot omits last usage', () => {
+    vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue('codex-sid');
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/home/testuser/.codex/sessions/rollout-codex-sid.jsonl');
+    setupJsonl([
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 100, output_tokens: 10 },
+            last_token_usage: { input_tokens: 80, output_tokens: 10, total_tokens: 90 },
+            model_context_window: 1_000,
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 120, output_tokens: 12 },
+          },
+        },
+      }),
+    ].join('\n'));
+
+    expect(getSessionUsageSnapshot({
+      cliId: 'codex',
+      sessionId: 'botmux-sid',
+      fresh: true,
+    })).toMatchObject({
+      context: { usedTokens: 90, windowTokens: 1_000, percentUsed: 9 },
+      tokens: { in: 120, out: 12 },
+    });
+  });
+
+  it('requires trusted native cliSessionId for Antigravity and refuses workspace fallback', () => {
+    expect(getSessionUsageSnapshot({
+      cliId: 'antigravity',
+      sessionId: 'botmux-sid',
+      cwd: '/workspace/unrelated',
+      fresh: true,
+    })).toEqual({
+      context: null,
+      tokens: null,
+      turnTokens: null,
+    });
+  });
+
+  it('maps Botmux session ids to TraeX native session ids for usage lookup', () => {
+    vi.mocked(findTraexSessionIdByBotmuxSessionId).mockReturnValue('mapped-traex-sid');
+    vi.mocked(findTraexRolloutBySessionId).mockReturnValue('/home/testuser/.trae/cli/sessions/2026/06/30/rollout-mapped-traex-sid.jsonl');
+    setupJsonl(JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: {
+          total_token_usage: { input_tokens: 55, output_tokens: 6 },
+        },
+      },
+    }));
+
+    expect(getSessionTokenUsage({
+      cliId: 'traex',
+      sessionId: 'botmux-sid',
+    })).toMatchObject({
+      in: 55,
+      out: 6,
+    });
+    expect(findTraexSessionIdByBotmuxSessionId).toHaveBeenCalledWith('botmux-sid');
+    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('mapped-traex-sid', undefined);
   });
 
   it('reports TraeX rollouts via the codex fold, capturing the turn_context model', () => {
@@ -539,7 +969,7 @@ describe('getSessionTokenUsage', () => {
       turns: 0,
       model: 'openrouter-1',
     });
-    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('traex-sid');
+    expect(findTraexRolloutBySessionId).toHaveBeenCalledWith('traex-sid', undefined);
   });
 
   it('clamps Codex cache buckets to raw input before deriving uncached input', () => {
@@ -568,6 +998,223 @@ describe('getSessionTokenUsage', () => {
       cacheCreateTokens: 5,
     });
     expect(usage!.inputTokens + usage!.cacheReadTokens + usage!.cacheCreateTokens).toBe(usage!.in);
+  });
+
+  it('reports Pi transcript usage in uncached and cache buckets', () => {
+    vi.mocked(findPiTranscriptBySessionId).mockReturnValue('/home/testuser/.pi/agent/sessions/--tmp/2026-08-03_pi-sid.jsonl');
+    setupJsonl(JSON.stringify({
+      type: 'message',
+      message: {
+        id: 'pi-msg-1',
+        role: 'assistant',
+        model: 'claude-sonnet-4-20250514',
+        usage: {
+          input: 100,
+          output: 20,
+          cacheRead: 30,
+          cacheWrite: 10,
+          totalTokens: 160,
+        },
+      },
+    }));
+
+    expect(getSessionTokenUsage({
+      cliId: 'pi',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'pi-sid',
+      cwd: '/tmp',
+    })).toEqual({
+      in: 140,
+      out: 20,
+      inputTokens: 100,
+      outputTokens: 20,
+      cacheReadTokens: 30,
+      cacheCreateTokens: 10,
+      turns: 1,
+      model: 'claude-sonnet-4-20250514',
+    });
+    expect(findPiTranscriptBySessionId).toHaveBeenCalledWith('pi-sid', '/tmp', undefined, undefined);
+  });
+
+  it('reports Pi context usage without window when models.json is unavailable', () => {
+    vi.mocked(findPiTranscriptBySessionId).mockReturnValue('/home/testuser/.pi/agent/sessions/--tmp/2026-08-03_pi-sid.jsonl');
+    setupJsonl(JSON.stringify({
+      type: 'message',
+      message: {
+        id: 'pi-msg-1',
+        role: 'assistant',
+        model: 'deepseek-v4-flash',
+        usage: { input: 100, output: 20, cacheRead: 30, cacheWrite: 10 },
+      },
+    }));
+
+    const snapshot = getSessionUsageSnapshot({
+      cliId: 'pi',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'pi-sid',
+      cwd: '/tmp',
+    });
+    // input 100 + output 20 + cacheRead 30 + cacheWrite 10 = 160 (includes output)
+    expect(snapshot.context).toEqual({ usedTokens: 160 });
+  });
+
+  it('reports Pi context usage with window and percent from models.json', () => {
+    vi.mocked(findPiTranscriptBySessionId).mockReturnValue('/home/testuser/.pi/agent/sessions/--tmp/2026-08-03_pi-sid.jsonl');
+    const transcript = JSON.stringify({
+      type: 'message',
+      message: {
+        id: 'pi-msg-1',
+        role: 'assistant',
+        model: 'deepseek-v4-flash',
+        usage: { input: 400, output: 20, cacheRead: 100, cacheWrite: 0 },
+      },
+    });
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockImplementation((path: unknown) => {
+      return String(path).endsWith('models.json')
+        ? JSON.stringify({
+            providers: {
+              'team-gateway': {
+                models: [{ id: 'deepseek-v4-flash', contextWindow: 1000 }],
+              },
+            },
+          })
+        : transcript;
+    });
+
+    const snapshot = getSessionUsageSnapshot({
+      cliId: 'pi',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'pi-sid',
+      cwd: '/tmp',
+    });
+    // input 400 + output 20 + cacheRead 100 = 520 used tokens over a 1000 window → 52%
+    expect(snapshot.context).toEqual({ usedTokens: 520, windowTokens: 1000, percentUsed: 52 });
+  });
+
+  it('resolves Pi models.json window for provider/variant model id shapes', () => {
+    vi.mocked(findPiTranscriptBySessionId).mockReturnValue('/home/testuser/.pi/agent/sessions/--tmp/2026-08-03_pi-sid.jsonl');
+    const transcript = JSON.stringify({
+      type: 'message',
+      message: {
+        id: 'pi-msg-1',
+        role: 'assistant',
+        model: 'team-gateway/deepseek-v4-flash:max',
+        usage: { input: 250, output: 20, cacheRead: 0, cacheWrite: 0 },
+      },
+    });
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockImplementation((path: unknown) => {
+      return String(path).endsWith('models.json')
+        ? JSON.stringify({
+            providers: {
+              'team-gateway': {
+                models: [{ id: 'deepseek-v4-flash', contextWindow: 1000 }],
+              },
+            },
+          })
+        : transcript;
+    });
+
+    const snapshot = getSessionUsageSnapshot({
+      cliId: 'pi',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'pi-sid',
+      cwd: '/tmp',
+    });
+    // input 250 + output 20 = 270 over a 1000 window → 27%
+    expect(snapshot.context).toEqual({ usedTokens: 270, windowTokens: 1000, percentUsed: 27 });
+  });
+
+  it('prefers usage.totalTokens for Pi native context accounting', () => {
+    vi.mocked(findPiTranscriptBySessionId).mockReturnValue('/home/testuser/.pi/agent/sessions/--tmp/2026-08-03_pi-sid.jsonl');
+    // Mirrors a real Pi 0.84 transcript tail: totalTokens is the authoritative
+    // context value; the four-part sum must only be a fallback.
+    setupJsonl(JSON.stringify({
+      type: 'message',
+      message: {
+        id: 'pi-msg-tt',
+        role: 'assistant',
+        model: 'deepseek-v4-flash',
+        usage: { input: 11684, output: 33, cacheRead: 0, cacheWrite: 0, totalTokens: 11717 },
+      },
+    }));
+
+    const snapshot = getSessionUsageSnapshot({
+      cliId: 'pi',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'pi-sid',
+      cwd: '/tmp',
+    });
+    expect(snapshot.context).toEqual({ usedTokens: 11717 });
+  });
+
+  it('resolves Pi context window by transcript provider when bare model id collides', () => {
+    vi.mocked(findPiTranscriptBySessionId).mockReturnValue('/home/testuser/.pi/agent/sessions/--tmp/2026-08-03_pi-sid.jsonl');
+    const transcript = JSON.stringify({
+      type: 'message',
+      message: {
+        id: 'pi-msg-collide',
+        role: 'assistant',
+        provider: 'team-gateway',
+        model: 'shared-model',
+        usage: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+    });
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockImplementation((path: unknown) => {
+      return String(path).endsWith('models.json')
+        ? JSON.stringify({
+            providers: {
+              'team-gateway': { models: [{ id: 'shared-model', contextWindow: 1000 }] },
+              'other-provider': { models: [{ id: 'shared-model', contextWindow: 2000 }] },
+            },
+          })
+        : transcript;
+    });
+
+    const snapshot = getSessionUsageSnapshot({
+      cliId: 'pi',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'pi-sid',
+      cwd: '/tmp',
+    });
+    // provider-qualified hit wins: 100 over team-gateway's 1000 → 10% (not other-provider's 2000)
+    expect(snapshot.context).toEqual({ usedTokens: 100, windowTokens: 1000, percentUsed: 10 });
+  });
+
+  it('drops ambiguous bare Pi model ids instead of silently picking a provider', () => {
+    vi.mocked(findPiTranscriptBySessionId).mockReturnValue('/home/testuser/.pi/agent/sessions/--tmp/2026-08-03_pi-sid.jsonl');
+    // No provider recorded in transcript + same bare id with different windows
+    // under two providers → must degrade to used-tokens-only, not guess.
+    const transcript = JSON.stringify({
+      type: 'message',
+      message: {
+        id: 'pi-msg-ambiguous',
+        role: 'assistant',
+        model: 'shared-model',
+        usage: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0 },
+      },
+    });
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockImplementation((path: unknown) => {
+      return String(path).endsWith('models.json')
+        ? JSON.stringify({
+            providers: {
+              'team-gateway': { models: [{ id: 'shared-model', contextWindow: 1000 }] },
+              'other-provider': { models: [{ id: 'shared-model', contextWindow: 2000 }] },
+            },
+          })
+        : transcript;
+    });
+
+    const snapshot = getSessionUsageSnapshot({
+      cliId: 'pi',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'pi-sid',
+      cwd: '/tmp',
+    });
+    expect(snapshot.context).toEqual({ usedTokens: 100 });
   });
 
   it('reports CoCo nested response_meta usage without counting agent_end duplicates', () => {
@@ -822,6 +1469,27 @@ describe('getSessionTokenUsage', () => {
     expect(findCodexRolloutBySessionId).toHaveBeenCalledTimes(1);
   });
 
+  it('does not scan Codex history when cliSessionId is already authoritative', () => {
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue(
+      '/home/testuser/.codex/sessions/rollout-codex-explicit.jsonl',
+    );
+    setupJsonl(JSON.stringify({
+      type: 'event_msg',
+      payload: {
+        type: 'token_count',
+        info: { total_token_usage: { input_tokens: 1, output_tokens: 1 } },
+      },
+    }));
+
+    getSessionTokenUsage({
+      cliId: 'codex',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'codex-explicit',
+    });
+
+    expect(findCodexSessionIdByBotmuxSessionId).not.toHaveBeenCalled();
+  });
+
   it('retries a missed codex path lookup only after the retry window', () => {
     vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue(undefined);
     vi.mocked(findCodexRolloutBySessionId).mockReturnValue(undefined);
@@ -933,22 +1601,170 @@ describe('getSessionTokenUsage', () => {
   });
 });
 
-// ── formatNumber ────────────────────────────────────────────────────────
-
-describe('formatNumber', () => {
-  it('formats small numbers without commas', () => {
-    expect(formatNumber(42)).toBe('42');
+describe('usage recovery checkpoints', () => {
+  it.each(['codex', 'traex'] as const)('recovers %s dates and model switches only from an exact baseline', cliId => {
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/tmp/recovery.jsonl');
+    vi.mocked(findTraexRolloutBySessionId).mockReturnValue('/tmp/recovery.jsonl');
+    const query = { cliId, sessionId: 'bot', cliSessionId: 'native' };
+    const checkpoint = (input: number, timestamp: string) => JSON.stringify({ timestamp,
+      type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: {
+        input_tokens: input, output_tokens: 0, cached_input_tokens: 0,
+      } } } });
+    const snapshot = (input: number) => ({ in: input, out: 0, inputTokens: input, outputTokens: 0,
+      cacheReadTokens: 0, cacheCreateTokens: 0, model: 'b', turns: 0 });
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockReturnValue([
+      JSON.stringify({ type: 'turn_context', payload: { model: 'a' } }),
+      checkpoint(100, '2026-01-01T10:00:00Z'),
+      checkpoint(150, '2026-01-01T23:00:00Z'),
+      JSON.stringify({ type: 'turn_context', payload: { model: 'b' } }),
+      checkpoint(200, '2026-01-02T01:00:00Z'), '',
+    ].join('\n'));
+    expect(getSessionUsageRecovery(query, snapshot(100), snapshot(200))?.map(p =>
+      [p.at.toISOString(), p.usage.model, p.usage.inputTokens])).toEqual([
+        ['2026-01-01T23:00:00.000Z', 'a', 150], ['2026-01-02T01:00:00.000Z', 'b', 200],
+      ]);
+    expect(getSessionUsageRecovery(query, snapshot(125), snapshot(200))).toBeNull();
+    expect(getSessionUsageRecovery(query, snapshot(100), snapshot(250))).toBeNull();
+    vi.mocked(readFileSync).mockReturnValue([
+      JSON.stringify({ type: 'turn_context', payload: { model: 'a' } }),
+      checkpoint(100, '2026-01-02T10:00:00Z'), checkpoint(200, '2026-01-01T23:00:00Z'), '',
+    ].join('\n'));
+    expect(getSessionUsageRecovery(query, snapshot(100), snapshot(200))).toBeNull();
   });
 
-  it('formats thousands with commas', () => {
-    expect(formatNumber(1_234)).toBe('1,234');
+  it('returns only a proven prefix when recovery reaches the shared transcript scan budget', () => {
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/tmp/recovery.jsonl');
+    const query = { cliId: 'codex' as const, sessionId: 'bot', cliSessionId: 'native' };
+    const checkpoint = (input: number, timestamp: string) => JSON.stringify({ timestamp,
+      type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: {
+        input_tokens: input, output_tokens: 0, cached_input_tokens: 0,
+      } } } });
+    const snapshot = (input: number) => ({ in: input, out: 0, inputTokens: input, outputTokens: 0,
+      cacheReadTokens: 0, cacheCreateTokens: 0, model: 'a', turns: 0 });
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockReturnValue([
+      JSON.stringify({ type: 'turn_context', payload: { model: 'a' } }),
+      checkpoint(100, '2026-01-01T10:00:00Z'),
+      checkpoint(150, '2026-01-01T11:00:00Z'), '',
+    ].join('\n'));
+    const defaultStat = vi.mocked(statSync).getMockImplementation()!;
+    try {
+      vi.mocked(statSync).mockImplementation((path: any) => {
+        const stat = defaultStat(path);
+        return path === '/tmp/recovery.jsonl'
+          ? { ...stat, size: MAX_USAGE_TRANSCRIPT_BYTES + 1 } as any
+          : stat;
+      });
+      // The enlarged stat forces a capped read. Only the complete checkpoint
+      // inside that window may be returned, and byte provenance stays internal.
+      const recovered = getSessionUsageRecovery(query, snapshot(100), snapshot(150));
+      expect(recovered?.map(point => point.usage.inputTokens)).toEqual([150]);
+      expect(JSON.stringify(recovered)).not.toContain('nativeOffset');
+    } finally {
+      vi.mocked(statSync).mockImplementation(defaultStat);
+    }
+  });
+});
+
+describe('getSessionUsageSnapshot costCny pricing', () => {
+  const pricing: ResolvedModelPricing = { usdCny: DEFAULT_USD_CNY };
+  const setupJsonl = (content: string): void => {
+    vi.mocked(existsSync).mockReturnValue(true);
+    vi.mocked(readFileSync).mockReturnValue(content);
+  };
+
+  it('fills costCny on the cumulative Claude totals when pricing is supplied and the model is priced', () => {
+    setupJsonl([
+      assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5 }),
+      assistantLine({ input: 200, output: 80, cacheRead: 20, cacheCreate: 0 }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+      pricing,
+    });
+
+    expect(snap.tokens).toMatchObject({ inputTokens: 300, outputTokens: 130 });
+    expect(snap.costCny).toBeCloseTo(0.0207198, 6);
   });
 
-  it('formats millions with commas', () => {
-    expect(formatNumber(1_234_567)).toBe('1,234,567');
+  it('omits costCny when no pricing is supplied', () => {
+    setupJsonl(assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5 }));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+    });
+
+    expect(snap.tokens).not.toBeNull();
+    expect(snap.costCny).toBeUndefined();
   });
 
-  it('formats zero', () => {
-    expect(formatNumber(0)).toBe('0');
+  it('omits costCny when the model is unpriced (fail-closed, no guess)', () => {
+    setupJsonl(assistantLine({ input: 100, output: 50, model: 'grok-3' }));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+      pricing,
+    });
+
+    expect(snap.tokens).toMatchObject({ model: 'grok-3' });
+    expect(snap.costCny).toBeUndefined();
+  });
+
+  it('omits costCny when the transcript has no usage', () => {
+    setupJsonl(userLine('hi'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's1',
+      cwd: '/tmp',
+      fresh: true,
+      pricing,
+    });
+
+    expect(snap.tokens).toBeNull();
+    expect(snap.costCny).toBeUndefined();
+  });
+
+  it('prices the cumulative Codex token_count snapshot under the resolved model', () => {
+    vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue('codex-sid');
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/home/testuser/.codex/sessions/rollout-codex-sid.jsonl');
+    setupJsonl([
+      JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-5.1-codex' } }),
+      JSON.stringify({
+        type: 'event_msg',
+        payload: {
+          type: 'token_count',
+          info: {
+            total_token_usage: { input_tokens: 100, cached_input_tokens: 40, output_tokens: 20 },
+          },
+        },
+      }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'codex',
+      sessionId: 'botmux-sid',
+      fresh: true,
+      pricing,
+    });
+
+    expect(snap.tokens).toMatchObject({
+      inputTokens: 60,
+      outputTokens: 20,
+      cacheReadTokens: 40,
+      model: 'gpt-5.1-codex',
+    });
+    expect(snap.costCny).toBeCloseTo(0.003168, 6);
   });
 });

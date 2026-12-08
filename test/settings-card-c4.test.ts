@@ -65,6 +65,11 @@ describe('buildPatchFromAction — toggle', () => {
     expect(r).toEqual({ ok: true, value: { openTerminalInFeishu: false } });
   });
 
+  it('enableLocalCliOpen true → { enableLocalCliOpen: true }', () => {
+    const r = buildPatchFromAction(SETTINGS_ACTION_TOGGLE, { field: 'enableLocalCliOpen', next_value: 'true' }, {});
+    expect(r).toEqual({ ok: true, value: { enableLocalCliOpen: true } });
+  });
+
   it('autoUpdate true → { maintenance: { autoUpdate: { enabled: true } } }', () => {
     const r = buildPatchFromAction(SETTINGS_ACTION_TOGGLE, { field: 'autoUpdate', next_value: 'true' }, {});
     expect(r).toEqual({ ok: true, value: { maintenance: { autoUpdate: { enabled: true } } } });
@@ -680,4 +685,12 @@ describe('handleDashboardCommand dispatches settings to real handler', () => {
   // have real handlers, so the i18n stub text is no longer reachable via a
   // canonical module slug. Unknown-module fallback semantics are covered by
   // the help-text path in dashboard-command-c1.test.ts.
+});
+
+
+describe('version reminder card actions', () => {
+  it.each(['true', 'false'])('writes the boolean maintenance switch: %s', next => {
+    expect(buildPatchFromAction(SETTINGS_ACTION_TOGGLE, { field: 'notifyOnNewVersion', next_value: next }, {}))
+      .toEqual({ ok: true, value: { maintenance: { notifyOnNewVersion: next === 'true' } } });
+  });
 });
