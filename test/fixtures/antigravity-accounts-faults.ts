@@ -21,12 +21,15 @@ function writeToken(path: string, raw: string): void {
   fs.mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   fs.writeFileSync(path, raw, { mode: 0o600 });
 }
-function fixture(name: string) {
+function fixture(name: string, detectLiveFilename = false) {
   const base = join(root, name);
   const homeDir = join(base, 'home');
   const botmuxConfigDir = join(base, 'botmux');
   const liveTokenPath = join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
-  const opts: Opts = { homeDir, botmuxConfigDir, liveTokenPath, now: () => nowMs, platform: 'linux', env: {} };
+  const opts: Opts = {
+    homeDir, botmuxConfigDir, now: () => nowMs, platform: 'linux', env: {},
+    ...(detectLiveFilename ? {} : { liveTokenPath }),
+  };
   fs.mkdirSync(base, { recursive: true });
   return { base, opts, liveTokenPath, botmuxConfigDir };
 }
@@ -49,6 +52,7 @@ let failStateRenameTarget: string | undefined;
 let stateRenameInjected = false;
 let failUnlinkTarget: string | undefined;
 let unlinkInjected = false;
+let publishUnifiedAfterRename: { legacyPath: string; stagedPath: string } | undefined;
 
 // Install every hook BEFORE loading the service/atomic-write module. Node's
 // syncBuiltinESMExports then publishes the wrappers to named builtin imports;
@@ -72,7 +76,12 @@ fs.renameSync = function patched(from: fs.PathLike, to: fs.PathLike): void {
     stateRenameInjected = true;
     throw Object.assign(new Error('injected state rename EIO'), { code: 'EIO' });
   }
-  return originalRename(from, to);
+  originalRename(from, to);
+  const competingWrite = publishUnifiedAfterRename;
+  if (competingWrite && String(to) === competingWrite.legacyPath) {
+    publishUnifiedAfterRename = undefined;
+    originalRename(competingWrite.stagedPath, `${competingWrite.legacyPath}-unified`);
+  }
 };
 fs.unlinkSync = function patched(path: fs.PathLike): void {
   if (failUnlinkTarget && String(path) === failUnlinkTarget) {
@@ -85,6 +94,35 @@ syncBuiltinESMExports();
 
 const results: Record<string, unknown> = {};
 const svc = await import('../../src/services/antigravity-accounts.js');
+for (const action of ['use', 'save', 'explicit-path'] as const) {
+  const f = fixture(`concurrent-filename-change-${action}`, action !== 'explicit-path');
+  seedTwoAccounts(svc, f);
+  const stagedPath = join(dirname(f.liveTokenPath), '.incoming-oauth');
+  writeToken(stagedPath, token('competing@example.test'));
+  const isolated = join(f.base, 'isolated.json');
+  writeToken(isolated, token('new-login@example.test'));
+  publishUnifiedAfterRename = { legacyPath: fs.realpathSync(f.liveTokenPath), stagedPath };
+  let thrown = '';
+  try {
+    if (action === 'save') svc.saveAntigravityAccount('acc3', { ...f.opts, sourceTokenPath: isolated, activate: true });
+    else svc.useAntigravityAccount('acc2', f.opts);
+  } catch (err) {
+    thrown = err instanceof Error ? err.message : String(err);
+  } finally {
+    publishUnifiedAfterRename = undefined;
+  }
+  const inspection = svc.inspectAntigravityAccounts(f.opts);
+  const vault = join(f.botmuxConfigDir, 'antigravity-accounts');
+  const recoveryPath = join(vault, 'recovery', 'acc3.json');
+  results[`concurrent-filename-change-${action}`] = {
+    thrown,
+    activeId: inspection.activeId,
+    legacyEmail: JSON.parse(fs.readFileSync(f.liveTokenPath, 'utf8')).id_token_email,
+    unifiedEmail: JSON.parse(fs.readFileSync(`${f.liveTokenPath}-unified`, 'utf8')).id_token_email,
+    savedAcc3: fs.existsSync(join(vault, 'tokens', 'acc3.json')),
+    recoveryEmail: fs.existsSync(recoveryPath) ? JSON.parse(fs.readFileSync(recoveryPath, 'utf8')).id_token_email : undefined,
+  };
+}
 {
   const f = fixture('post-rename-fsync');
   seedTwoAccounts(svc, f);

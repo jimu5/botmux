@@ -1,17 +1,19 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   antigravitySessionStateDir,
   antigravityTerminalStateDir,
   antigravityTerminalStateName,
+  prepareAntigravityAcpState,
   prepareAntigravityTerminalState,
   syncAntigravityTerminalSharedLinks,
 } from '../src/services/antigravity-acp-state.js';
 import { antigravityBridgeSpec, createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
 import { readLiveCliAutoTitle } from '../src/core/cli-auto-title.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import { copyAntigravityOAuthTokenSnapshot } from '../src/services/antigravity-oauth-token.js';
 
 const roots: string[] = [];
 const savedHomes: Array<string | undefined> = [];
@@ -79,6 +81,96 @@ describe('Antigravity terminal topic state isolation', () => {
     expect(existsSync(join(b, 'conversation_summaries.db'))).toBe(false);
     expect(existsSync(join(b, 'history.jsonl'))).toBe(false);
     expect(existsSync(join(b, 'cache', 'last_conversations.json'))).toBe(false);
+  });
+
+  it.each([
+    ['terminal', prepareAntigravityTerminalState],
+    ['ACP', prepareAntigravityAcpState],
+  ] as const)('refreshes %s credential links on cold prepare and supports both filenames', (_transport, prepare) => {
+    const { home, shared } = fixture();
+    const unified = 'antigravity-oauth-token-unified';
+    const legacy = 'antigravity-oauth-token';
+    writeFileSync(join(shared, unified), 'unified-v1');
+    const root = prepare({ home, sessionId: 'topic-a' });
+    const unifiedLink = join(root, unified);
+    const legacyLink = join(root, legacy);
+    for (const target of [unifiedLink, legacyLink]) {
+      expect(readlinkSync(target)).toBe(join('..', '..', unified));
+      expect(readFileSync(target, 'utf8')).toBe('unified-v1');
+    }
+    expect(existsSync(join(shared, legacy))).toBe(false);
+
+    writeFileSync(join(shared, unified), 'unified-v2');
+    writeFileSync(join(shared, legacy), 'shared-legacy');
+    rmSync(unifiedLink);
+    writeFileSync(unifiedLink, 'stale-standalone');
+    rmSync(legacyLink);
+    symlinkSync(join(shared, legacy), legacyLink);
+    prepare({ home, sessionId: 'topic-a' });
+    expect(readFileSync(unifiedLink, 'utf8')).toBe('unified-v2');
+    expect(readFileSync(legacyLink, 'utf8')).toBe('unified-v2');
+    expect(readFileSync(join(shared, legacy), 'utf8')).toBe('shared-legacy');
+
+    rmSync(join(shared, unified));
+    prepare({ home, sessionId: 'topic-a' });
+    expect(lstatSync(unifiedLink, { throwIfNoEntry: false })).toBeUndefined();
+    expect(readlinkSync(legacyLink)).toBe(join('..', '..', legacy));
+    expect(readFileSync(legacyLink, 'utf8')).toBe('shared-legacy');
+
+    // An agy atomic refresh can replace the legacy link with a standalone file.
+    const nativeTemp = join(root, '.agy-token-refresh');
+    writeFileSync(nativeTemp, 'standalone-legacy');
+    renameSync(nativeTemp, legacyLink);
+    rmSync(join(shared, legacy));
+    writeFileSync(join(shared, unified), 'unified-v3');
+    prepare({ home, sessionId: 'topic-a' });
+    expect(readlinkSync(legacyLink)).toBe(join('..', '..', unified));
+    expect(readFileSync(legacyLink, 'utf8')).toBe('unified-v3');
+    expect(readFileSync(unifiedLink, 'utf8')).toBe('unified-v3');
+  });
+
+  it('copies one preferred OAuth fixture with relative aliases in a disposable snapshot', () => {
+    const { home, shared } = fixture();
+    const snapshot = join(home, 'snapshot');
+    const unified = 'antigravity-oauth-token-unified';
+    const legacy = 'antigravity-oauth-token';
+    writeFileSync(join(shared, unified), 'unified');
+    writeFileSync(join(shared, legacy), 'legacy');
+    copyAntigravityOAuthTokenSnapshot(shared, snapshot);
+    expect(readlinkSync(join(snapshot, legacy))).toBe(unified);
+    expect(readFileSync(join(snapshot, legacy), 'utf8')).toBe('unified');
+    writeFileSync(join(snapshot, legacy), 'fake-refresh');
+    expect(readFileSync(join(snapshot, unified), 'utf8')).toBe('fake-refresh');
+    expect(readFileSync(join(shared, unified), 'utf8')).toBe('unified');
+    expect(readFileSync(join(shared, legacy), 'utf8')).toBe('legacy');
+  });
+
+  it.each(['scope', 'topic'])('rejects a symlinked %s directory before changing token entries', level => {
+    const { home, shared } = fixture();
+    const token = join(shared, 'antigravity-oauth-token');
+    writeFileSync(token, 'shared-token');
+    const root = antigravityTerminalStateDir('topic-a', home);
+    const redirect = level === 'scope' ? dirname(root) : root;
+    mkdirSync(dirname(redirect), { recursive: true });
+    symlinkSync(shared, redirect);
+    expect(() => prepareAntigravityTerminalState({ home, sessionId: 'topic-a' })).toThrow(/Unsafe Antigravity topic state directory/);
+    expect(readFileSync(token, 'utf8')).toBe('shared-token');
+  });
+
+  it('refuses to use a shared token symlink or replace a topic token directory', () => {
+    const { home, shared } = fixture();
+    const legacy = join(shared, 'antigravity-oauth-token');
+    const unified = join(shared, 'antigravity-oauth-token-unified');
+    writeFileSync(legacy, 'shared-token');
+    symlinkSync(legacy, unified);
+    expect(() => prepareAntigravityTerminalState({ home, sessionId: 'topic-a' })).toThrow(/shared OAuth token is not a regular file/);
+    rmSync(unified);
+    const root = prepareAntigravityTerminalState({ home, sessionId: 'topic-a' });
+    const target = join(root, 'antigravity-oauth-token-unified');
+    mkdirSync(target);
+    expect(() => syncAntigravityTerminalSharedLinks(root, home)).toThrow(/Unsafe Antigravity topic OAuth token path/);
+    expect(lstatSync(target).isDirectory()).toBe(true);
+    expect(readFileSync(legacy, 'utf8')).toBe('shared-token');
   });
 
   it('imports only the exact legacy conversation with committed WAL on first cold resume and never resurrects stale global state', () => {

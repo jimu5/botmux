@@ -95,6 +95,98 @@ describe('antigravity-accounts vault & rotation', () => {
     expect(maskAntigravityEmail('ab@gmail.com')).toBe('a***@gmail.com');
   });
 
+  it('saves and switches the preferred unified credential, then restores its filename if missing', () => {
+    const unifiedPath = `${liveTokenPath}-unified`;
+    const first = makeTokenJson({ email: 'unified@example.test' });
+    const second = makeTokenJson({ email: 'other@example.test' });
+    const legacy = makeTokenJson({ email: 'legacy@example.test' });
+    writeToken(unifiedPath, first);
+    expect(inspectAntigravityAccounts(storeOpts)).toMatchObject({ liveTokenPresent: true, liveEmail: 'unified@example.test' });
+    expect(detectAntigravityKeyringRisk({ ...storeOpts, env: { DBUS_SESSION_BUS_ADDRESS: 'fake-bus' } }).status).toBe('file-storage-active');
+    expect(saveAntigravityAccount('first', storeOpts)).toMatchObject({ email: 'unified@example.test', activated: true });
+    writeToken(liveTokenPath, legacy);
+    const secondPath = join(root, 'other.json');
+    writeToken(secondPath, second);
+    saveAntigravityAccount('second', { ...storeOpts, sourceTokenPath: secondPath });
+
+    expect(useAntigravityAccount('second', storeOpts)).toMatchObject({ fromId: 'first', toId: 'second' });
+    expect(readFileSync(unifiedPath, 'utf8')).toBe(second);
+    expect(rotateAntigravityAccountOnQuotaLimit({ failedAccountId: 'second' }, storeOpts)).toMatchObject({ outcome: 'rotated', fromId: 'second', toId: 'first' });
+    expect(readFileSync(unifiedPath, 'utf8')).toBe(first);
+    expect(readFileSync(liveTokenPath, 'utf8')).toBe(legacy);
+    rmSync(unifiedPath);
+    rmSync(liveTokenPath);
+    expect(reconcileActiveAntigravityToken(storeOpts)).toMatchObject({ activeId: 'first', restored: true });
+    expect(readFileSync(unifiedPath, 'utf8')).toBe(first);
+    expect(existsSync(liveTokenPath)).toBe(false);
+  });
+
+  it('rejects a symlink claiming the preferred unified path without changing the legacy credential', () => {
+    const unifiedPath = `${liveTokenPath}-unified`;
+    const first = makeTokenJson({ email: 'first@example.test' });
+    const secondPath = join(root, 'second.json');
+    writeToken(liveTokenPath, first);
+    saveAntigravityAccount('first', storeOpts);
+    writeToken(secondPath, makeTokenJson({ email: 'second@example.test' }));
+    saveAntigravityAccount('second', { ...storeOpts, sourceTokenPath: secondPath });
+    symlinkSync(liveTokenPath, unifiedPath);
+
+    expect(() => useAntigravityAccount('second', storeOpts)).toThrow(/unified is a symlink/);
+    expect(inspectAntigravityAccounts(storeOpts)).toMatchObject({ activeId: 'first', liveTokenPresent: false });
+    expect(readFileSync(liveTokenPath, 'utf8')).toBe(first);
+    expect(lstatSync(unifiedPath).isSymbolicLink()).toBe(true);
+  });
+
+  it('remembers the live credential filename only for the HOME where it was detected', () => {
+    const first = makeTokenJson({ email: 'first@example.test' });
+    const otherHome = join(root, 'other-home');
+    const otherOpts = { ...storeOpts, homeDir: otherHome };
+    const otherLegacy = join(otherHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    const otherUnified = `${otherLegacy}-unified`;
+    writeToken(liveTokenPath, first);
+    saveAntigravityAccount('first', storeOpts);
+    writeToken(otherUnified, first);
+    expect(reconcileActiveAntigravityToken(otherOpts)).toMatchObject({ activeId: 'first' });
+
+    rmSync(liveTokenPath);
+    expect(reconcileActiveAntigravityToken(storeOpts)).toMatchObject({ restored: true });
+    expect(readFileSync(liveTokenPath, 'utf8')).toBe(first);
+    expect(existsSync(`${liveTokenPath}-unified`)).toBe(false);
+    rmSync(otherUnified);
+    expect(reconcileActiveAntigravityToken(otherOpts)).toMatchObject({ restored: true });
+    expect(readFileSync(otherUnified, 'utf8')).toBe(first);
+    expect(existsSync(otherLegacy)).toBe(false);
+
+    rmSync(otherUnified);
+    writeToken(otherLegacy, first);
+    expect(reconcileActiveAntigravityToken(otherOpts)).toMatchObject({ activeId: 'first' });
+    rmSync(otherLegacy);
+    expect(reconcileActiveAntigravityToken(otherOpts)).toMatchObject({ restored: true });
+    expect(readFileSync(otherLegacy, 'utf8')).toBe(first);
+    expect(existsSync(otherUnified)).toBe(false);
+  });
+
+  it.each([false, true])('imports unified login with an existing legacy credential: %s', async hasLegacy => {
+    const legacy = makeTokenJson({ email: 'primary@example.test' });
+    const account = makeTokenJson({ email: 'new@example.test' });
+    if (hasLegacy) writeToken(liveTokenPath, legacy);
+    await runAntigravityAccountsCommand(['login', 'new-account', '--activate'], {
+      storeOptions: storeOpts,
+      agyBin: '/fake/agy',
+      writeOut: () => {},
+      runLoginProcess: async ({ tempHome }) => {
+        const legacyPath = join(tempHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+        writeToken(legacyPath, legacy);
+        writeToken(`${legacyPath}-unified`, account);
+        return 0;
+      },
+    });
+    const unifiedPath = `${liveTokenPath}-unified`;
+    expect(readFileSync(hasLegacy ? liveTokenPath : unifiedPath, 'utf8')).toBe(account);
+    expect(existsSync(hasLegacy ? unifiedPath : liveTokenPath)).toBe(false);
+    expect(inspectAntigravityAccounts(storeOpts)).toMatchObject({ activeId: 'new-account', liveTokenMatchesActive: true });
+  });
+
   it('saves multiple accounts, rejects duplicate emails, enforces 0600/0700 perms, and never leaks secrets into state or inspection', () => {
     const secretA1 = 'ya29.super-secret-access-A1';
     const secretR1 = '1//super-secret-refresh-R1';
@@ -835,7 +927,7 @@ describe('antigravity-accounts vault & rotation', () => {
       agyBin: '/fake/agy',
       runLoginProcess: async ({ tempHome }) => {
         observedTempHome = tempHome;
-        writeToken(join(tempHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), makeTokenJson({ email: 'b@example.com' }));
+        writeToken(join(tempHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'), makeTokenJson({ email: 'b@example.com' }));
         writeFileSync(statePath, '{corrupted-during-oauth');
         return 0;
       },

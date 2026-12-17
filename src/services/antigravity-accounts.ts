@@ -3,12 +3,12 @@
  * cross-process quota-limit rotation.
  *
  * `agy` stores file-fallback OAuth credentials at
- * `~/.gemini/antigravity-cli/antigravity-oauth-token` (0600 JSON) whenever no
- * OS keyring daemon is active (headless Linux servers / containers). It exposes
+ * `~/.gemini/antigravity-cli/` (0600 JSON) whenever no OS keyring daemon is
+ * active (headless Linux servers / containers). It exposes
  * no env var to relocate only the token file; changing `$HOME` relocates the
  * whole shell environment and splits conversation history across accounts.
  *
- * This service keeps named snapshots of `antigravity-oauth-token` in
+ * This service keeps named credential snapshots in
  * `~/.botmux/antigravity-accounts/` under a cross-process file lock so multiple
  * Botmux daemons and the `botmux agy-accounts` CLI share one consistent active
  * account, safely sync back refreshed tokens by `id_token_email`, and rotate to
@@ -27,11 +27,14 @@ import {
   unlinkSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveBotmuxConfigDir } from '../core/config-dir.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
+import { ANTIGRAVITY_OAUTH_TOKEN_NAMES, findAntigravityOAuthTokenName } from './antigravity-oauth-token.js';
+
+const [UNIFIED_TOKEN_NAME, LEGACY_TOKEN_NAME] = ANTIGRAVITY_OAUTH_TOKEN_NAMES;
 
 export const ANTIGRAVITY_ACCOUNT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export const DEFAULT_ANTIGRAVITY_COOLDOWN_MS = 30 * 60 * 1000;
@@ -70,6 +73,8 @@ export interface AntigravityAccountStateV1 {
   autoRotate: boolean;
   activeId: string | null;
   lastRotatedAtMs?: number;
+  /** Remember which homes use the unified filename even if the live file is removed. */
+  unifiedTokenDirs?: string[];
   accounts: AntigravityAccountEntry[];
 }
 
@@ -179,19 +184,40 @@ interface ResolvedPaths {
   statePath: string;
   unmanagedBackupPath: string;
   liveTokenPath: string;
+  liveTokenDir?: string;
 }
 
 function resolvePaths(opts: AntigravityAccountStoreOptions = {}): ResolvedPaths {
   const home = opts.homeDir ?? homedir();
   const botmuxDir = opts.botmuxConfigDir ?? resolveBotmuxConfigDir({ homeDir: home });
   const vaultDir = join(botmuxDir, 'antigravity-accounts');
+  const liveTokenDir = resolve(home, '.gemini', 'antigravity-cli');
   return {
     vaultDir,
     tokensDir: join(vaultDir, 'tokens'),
     statePath: join(vaultDir, 'state.json'),
     unmanagedBackupPath: join(vaultDir, 'last-unmanaged-token.json'),
-    liveTokenPath: opts.liveTokenPath ?? join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+    liveTokenPath: opts.liveTokenPath ?? join(liveTokenDir, LEGACY_TOKEN_NAME),
+    ...(opts.liveTokenPath === undefined ? { liveTokenDir } : {}),
   };
+}
+
+/** Pin the filename under the vault lock so read, write and rollback use the
+ * same path. An explicit override already supplies that path. */
+function selectLiveTokenPath(paths: ResolvedPaths, state?: AntigravityAccountStateV1, sourcePath?: string): boolean {
+  const dir = paths.liveTokenDir;
+  if (!dir) return false;
+  const unifiedDirs = state?.unifiedTokenDirs ?? [];
+  const wasUnified = unifiedDirs.includes(dir);
+  const sourceIsUnified = sourcePath !== undefined && basename(sourcePath) === UNIFIED_TOKEN_NAME;
+  const name = findAntigravityOAuthTokenName(dir) ?? (wasUnified || sourceIsUnified ? UNIFIED_TOKEN_NAME : LEGACY_TOKEN_NAME);
+  paths.liveTokenPath = join(dir, name);
+  const isUnified = name === UNIFIED_TOKEN_NAME;
+  if (!state || wasUnified === isUnified) return false;
+  const updatedDirs = isUnified ? [...unifiedDirs, dir] : unifiedDirs.filter(value => value !== dir);
+  if (updatedDirs.length > 0) state.unifiedTokenDirs = updatedDirs;
+  else delete state.unifiedTokenDirs;
+  return true;
 }
 
 /** Resolve the live credential HOME from the exact spawn environment while
@@ -397,11 +423,15 @@ function readStateUnlocked(statePath: string): AntigravityAccountStateV1 | undef
     && Number.isFinite(obj.lastRotatedAtMs) && obj.lastRotatedAtMs > 0
     ? Math.round(obj.lastRotatedAtMs)
     : undefined;
+  const unifiedTokenDirs = Array.isArray(obj.unifiedTokenDirs)
+    ? [...new Set(obj.unifiedTokenDirs.filter((dir): dir is string => typeof dir === 'string' && resolve(dir) === dir && !dir.includes('\0')))]
+    : [];
   return {
     version: 1,
     autoRotate: obj.autoRotate !== false,
     activeId,
     ...(lastRotatedAtMs !== undefined ? { lastRotatedAtMs } : {}),
+    ...(unifiedTokenDirs.length > 0 ? { unifiedTokenDirs } : {}),
     accounts,
   };
 }
@@ -434,7 +464,7 @@ function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): void {
   try {
     const st = lstatSync(paths.liveTokenPath);
     if (st.isSymbolicLink()) {
-      throw new Error('live antigravity-oauth-token is a symlink; refusing to overwrite through symlink');
+      throw new Error(`live ${basename(paths.liveTokenPath)} is a symlink; refusing to overwrite through symlink`);
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
@@ -492,10 +522,10 @@ function readLiveTokenRawForRollback(paths: ResolvedPaths): string | undefined {
     throw err;
   }
   if (st.isSymbolicLink()) {
-    throw new Error('live antigravity-oauth-token is a symlink; refusing to overwrite through symlink');
+    throw new Error(`live ${basename(paths.liveTokenPath)} is a symlink; refusing to overwrite through symlink`);
   }
   if (!st.isFile()) {
-    throw new Error('live antigravity-oauth-token is not a regular file');
+    throw new Error(`live ${basename(paths.liveTokenPath)} is not a regular file`);
   }
   return readFileSync(paths.liveTokenPath, 'utf8');
 }
@@ -511,6 +541,13 @@ function rollbackLiveTokenIfUnchanged(
   else writeLiveTokenLocked(paths, previousRaw);
 }
 
+function assertLiveTokenPathStillSelected(paths: ResolvedPaths): void {
+  // A native login can publish a preferred filename while Botmux holds the vault lock.
+  if (paths.liveTokenDir && findAntigravityOAuthTokenName(paths.liveTokenDir) !== basename(paths.liveTokenPath)) {
+    throw new Error('Antigravity live OAuth credential filename changed during account activation');
+  }
+}
+
 /** Commit the live credential and state as one recoverable transaction. If the
  * state rename really did not commit, put back the previous live value, but
  * only while it still equals this transaction's write (never clobber a racing
@@ -524,6 +561,7 @@ function writeLiveThenStateLocked(
   const previousRaw = readLiveTokenRawForRollback(paths);
   writeLiveTokenLocked(paths, rawJson);
   try {
+    assertLiveTokenPathStillSelected(paths);
     writeStateLocked(paths, state);
   } catch (err) {
     try {
@@ -713,7 +751,8 @@ export function detectAntigravityKeyringRisk(opts: AntigravityAccountStoreOption
   const platform = opts.platform ?? process.platform;
   const env = opts.env ?? process.env;
   const paths = resolvePaths(opts);
-  const liveExists = existsSync(paths.liveTokenPath);
+  selectLiveTokenPath(paths);
+  const liveExists = lstatSync(paths.liveTokenPath, { throwIfNoEntry: false })?.isFile();
 
   if (platform === 'darwin') {
     return {
@@ -724,7 +763,7 @@ export function detectAntigravityKeyringRisk(opts: AntigravityAccountStoreOption
   if (platform === 'linux' && env.DBUS_SESSION_BUS_ADDRESS && !liveExists) {
     return {
       status: 'linux-dbus-possible',
-      warning: '检测到 DBUS_SESSION_BUS_ADDRESS 且本地尚无 antigravity-oauth-token 文件，若桌面开启了 Secret Service (gnome-keyring)，agy 可能优先读取 Keyring。',
+      warning: '检测到 DBUS_SESSION_BUS_ADDRESS 且本地尚无 Antigravity OAuth 凭据文件，若桌面开启了 Secret Service (gnome-keyring)，agy 可能优先读取 Keyring。',
     };
   }
   if (!liveExists) {
@@ -738,6 +777,7 @@ export function inspectAntigravityAccounts(
   opts: AntigravityAccountStoreOptions = {},
 ): AntigravityAccountsInspection {
   const paths = resolvePaths(opts);
+  selectLiveTokenPath(paths);
   const nowMs = (opts.now ?? Date.now)();
   const live = readValidatedTokenFile(paths.liveTokenPath);
   const keyringRisk = detectAntigravityKeyringRisk(opts);
@@ -803,7 +843,7 @@ export function inspectAntigravityAccounts(
 }
 
 /**
- * Save a token file (defaults to live `~/.gemini/antigravity-cli/antigravity-oauth-token`)
+ * Save a token file (defaults to the live Antigravity OAuth credential)
  * into the vault under alias `id`.
  */
 export function saveAntigravityAccount(
@@ -824,9 +864,10 @@ export function saveAntigravityAccount(
   assertValidAccountId(id);
   const paths = resolvePaths(opts);
   const nowMs = (opts.now ?? Date.now)();
-  const sourcePath = opts.sourceTokenPath ?? paths.liveTokenPath;
-
   return withVaultLock(paths, () => {
+    selectLiveTokenPath(paths);
+    const sourcePath = opts.sourceTokenPath ?? paths.liveTokenPath;
+    const independentSource = sourcePath !== paths.liveTokenPath;
     const parsed = readValidatedTokenFile(sourcePath);
     if (!parsed.ok) {
       throw new Error(
@@ -836,7 +877,7 @@ export function saveAntigravityAccount(
       );
     }
 
-    if (sourcePath !== paths.liveTokenPath) {
+    if (independentSource) {
       preserveIndependentSourceSnapshotLocked(paths, id, parsed.token.rawJson);
     }
     const state = readStateUnlocked(paths.statePath) ?? defaultState();
@@ -875,7 +916,8 @@ export function saveAntigravityAccount(
     // the currently active alias from an isolated source (e.g. `login <activeId>`).
     const shouldActivate = opts.activate === true
       || state.activeId === null
-      || (state.activeId === id && sourcePath !== paths.liveTokenPath);
+      || (state.activeId === id && independentSource);
+    selectLiveTokenPath(paths, state, shouldActivate && independentSource ? sourcePath : undefined);
 
     let previousLiveRaw: string | undefined;
     let previousVaultRaw: string | undefined;
@@ -884,7 +926,7 @@ export function saveAntigravityAccount(
     try {
       // Preserve the pre-transaction live value. sync-back itself is a valid
       // independent refresh and is not rolled back; only THIS save's writes are.
-      if (shouldActivate && sourcePath !== paths.liveTokenPath) {
+      if (shouldActivate && independentSource) {
         previousLiveRaw = readLiveTokenRawForRollback(paths);
         const synced = syncLiveTokenBackLocked(paths, state);
         backupUnmanagedLiveTokenLocked(paths, state, synced.liveToken, synced.matchedId);
@@ -928,6 +970,7 @@ export function saveAntigravityAccount(
         const entry = state.accounts.find(a => a.id === id)!;
         entry.lastUsedAt = nowIso;
       }
+      if (writtenLiveRaw !== undefined) assertLiveTokenPathStillSelected(paths);
       writeStateLocked(paths, state);
       clearIndependentSourceRecoveryBestEffort(paths, id);
       return { id, email: parsed.token.email, updated, activated: shouldActivate };
@@ -1023,6 +1066,7 @@ export function useAntigravityAccount(
     if (!state || state.accounts.length === 0) {
       throw new Error('尚未托管任何 Antigravity 账号，请先执行 botmux agy-accounts save <别名> 或 login <别名>');
     }
+    selectLiveTokenPath(paths, state);
     const target = state.accounts.find(a => a.id === id);
     if (!target) throw new Error(`账号不存在: ${id}`);
     if (!target.enabled && !opts.allowDisabled) {
@@ -1074,6 +1118,7 @@ export function rotateNextAntigravityAccount(
     if (!state || state.accounts.length === 0) {
       throw new Error('尚未托管任何 Antigravity 账号');
     }
+    selectLiveTokenPath(paths, state);
     for (const acc of state.accounts) clearExpiredCooldown(acc, nowMs);
     const synced = syncLiveTokenBackLocked(paths, state);
     const exclude = state.activeId ? new Set([state.activeId]) : undefined;
@@ -1164,6 +1209,7 @@ export function removeAntigravityAccount(
     }
 
     const wasActive = state.activeId === id;
+    selectLiveTokenPath(paths, state);
     // Preserve any fresher live token belonging to another hosted account (or
     // back up an unmanaged live token) BEFORE overwriting liveTokenPath.
     const synced = syncLiveTokenBackLocked(paths, state);
@@ -1266,7 +1312,7 @@ export function reconcileActiveAntigravityToken(
     const state = readStateUnlocked(paths.statePath);
     if (!state || state.accounts.length === 0) return { managed: false };
 
-    let stateDirty = false;
+    let stateDirty = selectLiveTokenPath(paths, state);
     for (const acc of state.accounts) {
       if (clearExpiredCooldown(acc, nowMs)) stateDirty = true;
     }
@@ -1405,7 +1451,7 @@ export function rotateAntigravityAccountOnQuotaLimit(
         return { outcome: 'disabled' };
       }
 
-      let metadataDirty = false;
+      let metadataDirty = selectLiveTokenPath(paths, state);
       for (const acc of state.accounts) {
         if (clearExpiredCooldown(acc, nowMs)) metadataDirty = true;
       }

@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { runAntigravityAcp } from '../src/services/antigravity-acp.js';
+import { copyAntigravityOAuthTokenSnapshot } from '../src/services/antigravity-oauth-token.js';
 
 const { values } = parseArgs({ options: {
   'agy-bin': { type: 'string' }, 'auth-dir': { type: 'string' }, report: { type: 'string' },
@@ -16,8 +17,10 @@ if (process.env.BOTMUX_FENCED_RUN !== '1' || !basename(home).startsWith('bmx-fen
   throw new Error('Use fenced-run with --agy-bin, --auth-dir (disposable snapshot), and --report.');
 }
 const root = join(home, '.gemini', 'antigravity-cli');
-for (const name of ['antigravity-oauth-token', 'installation_id', 'jetski_state.pbtxt', 'cache/default_project_id.txt', 'cache/onboarding.json']) {
-  const source = join(resolve(values['auth-dir']), name);
+const auth = resolve(values['auth-dir']);
+copyAntigravityOAuthTokenSnapshot(auth, root);
+for (const name of ['installation_id', 'jetski_state.pbtxt', 'cache/default_project_id.txt', 'cache/onboarding.json']) {
+  const source = join(auth, name);
   if (!existsSync(source)) continue;
   const target = join(root, name); mkdirSync(dirname(target), { recursive: true }); copyFileSync(source, target);
 }

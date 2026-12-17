@@ -5,9 +5,10 @@
  * topic store. */
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { ANTIGRAVITY_OAUTH_TOKEN_NAMES, findAntigravityOAuthTokenName } from './antigravity-oauth-token.js';
 import { openDatabaseSyncOrThrow } from './sqlite-compat.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock } from '../utils/file-lock.js';
@@ -139,11 +140,61 @@ function lstatExists(path: string): boolean {
   }
 }
 
+function ensureTopicStateDirectory(root: string): void {
+  const scope = dirname(root);
+  mkdirSync(dirname(scope), { recursive: true, mode: 0o700 });
+  for (const dir of [scope, root]) {
+    try { mkdirSync(dir, { mode: 0o700 }); } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
+    if (!lstatSync(dir).isDirectory()) throw new Error(`Unsafe Antigravity topic state directory: ${dir}`);
+  }
+}
+
+function topicTokenEntry(path: string) {
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (entry && !entry.isFile() && !entry.isSymbolicLink()) {
+    throw new Error(`Unsafe Antigravity topic OAuth token path: ${path}`);
+  }
+  return entry;
+}
+
+function replaceTopicTokenLink(root: string, target: string, relativeSource: string, previous: ReturnType<typeof topicTokenEntry>): void {
+  if (!previous?.isSymbolicLink() || readlinkSync(target) !== relativeSource) {
+    // agy may replace its link during refresh. Rename only the topic entry so
+    // even a link targeting a shared credential cannot mutate its target.
+    const temporaryLink = join(root, `.oauth-link-${randomUUID()}`);
+    symlinkSync(relativeSource, temporaryLink);
+    try { renameSync(temporaryLink, target); }
+    finally { rmSync(temporaryLink, { force: true }); }
+  }
+}
+
+function syncSharedAntigravityToken(shared: string, root: string): void {
+  const name = findAntigravityOAuthTokenName(shared);
+  if (!name) return;
+  const source = join(shared, name);
+  if (!lstatSync(source).isFile()) throw new Error(`Antigravity shared OAuth token is not a regular file: ${source}`);
+
+  const [unified, legacy] = ANTIGRAVITY_OAUTH_TOKEN_NAMES;
+  const unifiedPath = join(root, unified);
+  const legacyPath = join(root, legacy);
+  const previousUnified = topicTokenEntry(unifiedPath);
+  const previousLegacy = topicTokenEntry(legacyPath);
+  const relativeSource = join('..', '..', name);
+  // Some agy entry points still open the legacy name even with a unified
+  // credential. Both names in a topic resolve to the same selected file.
+  replaceTopicTokenLink(root, legacyPath, relativeSource, previousLegacy);
+  if (name === unified) replaceTopicTokenLink(root, unifiedPath, relativeSource, previousUnified);
+  else if (previousUnified) unlinkSync(unifiedPath);
+}
+
 function linkSharedAntigravityFiles(shared: string, root: string, includeTuiCache: boolean): void {
   // The CLI's file-fallback OAuth identity and user settings remain shared;
   // never link conversations, summaries, presence locks, history or the brain tree.
   // Relative targets keep links valid across symlinked homes and sandbox overlays.
-  for (const file of ['antigravity-oauth-token', 'settings.json', 'installation_id']) {
+  syncSharedAntigravityToken(shared, root);
+  for (const file of ['settings.json', 'installation_id']) {
     const source = join(shared, file);
     const target = join(root, file);
     if (existsSync(source) && !lstatExists(target)) symlinkSync(join('..', '..', file), target);
@@ -199,7 +250,7 @@ export function prepareAntigravityAcpState(input: {
   const home = input.home ?? homedir();
   const root = antigravityAcpStateDir(input.sessionId, home);
   const shared = join(home, '.gemini', 'antigravity-cli');
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  ensureTopicStateDirectory(root);
   const ready = (): string => {
     if (!existsSync(join(root, '.store-ready'))) atomicWriteFileSync(join(root, '.store-ready'), '1\n');
     return root;
@@ -227,7 +278,11 @@ export function prepareAntigravityAcpState(input: {
  * files into an already-prepared isolated terminal state store (e.g. after
  * managed multi-account reconciliation restores a missing live oauth token). */
 export function syncAntigravityTerminalSharedLinks(root: string, home = homedir()): void {
+  if (root !== antigravityTerminalStateDir(basename(root), home)) {
+    throw new Error(`Unexpected Antigravity terminal state directory: ${root}`);
+  }
   const shared = join(home, '.gemini', 'antigravity-cli');
+  ensureTopicStateDirectory(root);
   linkSharedAntigravityFiles(shared, root, true);
 }
 
@@ -248,7 +303,7 @@ export function prepareAntigravityTerminalState(input: {
   const home = input.home ?? homedir();
   const root = antigravityTerminalStateDir(input.sessionId, home);
   const shared = join(home, '.gemini', 'antigravity-cli');
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  ensureTopicStateDirectory(root);
   const ready = (): string => {
     if (!existsSync(join(root, '.store-ready'))) atomicWriteFileSync(join(root, '.store-ready'), '1\n');
     return root;
@@ -282,7 +337,7 @@ export async function withAntigravityAcpState<T>(input: {
 }) => Promise<T>): Promise<T> {
   input.signal.throwIfAborted();
   const root = antigravityAcpStateDir(input.sessionId, input.home);
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  ensureTopicStateDirectory(root);
   const marker = join(root, 'native-owner.json');
   const deadline = Date.now() + 5_000;
   while (true) {

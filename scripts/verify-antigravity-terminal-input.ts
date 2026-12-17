@@ -8,6 +8,7 @@ import { parseArgs, stripVTControlCharacters } from 'node:util';
 import { spawn } from 'node-pty';
 import { createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
+import { ANTIGRAVITY_OAUTH_TOKEN_NAMES, copyAntigravityOAuthTokenSnapshot } from '../src/services/antigravity-oauth-token.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import type { PtyHandle } from '../src/adapters/cli/types.js';
 
@@ -22,14 +23,15 @@ const bin = resolve(values['agy-bin']);
 const auth = resolve(values['auth-dir']);
 const root = join(homedir(), '.gemini', 'antigravity-cli');
 const cwd = join(homedir(), 'workspace');
-const authFiles = ['antigravity-oauth-token', 'installation_id', 'jetski_state.pbtxt', 'cache/default_project_id.txt', 'cache/onboarding.json'];
+const authFiles = ['installation_id', 'jetski_state.pbtxt', 'cache/default_project_id.txt', 'cache/onboarding.json'];
 
 /** Compare the original narrow authentication snapshot without exposing credentials. */
 function authHashes(): string[] {
-  return authFiles.filter(name => existsSync(join(auth, name)))
+  return [...ANTIGRAVITY_OAUTH_TOKEN_NAMES, ...authFiles].filter(name => existsSync(join(auth, name)))
     .map(name => createHash('sha256').update(readFileSync(join(auth, name))).digest('hex'));
 }
 const before = authHashes();
+copyAntigravityOAuthTokenSnapshot(auth, root);
 for (const name of authFiles) {
   if (!existsSync(join(auth, name))) continue;
   mkdirSync(dirname(join(root, name)), { recursive: true });

@@ -36,6 +36,23 @@ describe('Antigravity credential persistence fault injection', () => {
     expect(code, stderr).toBe(0);
     const result = JSON.parse(stdout);
 
+    for (const action of ['use', 'save']) {
+      const conflict = result[`concurrent-filename-change-${action}`];
+      expect(conflict.thrown).toContain('credential filename changed');
+      expect(conflict).toMatchObject({
+        activeId: 'acc1',
+        legacyEmail: 'a@example.test',
+        unifiedEmail: 'competing@example.test',
+        savedAcc3: false,
+      });
+    }
+    expect(result['concurrent-filename-change-save'].recoveryEmail).toBe('new-login@example.test');
+    expect(result['concurrent-filename-change-explicit-path']).toMatchObject({
+      thrown: '',
+      activeId: 'acc2',
+      legacyEmail: 'b@example.test',
+      unifiedEmail: 'competing@example.test',
+    });
     expect(result.postRenameFsync).toMatchObject({
       injected: true,
       thrown: '',
