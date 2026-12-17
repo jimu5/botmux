@@ -5,7 +5,7 @@
  * `~/.botmux/antigravity-accounts/` and controls automatic quota-limit rotation.
  */
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createCliAdapterSync } from '../adapters/cli/registry.js';
@@ -23,6 +23,7 @@ import {
   useAntigravityAccount,
   type AntigravityAccountStoreOptions,
 } from '../services/antigravity-accounts.js';
+import { ANTIGRAVITY_OAUTH_TOKEN_NAMES, findAntigravityOAuthTokenName } from '../services/antigravity-oauth-token.js';
 
 export interface RunAntigravityAccountsOptions {
   /** Reject mutating actions when called from a sandboxed or session-scoped CLI process. */
@@ -42,7 +43,7 @@ const USAGE = [
   '',
   '子命令：',
   '  list [--json]                     列出已托管的 Antigravity 账号与冷却状态',
-  '  save <别名> [--force] [--activate] 纳管当前 ~/.gemini/antigravity-cli/antigravity-oauth-token',
+  '  save <别名> [--force] [--activate] 纳管当前 ~/.gemini/antigravity-cli 下的 OAuth 凭据',
   '  login <别名> [--force] [--activate] 在临时隔离 HOME 启动 agy 登录新账号并导入托管库（不影响现网会话）',
   '  use <别名> [--allow-disabled]     切换活跃账号',
   '  next [--include-cooldown]         轮换到下一个可用账号',
@@ -205,7 +206,7 @@ export async function runAntigravityAccountsCommand(
       if (process.platform !== 'win32') {
         try { chmodSync(tempHome, 0o700); } catch { /* best-effort */ }
       }
-      const tempTokenPath = join(tempHome, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+      const tempTokenDir = join(tempHome, '.gemini', 'antigravity-cli');
       out(`正在隔离目录启动 agy 登录账号 "${id}"（不会影响当前已登录账号与在线会话）。`);
       out('完成 Google OAuth 登录后，在 agy 界面输入 /exit 退出即可自动导入托管库。');
       let imported = false;
@@ -216,9 +217,10 @@ export async function runAntigravityAccountsCommand(
         if (exitCode !== 0) {
           throw new Error(`agy 登录进程未正常退出（退出码 ${exitCode ?? '未知/信号'}），未导入临时凭据`);
         }
+        const name = findAntigravityOAuthTokenName(tempTokenDir) ?? ANTIGRAVITY_OAUTH_TOKEN_NAMES[1];
         const res = saveAntigravityAccount(id, {
           ...storeOpts,
-          sourceTokenPath: tempTokenPath,
+          sourceTokenPath: join(tempTokenDir, name),
           force: rest.includes('--force'),
           activate: rest.includes('--activate') ? true : undefined,
         });
@@ -229,7 +231,12 @@ export async function runAntigravityAccountsCommand(
           + `${res.activated ? '（已设为当前活跃账号）' : ''}`,
         );
       } finally {
-        if (!imported && existsSync(tempTokenPath)) {
+        let preserveToken = !imported;
+        if (!imported) {
+          try { preserveToken = findAntigravityOAuthTokenName(tempTokenDir) !== undefined; }
+          catch { /* Keep the temporary home if its contents cannot be checked. */ }
+        }
+        if (preserveToken) {
           // The CLI must not destroy the only remaining copy when OAuth itself
           // succeeded but validation/import failed (including mid-flight state
           // corruption). A durable vault recovery copy may also exist.

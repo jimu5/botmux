@@ -46,6 +46,7 @@ import { IdleDetector, stripAnsiScreenText } from '../src/utils/idle-detector.js
 import { shouldWriteNow } from '../src/utils/input-gate.js';
 import { isTypeAheadBlockedByBypass, resolvePtyInputPolicy } from '../src/utils/pty-input-policy.js';
 import { createAntigravityAdapter } from '../src/adapters/cli/antigravity.js';
+import { copyAntigravityOAuthTokenSnapshot, findAntigravityOAuthTokenName } from '../src/services/antigravity-oauth-token.js';
 
 // ─── Constants (match production worker.ts) ─────────────────────────────────
 
@@ -68,8 +69,7 @@ function agyAvailable(): boolean {
   }
 }
 const AGY_AVAILABLE = agyAvailable();
-const OAUTH_TOKEN_PATH = join(homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
-const AGY_AUTH_AVAILABLE = AGY_AVAILABLE && existsSync(OAUTH_TOKEN_PATH);
+const AGY_AUTH_AVAILABLE = AGY_AVAILABLE && findAntigravityOAuthTokenName(join(homedir(), '.gemini', 'antigravity-cli')) !== undefined;
 
 function createIsolatedAgySandbox(queuedMessages: 'queue' | 'send-immediately' = 'queue') {
   const rootDir = mkdtempSync(join(tmpdir(), 'agy-e2e-sandbox-'));
@@ -87,7 +87,8 @@ function createIsolatedAgySandbox(queuedMessages: 'queue' | 'send-immediately' =
   const isoAgyDir = join(homeDir, '.gemini', 'antigravity-cli');
   const isoCacheDir = join(isoAgyDir, 'cache');
   mkdirSync(isoCacheDir, { recursive: true });
-  for (const name of ['antigravity-oauth-token', 'installation_id', 'jetski_state.pbtxt']) {
+  copyAntigravityOAuthTokenSnapshot(realAgyDir, isoAgyDir);
+  for (const name of ['installation_id', 'jetski_state.pbtxt']) {
     const src = join(realAgyDir, name);
     if (existsSync(src)) copyFileSync(src, join(isoAgyDir, name));
   }

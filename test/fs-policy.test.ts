@@ -494,6 +494,7 @@ describe('buildFsPolicy', () => {
     }));
     for (const path of [
       '/home/u/.gemini/antigravity-cli/antigravity-oauth-token',
+      '/home/u/.gemini/antigravity-cli/antigravity-oauth-token-unified',
       '/home/u/.gemini/antigravity-cli/history.jsonl',
       '/home/u/.gemini/antigravity-cli/brain/conv/.system_generated/logs/transcript_full.jsonl',
       '/home/u/.gemini/antigravity-cli/settings.json',
